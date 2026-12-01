@@ -1,4 +1,7 @@
-use gpui::{App, PerformanceMetricsSnapshot, Timer, performance_metrics_snapshot};
+use gpui::{
+    App, Timer,
+    diagnostics::performance_metrics::{PerformanceMetricsSnapshot, snapshot},
+};
 use std::{
     sync::{
         LazyLock,
@@ -122,7 +125,7 @@ pub(crate) fn start(cx: &mut App) {
         return;
     }
 
-    let mut previous = performance_metrics_snapshot();
+    let mut previous = snapshot();
     tracing::info!(
         target: "yinqidao::gpui_perf",
         backend = %previous.renderer_backend.as_str(),
@@ -133,7 +136,7 @@ pub(crate) fn start(cx: &mut App) {
     cx.spawn(async move |_cx| {
         loop {
             Timer::after(LOG_INTERVAL).await;
-            let current = performance_metrics_snapshot();
+            let current = snapshot();
             emit_snapshot(&previous, &current);
             previous = current;
         }

@@ -13,10 +13,10 @@ use std::{
 use gfx_core::{
     BackendKind, BindGroupDescriptor, BindGroupEntry, BindGroupId, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindGroupLayoutId, BindingResource, BindingType, BlendMode,
-    BufferBinding, BufferDescriptor, BufferId, BufferUsage, DrawCommand, Format, MemoryLocation,
-    PipelineLayoutDescriptor, PipelineLayoutId, PrimitiveTopology, RasterState, RenderCommand,
-    RenderPassId, RenderPipelineDescriptor, RenderPipelineId, ShaderModuleDescriptor,
-    ShaderModuleId, ShaderStage, ShaderStages, bind_group_list,
+    BufferBinding, BufferDescriptor, BufferId, BufferUsage, ColorTargetState, DrawCommand, Format,
+    MemoryLocation, PipelineLayoutDescriptor, PipelineLayoutId, PrimitiveTopology, RasterState,
+    RenderCommand, RenderPassId, RenderPipelineDescriptor, RenderPipelineId,
+    ShaderModuleDescriptor, ShaderModuleId, ShaderStage, ShaderStages, bind_group_list,
 };
 use gpui::{
     AnyElement, ExtensionDevice, RendererExtension, RendererExtensionContext,
@@ -251,11 +251,13 @@ impl EffectRenderer {
                 vertex_buffers: Vec::new(),
                 render_pass: context.render_pass(),
                 pipeline_layout: Some(self.pipeline_layout),
-                color_format: context.color_format(),
-                blend_mode: match kind {
-                    ShaderKind::Fluid => BlendMode::Replace,
-                    ShaderKind::LiquidGlass => BlendMode::PremultipliedAlpha,
-                },
+                color_targets: vec![ColorTargetState::new(
+                    context.color_format(),
+                    match kind {
+                        ShaderKind::Fluid => BlendMode::Replace,
+                        ShaderKind::LiquidGlass => BlendMode::PremultipliedAlpha,
+                    },
+                )],
                 primitive_topology: PrimitiveTopology::TriangleList,
                 raster: RasterState {
                     front_face: gfx_core::FrontFace::Ccw,

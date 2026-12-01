@@ -376,7 +376,7 @@ impl Render for AudioDebugView {
                                     Some(scene) => div()
                                         .absolute()
                                         .inset_0()
-                                        .child(gpui_3d::scene_view(scene))
+                                        .child(gpui_3d::scene_view::element(scene))
                                         .into_any_element(),
                                     None => div()
                                         .absolute()

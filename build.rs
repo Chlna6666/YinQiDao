@@ -48,9 +48,10 @@ fn main() {
 
     if target_env == "msvc" {
         // GPUI's retained AnyView/Div prepaint can nest very large frames
-        // (a crash dump recorded a single ~142 KiB __chkstk probe).
-        // Reserve virtual address space; the OS commits stack pages on demand.
-        // This is mitigation, not a substitute for reducing frame usage upstream.
+        // (a crash dump recorded a single ~142 KiB __chkstk probe). The fork's
+        // native `stacker` feature does not compile at the pinned revision, so
+        // reserve virtual address space; the OS commits stack pages on demand.
+        // Revisit once upstream fixes `Div` under `stacker`.
         println!("cargo:rustc-link-arg-bin=yin_qi_dao=/STACK:16777216");
     }
 

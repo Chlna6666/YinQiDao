@@ -65,7 +65,7 @@ mod window_platform;
 
 use anyhow::Result;
 use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowCornerPreference,
+    App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowCornerPreference,
     WindowIconSource, WindowOptions, px, size,
 };
 use settings::ConfigStore;
@@ -119,7 +119,7 @@ fn main() -> Result<()> {
     // 内存中的编码缓存/磁盘缓存重新解码。位图复用池同理 64MB→16MB。
     image_pipeline.idle_image_bytes = 48 * 1024 * 1024;
     image_pipeline.bitmap_pool_bytes = 16 * 1024 * 1024;
-    let app = Application::new()
+    let app = gpui_platform::application()
         .with_image_pipeline_config(image_pipeline)
         .with_assets(lucide_gpui::Assets)
         .with_default_window_icon(window_icon);
