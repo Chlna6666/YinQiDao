@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-`src/main.rs` is the desktop entry point. GPUI UI code is under `src/ui/`, including `shell.rs`, page modules, and reusable `components/`. Playback and DSP live in `src/audio/`; library scanning and metadata indexing live in `src/library.rs` and `src/library/metadata.rs`. Lyrics, artwork, online providers, settings, and OS media controls are separate modules under `src/`. `crates/lucide-gpui/` contains local icon assets, while `vendor/gpu-allocator/` is a patched dependency. Tests are colocated with modules, including `src/audio/engine_tests.rs`; there is no standalone `tests/` directory.
+`src/main.rs` is the desktop entry point. GPUI UI code is under `src/ui/`, including `shell.rs`, page modules, and reusable `components/`. Playback and DSP live in `src/audio/`; library scanning and metadata indexing live in `src/library.rs` and `src/library/metadata.rs`. Lyrics, artwork, online providers, settings, and OS media controls are separate modules under `src/`. `crates/lucide-gpui/` contains local icon assets. GPUI and its patched `gpu-allocator`/`taffy` crates come from one pinned BMCBL revision via `[patch.crates-io]`, so no local vendor copies are kept. Tests are colocated with modules, including `src/audio/engine_tests.rs`; there is no standalone `tests/` directory.
 
 ## Build, Test, and Development Commands
 

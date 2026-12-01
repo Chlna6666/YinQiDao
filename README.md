@@ -17,7 +17,7 @@
 - 歌词支持同步 LRC、纯文本和原文/翻译双语时间轴；Spotify Web API 需要设置 `YINQIDAO_SPOTIFY_CLIENT_ID` 与 `YINQIDAO_SPOTIFY_CLIENT_SECRET` 后才会参与搜索。
 - 设置页支持输出设备、音量、10 段 EQ、预设、低延迟立体声空间化和动态模糊开关。
 - 播放页采用“背景 → 模糊层 → 前景内容”的 GPUI 绘制顺序；入场、按压和环境光动画遵循 Apple 风格的短时、低幅度、可关闭原则。
-- `vendor/gpu-allocator` 是项目内本地补丁，不依赖开发机的绝对路径。
+- GPUI、`gpui_3d`、`gfx-core` 与 `gfx-shader-build` 固定在同一 BMCBL 修订；仓库内的 `gpu-allocator`/`taffy` 补丁通过 Cargo patch 直接复用，不维护本地 vendor 副本。
 
 ## 运行
 
