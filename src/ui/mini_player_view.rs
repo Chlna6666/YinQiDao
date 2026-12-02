@@ -4,9 +4,10 @@ use std::{
 };
 
 use gpui::{
-    AnyView, BorrowAppContext as _, Context, EncodedImageBytes, Entity, Global, ImageFormat,
-    IntoElement, ObjectFit, Render, SharedString, StatefulInteractiveElement as _, Subscription,
-    WeakEntity, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    Animation, AnimationExt as _, AnimationProperty, AnimationSpec, AnyView, BorrowAppContext as _,
+    Context, Easing, ElementId, EncodedImageBytes, Entity, Global, ImageFormat, IntoElement,
+    ObjectFit, Render, SharedString, StatefulInteractiveElement as _, Subscription, WeakEntity,
+    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
 };
 use lucide_gpui::icon;
 
@@ -52,6 +53,8 @@ struct MiniPlayerRenderKey {
     repeat: RepeatMode,
     desktop_lyrics_visible: bool,
     queue_active: bool,
+    can_next: bool,
+    can_previous: bool,
     liked: bool,
     can_toggle_liked: bool,
     slider_volume_bits: u32,
@@ -96,14 +99,28 @@ pub(super) fn view(
         let view_events = ui_events.clone();
         let view = cx.new(move |cx| {
             let volume_slider = mini_volume_slider(slider_parent, cx.weak_entity());
-            let ui_subscription = cx.subscribe(&view_events, |view, _bridge, event, cx| {
-                if let AppUiEvent::PlaybackStateChanged(state) = *event
-                    && view.key.playback_state != state
-                {
-                    view.key.playback_state = state;
-                    cx.notify();
-                }
-            });
+            let ui_subscription =
+                cx.subscribe(&view_events, |view, _bridge, event, cx| match event {
+                    AppUiEvent::PlaybackStateChanged(state) => {
+                        if view.key.playback_state != *state {
+                            view.key.playback_state = *state;
+                            cx.notify();
+                        }
+                    }
+                    AppUiEvent::ProgressChanged { ratio, .. } => {
+                        if view.preview_ratio != *ratio {
+                            view.preview_ratio = *ratio;
+                            cx.notify();
+                        }
+                    }
+                });
+            let progress_subscription =
+                cx.subscribe(&initial_progress, |view, _progress, event, cx| {
+                    if view.progress_hovered != event.0 {
+                        view.progress_hovered = event.0;
+                        cx.notify();
+                    }
+                });
             MiniPlayerView {
                 parent: view_parent,
                 playback_progress: initial_progress,
@@ -119,6 +136,8 @@ pub(super) fn view(
                     repeat: RepeatMode::Off,
                     desktop_lyrics_visible: false,
                     queue_active: false,
+                    can_next: false,
+                    can_previous: false,
                     liked: false,
                     can_toggle_liked: false,
                     slider_volume_bits: 1.0_f32.to_bits(),
@@ -132,7 +151,11 @@ pub(super) fn view(
                 selected_quality: None,
                 quality_profiles: Vec::new(),
                 quality_menu_open: false,
+                liked_epoch: 0,
+                progress_hovered: false,
+                preview_ratio: None,
                 _ui_subscription: ui_subscription,
+                _progress_subscription: progress_subscription,
             }
         });
         cache.view = Some(view.clone());
@@ -166,6 +189,8 @@ pub(super) fn view(
         repeat: app.snapshot.repeat,
         desktop_lyrics_visible: app.config.desktop_lyrics.visible,
         queue_active: app.queue_drawer_open,
+        can_next: app.can_next(),
+        can_previous: app.can_previous(),
         liked: app.current_liked_state().unwrap_or(false),
         can_toggle_liked: app.can_toggle_current_liked(),
         slider_volume_bits: slider_volume.to_bits(),
@@ -223,6 +248,9 @@ pub(super) fn view(
             };
         }
         if view.key != key || metadata_changed || quality_route_changed || quality_changed {
+            if view.key.liked != key.liked {
+                view.liked_epoch = view.liked_epoch.wrapping_add(1);
+            }
             view.key = key;
             view.slider_volume = slider_volume;
             view.icon_volume = icon_volume;
@@ -248,13 +276,46 @@ pub(super) struct MiniPlayerView {
     selected_quality: Option<String>,
     quality_profiles: Vec<StreamQualityProfile>,
     quality_menu_open: bool,
+    /// Bumped whenever the displayed heart state changes so the fill animation
+    /// restarts from a fresh element id instead of replaying the old timeline.
+    liked_epoch: u64,
+    /// The progress rail (not the whole player) is expanded under the pointer. The floating time
+    /// pill is bound to this state and to the thumb, including during drag previews.
+    progress_hovered: bool,
+    /// Drag preview emitted by the progress slider. While seeking, the floating
+    /// time pill must follow the drag position, not the still-playing engine clock.
+    preview_ratio: Option<f32>,
     _ui_subscription: Subscription,
+    _progress_subscription: Subscription,
 }
 
 impl Render for MiniPlayerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_playing = self.key.playback_state == PlaybackState::Playing;
         let parent = self.parent.clone();
+        let show_time = (self.progress_hovered || self.preview_ratio.is_some())
+            && self.track.track_id.is_some();
+        if show_time && is_playing && self.preview_ratio.is_none() && !window.is_minimized() {
+            // The progress rail itself ticks at 10 Hz; keep the floating pill on the same cadence
+            // while it is visible instead of repainting the mini player continuously.
+            window.request_invalidation_at(Instant::now() + Duration::from_millis(100), cx);
+        }
+        let progress_ratio = self
+            .preview_ratio
+            .or_else(|| {
+                self.parent
+                    .read_with(cx, |app, _| {
+                        app.engine.as_ref().and_then(|engine| {
+                            let (_, position_ms, duration_ms) = engine.progress();
+                            (duration_ms > 0).then_some(
+                                (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0),
+                            )
+                        })
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or(0.0);
         let slider_volume = self.slider_volume;
         let icon_volume = self.icon_volume;
         let quality_label = self
@@ -273,6 +334,26 @@ impl Render for MiniPlayerView {
         let quality_menu_open = self.quality_menu_open;
         let quality_profiles = self.quality_profiles.clone();
         let selected_quality = self.selected_quality.clone();
+        let liked = self.key.liked;
+        let liked_epoch = self.liked_epoch;
+        let filled_heart = lucide_gpui::filled_icon(icon!(heart), 20.0, ACCENT_RED.into());
+        let filled_heart = if liked && liked_epoch > 0 {
+            filled_heart
+                .with_animation(
+                    ElementId::NamedInteger(
+                        SharedString::new_static("mini-heart-fill"),
+                        liked_epoch,
+                    ),
+                    Animation::from_spec(
+                        AnimationSpec::new(Duration::from_millis(240)).ease(Easing::OutCubic),
+                    )
+                    .with_property(AnimationProperty::uniform_scale(0.72, 1.0)),
+                    |icon, _| icon,
+                )
+                .into_any_element()
+        } else {
+            filled_heart.into_any_element()
+        };
 
         div()
             .id("mini-player-container")
@@ -354,24 +435,30 @@ impl Render for MiniPlayerView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_full()
-                                    .bg(if self.key.liked {
-                                        theme::accent_red_muted()
-                                    } else {
-                                        theme::transparent()
-                                    })
-                                    .hover(|style| style.bg(theme::bg_hover()))
                                     .transition(press_transition())
                                     .active(|style| style.scale(0.92))
-                                    .child(themed_icon(
-                                        icon!(heart),
-                                        15.0,
-                                        if self.key.liked {
-                                            ACCENT_RED.into()
-                                        } else {
-                                            theme::TEXT_TERTIARY.into()
-                                        },
-                                    ))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .size(px(20.0))
+                                            .child(themed_icon(
+                                                icon!(heart),
+                                                20.0,
+                                                if liked {
+                                                    ACCENT_RED.into()
+                                                } else {
+                                                    theme::TEXT_TERTIARY.into()
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .opacity(if liked { 1.0 } else { 0.0 })
+                                                    .transition(theme::hover_transition())
+                                                    .child(filled_heart),
+                                            ),
+                                    )
                                     .when(self.key.can_toggle_liked, |element| {
                                         element.cursor_pointer().on_mouse_down(
                                             gpui::MouseButton::Left,
@@ -389,104 +476,105 @@ impl Render for MiniPlayerView {
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_4()
-                                    .child(control_button(
-                                        "mini-shuffle",
-                                        icon!(shuffle),
-                                        true,
-                                        self.key.shuffle,
-                                        {
-                                            let parent = parent.clone();
-                                            move |cx| {
-                                                let _ = parent.update(cx, |app, app_cx| {
-                                                    app.toggle_shuffle(app_cx);
-                                                });
-                                            }
-                                        },
-                                    ))
-                                    .child(control_button(
-                                        "mini-previous",
-                                        icon!(skip_back),
-                                        false,
-                                        false,
-                                        {
-                                            let parent = parent.clone();
-                                            move |cx| {
-                                                let _ = parent.update(cx, |app, app_cx| {
-                                                    app.previous(app_cx);
-                                                });
-                                            }
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .id("mini-play-pause")
-                                            .size(px(36.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .bg(if is_playing {
-                                                ACCENT_RED
-                                            } else {
-                                                theme::TEXT_PRIMARY
-                                            })
-                                            .hover(|style| style.opacity(0.90))
-                                            .transition(press_transition())
-                                            .active(|style| style.scale(0.94))
-                                            .child(themed_icon(
-                                                if is_playing {
-                                                    icon!(pause)
-                                                } else {
-                                                    icon!(play)
-                                                },
-                                                18.0,
-                                                dark::white(1.0),
-                                            ))
-                                            .on_mouse_down(gpui::MouseButton::Left, {
-                                                let parent = parent.clone();
-                                                move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let _ = parent.update(cx, |app, app_cx| {
-                                                        app.toggle_play(app_cx);
-                                                    });
-                                                }
-                                            }),
-                                    )
-                                    .child(control_button(
-                                        "mini-next",
-                                        icon!(skip_forward),
-                                        false,
-                                        false,
-                                        {
-                                            let parent = parent.clone();
-                                            move |cx| {
-                                                let _ = parent.update(cx, |app, app_cx| {
-                                                    app.next(app_cx);
-                                                });
-                                            }
-                                        },
-                                    ))
-                                    .child(repeat_button(self.key.repeat, {
+                        div().flex().flex_col().items_center().gap_1().child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_4()
+                                .child(control_button(
+                                    "mini-shuffle",
+                                    icon!(shuffle),
+                                    true,
+                                    self.key.shuffle,
+                                    true,
+                                    {
                                         let parent = parent.clone();
                                         move |cx| {
                                             let _ = parent.update(cx, |app, app_cx| {
-                                                app.cycle_repeat(app_cx);
+                                                app.toggle_shuffle(app_cx);
                                             });
                                         }
-                                    })),
-                            )
-                            .child(cached_playback_time(self.playback_time.clone())),
+                                    },
+                                ))
+                                .child(control_button(
+                                    "mini-previous",
+                                    icon!(skip_back),
+                                    false,
+                                    false,
+                                    self.key.can_previous,
+                                    {
+                                        let parent = parent.clone();
+                                        move |cx| {
+                                            let _ = parent.update(cx, |app, app_cx| {
+                                                app.previous(app_cx);
+                                            });
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .id(if is_playing {
+                                            "mini-play-pause-playing"
+                                        } else {
+                                            "mini-play-pause-paused"
+                                        })
+                                        .size(px(36.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        // Keep the primary transport surface neutral. The icon
+                                        // alone communicates play/pause; a red background made a
+                                        // paused player look like an active loop state and could
+                                        // retain a stale red layer during retained repaints.
+                                        .bg(theme::TEXT_PRIMARY)
+                                        .hover(|style| style.opacity(0.90))
+                                        .transition(press_transition())
+                                        .active(|style| style.scale(0.94))
+                                        .child(themed_icon(
+                                            if is_playing {
+                                                icon!(pause)
+                                            } else {
+                                                icon!(play)
+                                            },
+                                            18.0,
+                                            dark::white(1.0),
+                                        ))
+                                        .on_mouse_down(gpui::MouseButton::Left, {
+                                            let parent = parent.clone();
+                                            move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                let _ = parent.update(cx, |app, app_cx| {
+                                                    app.toggle_play(app_cx);
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(control_button(
+                                    "mini-next",
+                                    icon!(skip_forward),
+                                    false,
+                                    false,
+                                    self.key.can_next,
+                                    {
+                                        let parent = parent.clone();
+                                        move |cx| {
+                                            let _ = parent.update(cx, |app, app_cx| {
+                                                app.next(app_cx);
+                                            });
+                                        }
+                                    },
+                                ))
+                                .child(repeat_button(self.key.repeat, {
+                                    let parent = parent.clone();
+                                    move |cx| {
+                                        let _ = parent.update(cx, |app, app_cx| {
+                                            app.cycle_repeat(app_cx);
+                                        });
+                                    }
+                                })),
+                        ),
                     )
                     .child(
                         div()
@@ -495,29 +583,70 @@ impl Render for MiniPlayerView {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap_3()
-                            .children(show_quality.then(|| {
+                            .gap_1p5()
+                            .child(
                                 div()
-                                    .id("mini-quality-btn")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(if quality_menu_open {
-                                        ACCENT_RED
-                                    } else {
-                                        TEXT_SECONDARY
-                                    })
-                                    .bg(if quality_menu_open {
-                                        theme::accent_red_muted()
-                                    } else {
-                                        theme::transparent()
-                                    })
+                                    .id("mini-quick-audio-btn")
+                                    .size(px(30.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .hover(|style| style.bg(theme::bg_hover()))
                                     .transition(press_transition())
-                                    .child(quality_label)
+                                    .active(|style| style.scale(0.92))
+                                    .child(themed_icon(
+                                        icon!(sliders_horizontal),
+                                        16.0,
+                                        theme::TEXT_TERTIARY.into(),
+                                    ))
+                                    .on_mouse_down(gpui::MouseButton::Left, {
+                                        let parent = parent.clone();
+                                        move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = parent.update(cx, |app, app_cx| {
+                                                if let Err(error) = super::quick_audio_window::open(
+                                                    app_cx.entity(),
+                                                    app_cx,
+                                                ) {
+                                                    app.status =
+                                                        format!("打开音效窗口失败: {error:#}");
+                                                    app_cx.notify();
+                                                }
+                                            });
+                                        }
+                                    }),
+                            )
+                            .children(show_quality.then(|| {
+                                let quality_explicit = selected_quality.is_some();
+                                div()
+                                    .id("mini-quality-btn")
+                                    .size(px(30.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(if quality_menu_open {
+                                        theme::bg_active()
+                                    } else {
+                                        theme::transparent()
+                                    })
+                                    .hover(|style| style.bg(theme::bg_hover()))
+                                    .transition(press_transition())
+                                    .active(|style| style.scale(0.92))
+                                    .child(themed_icon(
+                                        icon!(audio_lines),
+                                        16.0,
+                                        if quality_menu_open || quality_explicit {
+                                            ACCENT_RED.into()
+                                        } else {
+                                            theme::TEXT_TERTIARY.into()
+                                        },
+                                    ))
                                     .on_mouse_down(
                                         gpui::MouseButton::Left,
                                         cx.listener(|view, _, _, cx| {
@@ -531,26 +660,24 @@ impl Render for MiniPlayerView {
                                 div()
                                     .id("mini-desktop-lyrics-btn")
                                     .size(px(30.0))
+                                    .flex_none()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .bg(if self.key.desktop_lyrics_visible {
-                                        theme::accent_red_muted()
-                                    } else {
-                                        theme::transparent()
-                                    })
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(if self.key.desktop_lyrics_visible {
-                                        gpui::Hsla::from(ACCENT_RED)
-                                    } else {
-                                        theme::TEXT_TERTIARY.into()
-                                    })
                                     .hover(|style| style.bg(theme::bg_hover()))
                                     .transition(press_transition())
                                     .active(|style| style.scale(0.92))
+                                    .child(themed_icon(
+                                        icon!(captions),
+                                        16.0,
+                                        if self.key.desktop_lyrics_visible {
+                                            ACCENT_RED.into()
+                                        } else {
+                                            theme::TEXT_TERTIARY.into()
+                                        },
+                                    ))
                                     .on_mouse_down(gpui::MouseButton::Left, {
                                         let parent = parent.clone();
                                         move |_, _, cx| {
@@ -559,23 +686,18 @@ impl Render for MiniPlayerView {
                                                 app.toggle_desktop_lyrics_visible(app_cx);
                                             });
                                         }
-                                    })
-                                    .child("词"),
+                                    }),
                             )
                             .child(
                                 div()
                                     .id("mini-queue-btn")
                                     .size(px(30.0))
+                                    .flex_none()
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .bg(if self.key.queue_active {
-                                        theme::accent_red_muted()
-                                    } else {
-                                        theme::transparent()
-                                    })
                                     .hover(|style| style.bg(theme::bg_hover()))
                                     .transition(press_transition())
                                     .active(|style| style.scale(0.92))
@@ -652,33 +774,47 @@ impl Render for MiniPlayerView {
                     ),
             )
             .child(cached_playback_progress(self.playback_progress.clone()))
-            .children((show_quality && quality_menu_open).then(|| {
-                let mut menu = div()
-                    .id("mini-quality-popup")
+            .child(
+                div()
                     .absolute()
-                    .right(px(125.0))
-                    .bottom(px(76.0))
-                    .w(px(216.0))
-                    .max_h(px(380.0))
-                    .overflow_y_scroll()
-                    .rounded_xl()
-                    .bg(theme::BG_CARD)
-                    .border_1()
-                    .border_color(theme::BORDER_CARD)
-                    .shadow_lg()
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
+                    .left(px(MINI_PLAYBACK_TIME_WIDTH * 0.5))
+                    .right(px(MINI_PLAYBACK_TIME_WIDTH * 0.5))
+                    .top(px(-30.0))
+                    .h(px(MINI_PLAYBACK_TIME_HEIGHT))
                     .child(
                         div()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(TEXT_SECONDARY)
-                            .child("音质 · 当前音乐来源"),
-                    );
+                            .absolute()
+                            .left(relative(progress_ratio))
+                            .top(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(if show_time { 1.0 } else { 0.0 })
+                            .transition(theme::hover_transition())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme::BG_CARD)
+                                    .border_1()
+                                    .border_color(theme::BORDER_CARD)
+                                    .shadow_md()
+                                    .child(cached_playback_time(self.playback_time.clone())),
+                            ),
+                    ),
+            )
+            .children((show_quality && quality_menu_open).then(|| {
+                let mut list = div()
+                    .id("mini-quality-list")
+                    .max_h(px(320.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1();
 
                 let mut choices: Vec<(Option<String>, String)> =
                     Vec::with_capacity(quality_profiles.len() + 1);
@@ -689,7 +825,7 @@ impl Render for MiniPlayerView {
                 for (index, (quality, label)) in choices.into_iter().enumerate() {
                     let selected = quality == selected_quality;
                     let parent = parent.clone();
-                    menu = menu.child(
+                    list = list.child(
                         div()
                             .id(SharedString::from(format!("mini-quality-option-{index}")))
                             .flex()
@@ -725,7 +861,33 @@ impl Render for MiniPlayerView {
                             ),
                     );
                 }
-                menu
+
+                div()
+                    .id("mini-quality-popup")
+                    .absolute()
+                    .occlude()
+                    .right(px(125.0))
+                    .bottom(px(76.0))
+                    .w(px(216.0))
+                    .rounded_xl()
+                    .bg(theme::BG_CARD)
+                    .border_1()
+                    .border_color(theme::BORDER_CARD)
+                    .shadow_lg()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(TEXT_SECONDARY)
+                            .child(format!("音质 · {quality_label}")),
+                    )
+                    .child(list)
             }))
     }
 }
@@ -819,39 +981,42 @@ fn control_button(
     icon_name: &'static str,
     compact: bool,
     active: bool,
+    enabled: bool,
     action: impl Fn(&mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    div()
+    let icon_color = if !enabled {
+        theme::TEXT_TERTIARY.opacity(0.42).into()
+    } else if active {
+        ACCENT_RED.into()
+    } else if compact {
+        theme::TEXT_TERTIARY.into()
+    } else {
+        theme::TEXT_SECONDARY.into()
+    };
+    let mut button = div()
         .id(id)
         .size(if compact { px(28.0) } else { px(32.0) })
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
-        .cursor_pointer()
-        .bg(if active {
-            theme::accent_red_muted()
-        } else {
-            theme::transparent()
-        })
-        .hover(|style| style.bg(theme::bg_hover()))
-        .transition(press_transition())
-        .active(|style| style.scale(0.92))
+        .opacity(if enabled { 1.0 } else { 0.55 })
         .child(themed_icon(
             icon_name,
             if compact { 15.0 } else { 18.0 },
-            if active {
-                ACCENT_RED.into()
-            } else if compact {
-                theme::TEXT_TERTIARY.into()
-            } else {
-                theme::TEXT_SECONDARY.into()
-            },
-        ))
-        .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-            cx.stop_propagation();
-            action(cx);
-        })
+            icon_color,
+        ));
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.78))
+            .transition(press_transition())
+            .active(|style| style.scale(0.92))
+            .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                action(cx);
+            });
+    }
+    button
 }
 
 fn repeat_button(
@@ -865,19 +1030,14 @@ fn repeat_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded_full()
         .cursor_pointer()
-        .bg(if active {
-            theme::accent_red_muted()
-        } else {
-            theme::transparent()
-        })
-        .hover(|style| style.bg(theme::bg_hover()))
+        .hover(|style| style.opacity(0.78))
         .transition(press_transition())
         .active(|style| style.scale(0.92))
         .child(themed_icon(
             match repeat {
-                RepeatMode::Off | RepeatMode::All => icon!(repeat),
+                RepeatMode::Off => icon!(repeat),
+                RepeatMode::All => icon!(repeat_2),
                 RepeatMode::One => icon!(repeat_1),
             },
             15.0,

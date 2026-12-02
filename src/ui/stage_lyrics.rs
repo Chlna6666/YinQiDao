@@ -25,7 +25,7 @@ use super::{
 
 const READING_MODE_DURATION: Duration = Duration::from_secs(3);
 const READING_WHEEL_STEP_PX: f32 = 48.0;
-const MAX_READING_SCROLL_ROWS_PER_EVENT: usize = 3;
+const MAX_READING_SCROLL_ROWS_PER_EVENT: usize = 8;
 // Focus the active lyric just above the artwork's visual center, rather than
 // anchoring it close to the top of the fullscreen viewport.
 const LYRIC_ANCHOR_RATIO: f32 = 0.42;
@@ -34,7 +34,10 @@ const LYRIC_ANCHOR_RATIO: f32 = 0.42;
 // One compositor timeline owns focus opacity + scale, rather than two nested
 // animation trees with independent durations and retained element state.
 const LYRIC_FOCUS_TRANSITION_DURATION: Duration = Duration::from_millis(480);
-const LYRIC_ACTIVE_SCALE: f32 = 1.02;
+// Do not scale the active text layer. GPUI's retained compositor clips a scaled text element to
+// its measured bounds; during a scroll handoff the last glyph of a long CJK line was cut at the
+// right edge. Full opacity + karaoke colour already provide the focus emphasis.
+const LYRIC_ACTIVE_SCALE: f32 = 1.0;
 const LYRIC_INACTIVE_ALPHA: f32 = 0.40;
 const LYRIC_ACTIVE_ALPHA: f32 = 1.0;
 
@@ -43,6 +46,17 @@ const LYRIC_ACTIVE_ALPHA: f32 = 1.0;
 // have independent animations. Staggering each row made the top and bottom
 // look like different wheels and desynchronized edge transitions.
 const LYRIC_STACK_SCROLL_DURATION: Duration = Duration::from_millis(560);
+/// Manual lyric browsing is direct manipulation, not a playback cue. Keep it
+/// short so rapid wheel/trackpad input is not queued behind a long animation.
+const LYRIC_READING_SCROLL_DURATION: Duration = Duration::from_millis(140);
+/// Manual scrolling moves the semantic focus with the wheel. Keep the crossfade
+/// short so the centre row is readable immediately, but never snap all rows to
+/// full opacity.
+const LYRIC_READING_FOCUS_DURATION: Duration = Duration::from_millis(140);
+/// A completed long note keeps its emphasis through the next onset, then
+/// releases as a group. This avoids both the premature shrink-back and the
+/// one-frame snap when the next syllable becomes current.
+const SUSTAINED_RELEASE_MS: u64 = 240;
 
 fn lyric_stack_easing() -> Easing {
     Easing::CubicBezier {
@@ -51,6 +65,22 @@ fn lyric_stack_easing() -> Easing {
         x2: 0.12,
         y2: 1.0,
     }
+}
+
+/// A cue shorter than the nominal scroll duration must not leave the stack
+/// behind the next line forever; clamp the motion to the cue spacing.
+fn bounded_lyric_scroll_duration(cue_gap_ms: u64) -> Duration {
+    LYRIC_STACK_SCROLL_DURATION.min(Duration::from_millis(
+        cue_gap_ms.clamp(120, LYRIC_STACK_SCROLL_DURATION.as_millis() as u64),
+    ))
+}
+
+/// Short lyric cues also shorten the focus fade; otherwise the previous line
+/// would still be fading when the next cue is already active.
+fn bounded_focus_duration(cue_gap_ms: u64) -> Duration {
+    LYRIC_FOCUS_TRANSITION_DURATION.min(Duration::from_millis(
+        cue_gap_ms.clamp(160, LYRIC_FOCUS_TRANSITION_DURATION.as_millis() as u64),
+    ))
 }
 
 // Blur is deliberately an edge-only depth cue. Keep the broad middle band sharp, cap the expensive
@@ -86,18 +116,23 @@ struct LyricPlaybackStackHandoff {
     first_index: usize,
     last_index: usize,
     started_at: Instant,
+    duration: Duration,
 }
 
 impl LyricPlaybackStackHandoff {
     #[inline]
     fn duration(self) -> Duration {
-        LYRIC_STACK_SCROLL_DURATION
+        self.duration
     }
 
     #[inline]
     fn progress(self, now: Instant) -> f32 {
+        let duration = self.duration();
+        if duration.is_zero() {
+            return 1.0;
+        }
         let elapsed = now.saturating_duration_since(self.started_at);
-        let t = (elapsed.as_secs_f32() / self.duration().as_secs_f32()).clamp(0.0, 1.0);
+        let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0);
         if t >= 1.0 {
             1.0
         } else {
@@ -309,19 +344,26 @@ impl StageKaraokeLineView {
         if let Some(active) = active_enhanced_word_index(&self.line, self.position_ms) {
             // Drive both the newly expanding glyph and the previous glyph's
             // post-highlight settle; no full-row polling while they hold.
-            for index in [Some(active), active.checked_sub(1)].into_iter().flatten() {
+            for index in [Some(active), active.checked_sub(1), active.checked_sub(2)]
+                .into_iter()
+                .flatten()
+            {
                 let Some(word) = self.line.words.get(index) else {
                     continue;
                 };
                 if !should_emphasize_sustained_word(word) {
                     continue;
                 }
-                let visual = bounded_sustained_word(
-                    word,
-                    self.line.words.get(index + 1).map(|next| next.timestamp_ms),
-                );
+                let next_start = self.line.words.get(index + 1).map(|next| next.timestamp_ms);
+                let visual = bounded_sustained_word(word, next_start);
                 if let Some(delay) =
                     sustained_glyph_transition_frame_delay(word, &visual, self.position_ms)
+                {
+                    animated_delay =
+                        Some(animated_delay.map_or(delay, |current| current.min(delay)));
+                }
+                if let Some(delay) =
+                    sustained_release_frame_delay(word, next_start, self.position_ms)
                 {
                     animated_delay =
                         Some(animated_delay.map_or(delay, |current| current.min(delay)));
@@ -399,6 +441,7 @@ pub(super) struct StageLyricsView {
     active_index: Option<usize>,
     focus_from_index: Option<usize>,
     focus_started_at: Option<Instant>,
+    focus_duration: Duration,
     active_karaoke_index: Option<usize>,
     active_karaoke_line: Option<Entity<StageKaraokeLineView>>,
     ui_events: Entity<app_ui_events::AppUiEventBridge>,
@@ -447,6 +490,7 @@ impl StageLyricsView {
             active_index: None,
             focus_from_index: None,
             focus_started_at: None,
+            focus_duration: LYRIC_FOCUS_TRANSITION_DURATION,
             active_karaoke_index: None,
             active_karaoke_line: None,
             ui_events: ui_events_for_view,
@@ -788,9 +832,34 @@ impl StageLyricsView {
         }
 
         let previous = self.active_index;
-        self.motion_epoch = self.motion_epoch.wrapping_add(1);
-        self.focus_from_index = previous;
-        self.focus_started_at = previous.map(|_| Instant::now());
+        let now = Instant::now();
+        let active_elapsed_ms = active
+            .and_then(|index| self.lines.get(index))
+            .map_or(0, |line| self.position_ms.saturating_sub(line.timestamp_ms));
+        let cue_gap_ms = active
+            .and_then(|index| {
+                self.lines.get(index + 1).map(|next| {
+                    next.timestamp_ms
+                        .saturating_sub(self.lines[index].timestamp_ms)
+                })
+            })
+            .unwrap_or(u64::MAX);
+        if !self.is_reading() {
+            self.focus_duration = bounded_focus_duration(cue_gap_ms);
+            self.motion_epoch = self.motion_epoch.wrapping_add(1);
+            // Reading focus is owned by begin_reading_mode. Audio may continue
+            // advancing underneath, but it must not steal the visual focus from
+            // the row the listener scrolled to.
+            self.focus_from_index = previous;
+            // Align the focus transition with the audio clock instead of the UI
+            // wake-up time. A late repaint must not restart a full fade for a line
+            // that already started hundreds of milliseconds ago, and short cues
+            // must not wait for a 480ms focus animation.
+            self.focus_started_at = previous.map(|_| {
+                let elapsed = Duration::from_millis(active_elapsed_ms).min(self.focus_duration);
+                now.checked_sub(elapsed).unwrap_or(now)
+            });
+        }
 
         self.playback_stack_handoff = match (previous, active) {
             (Some(from_active), Some(to_active))
@@ -804,7 +873,6 @@ impl StageLyricsView {
                 let last_index = to_active
                     .saturating_add(PLAYBACK_STACK_FUTURE_ROWS)
                     .min(self.lines.len().saturating_sub(1));
-                let now = Instant::now();
                 let from_scroll_px = self
                     .playback_stack_handoff
                     .filter(|handoff| !handoff.finished(now))
@@ -812,12 +880,19 @@ impl StageLyricsView {
                         || lyric_stack_scroll_offset(&self.row_prefix_sum, from_active),
                         |handoff| handoff.scroll_px(now),
                     );
+                // A line shorter than the nominal 560ms scroll must not leave
+                // the stack perpetually behind the next cue. Bound the motion by
+                // the cue spacing and backdate it by the audio time already
+                // spent in this line.
+                let duration = bounded_lyric_scroll_duration(cue_gap_ms);
+                let elapsed = Duration::from_millis(active_elapsed_ms).min(duration);
                 Some(LyricPlaybackStackHandoff {
                     from_scroll_px,
                     to_scroll_px: lyric_stack_scroll_offset(&self.row_prefix_sum, to_active),
                     first_index,
                     last_index,
-                    started_at: now,
+                    started_at: now.checked_sub(elapsed).unwrap_or(now),
+                    duration,
                 })
             }
             _ => None,
@@ -836,7 +911,9 @@ impl StageLyricsView {
         self.active_index = active;
         self.active_karaoke_index = None;
         self.active_karaoke_line = None;
-        self.hovered_index = None;
+        if !self.is_reading() {
+            self.hovered_index = None;
+        }
         self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
         if !self.is_reading() {
             self.reading_center_index = None;
@@ -902,9 +979,10 @@ impl StageLyricsView {
         }
         let was_reading = self.is_reading();
         self.reading_until = Some(Instant::now() + READING_MODE_DURATION);
-        self.focus_from_index = None;
-        self.focus_started_at = None;
-        self.hovered_index = None;
+        if !was_reading {
+            self.focus_from_index = None;
+            self.focus_started_at = None;
+        }
 
         let wheel_steps =
             take_reading_wheel_steps(&mut self.reading_scroll_remainder, wheel_delta_y);
@@ -936,6 +1014,13 @@ impl StageLyricsView {
         // than remounting a different set of rows instantly on every wheel
         // message. Include BOTH sets of visible rows for the transition.
         let now = Instant::now();
+        // Once the user is actively scrolling, each new wheel event must move
+        // the viewport with the input instead of chasing a short animation.
+        // A single isolated notch still gets a 140ms settle.
+        let continuous = self
+            .playback_stack_handoff
+            .is_some_and(|handoff| !handoff.finished(now))
+            || wheel_steps.unsigned_abs() > 1;
         let from_scroll_px = self
             .playback_stack_handoff
             .filter(|handoff| !handoff.finished(now))
@@ -954,8 +1039,16 @@ impl StageLyricsView {
                 .saturating_add(READING_STACK_FUTURE_ROWS)
                 .min(max_index),
             started_at: now,
+            duration: if continuous {
+                Duration::ZERO
+            } else {
+                LYRIC_READING_SCROLL_DURATION
+            },
         });
         self.reading_center_index = Some(next);
+        self.focus_from_index = Some(previous);
+        self.focus_started_at = Some(now);
+        self.focus_duration = LYRIC_READING_FOCUS_DURATION;
         self.motion_epoch = self.motion_epoch.wrapping_add(1);
         cx.notify();
     }
@@ -971,7 +1064,7 @@ impl StageLyricsView {
 
         if self
             .focus_started_at
-            .is_some_and(|started_at| started_at + LYRIC_FOCUS_TRANSITION_DURATION <= now)
+            .is_some_and(|started_at| started_at + self.focus_duration <= now)
         {
             self.focus_from_index = None;
             self.focus_started_at = None;
@@ -1008,7 +1101,7 @@ impl StageLyricsView {
             }
         }
         if let Some(started_at) = self.focus_started_at {
-            let deadline = started_at + LYRIC_FOCUS_TRANSITION_DURATION;
+            let deadline = started_at + self.focus_duration;
             if deadline > now {
                 window.request_invalidation_at(deadline, cx);
             }
@@ -1101,6 +1194,7 @@ impl Render for StageLyricsView {
         let anchor_y = viewport_height * LYRIC_ANCHOR_RATIO;
         let focus_from_index = self.focus_from_index;
         let focus_started_at = self.focus_started_at;
+        let focus_duration = self.focus_duration;
         let karaoke_epoch = self.karaoke_epoch;
         let motion_epoch = self.motion_epoch;
         // Explicit width sidesteps Taffy 0.11's percent-width text measurement
@@ -1177,13 +1271,15 @@ impl Render for StageLyricsView {
                 None
             };
 
+            let visual_active = if reading_mode { center_index } else { active };
             let row = render_lyric_row(
                 &lines[index],
                 lyric_text_width,
                 index,
-                active,
+                visual_active,
                 focus_from_index,
                 focus_started_at,
+                focus_duration,
                 frame_now,
                 motion_epoch,
                 viewport_blur,
@@ -1213,8 +1309,10 @@ impl Render for StageLyricsView {
             // transform. Only opacity is per-row: no glyph moves separately.
             let row_slot =
                 if handoff.is_some() && (previous_viewport_alpha - viewport_alpha).abs() > 0.001 {
+                    let scroll_duration =
+                        handoff.map_or(LYRIC_STACK_SCROLL_DURATION, |motion| motion.duration());
                     let animation = Animation::from_spec(
-                        AnimationSpec::new(LYRIC_STACK_SCROLL_DURATION).ease(lyric_stack_easing()),
+                        AnimationSpec::new(scroll_duration).ease(lyric_stack_easing()),
                     )
                     .with_property(AnimationProperty::opacity(
                         previous_viewport_alpha,
@@ -1300,6 +1398,7 @@ fn render_lyric_row(
     active: usize,
     focus_from_index: Option<usize>,
     focus_started_at: Option<Instant>,
+    focus_duration: Duration,
     frame_now: Instant,
     motion_epoch: u64,
     viewport_blur: f32,
@@ -1361,8 +1460,7 @@ fn render_lyric_row(
     // and abruptly blurry again at completion.
     let static_blur = if hovered { 0.0 } else { target_blur };
     let focus_transition = previous_active.is_some()
-        && focus_started_at
-            .is_some_and(|started_at| frame_now < started_at + LYRIC_FOCUS_TRANSITION_DURATION);
+        && focus_started_at.is_some_and(|started_at| frame_now < started_at + focus_duration);
     let base_alpha = if focus_transition {
         previous_alpha.max(target_alpha)
     } else {
@@ -1392,16 +1490,15 @@ fn render_lyric_row(
             || (previous_alpha - target_alpha).abs() > 0.0001)
     {
         let safe_alpha = base_alpha.max(0.0001);
-        let animation = Animation::from_spec(
-            AnimationSpec::new(LYRIC_FOCUS_TRANSITION_DURATION).ease(Easing::InOutCubic),
-        )
-        .with_property(AnimationProperty::scale_opacity(
-            previous_scale / target_scale.max(0.0001),
-            1.0,
-            (previous_alpha / safe_alpha).clamp(0.0, 1.0),
-            (target_alpha / safe_alpha).clamp(0.0, 1.0),
-            TransformOrigin::new(0.0, 1.0),
-        ));
+        let animation =
+            Animation::from_spec(AnimationSpec::new(focus_duration).ease(Easing::InOutCubic))
+                .with_property(AnimationProperty::scale_opacity(
+                    previous_scale / target_scale.max(0.0001),
+                    1.0,
+                    (previous_alpha / safe_alpha).clamp(0.0, 1.0),
+                    (target_alpha / safe_alpha).clamp(0.0, 1.0),
+                    TransformOrigin::new(0.0, 1.0),
+                ));
         text = text
             .with_animation(
                 ElementId::NamedInteger(
@@ -1470,29 +1567,27 @@ fn render_lyric_row(
             });
     }
 
-    if !reading_mode {
-        row = row.child(
-            div()
-                .id(ElementId::named_usize("lyric-time", index))
-                .absolute()
-                .right(px(10.0))
-                .top(px(13.0))
-                .min_w(px(88.0))
-                .px_2p5()
-                .py_1()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .opacity(if interactive && hovered { 1.0 } else { 0.0 })
-                .transition(hover_transition())
-                .bg(dark::scrim(0.28))
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(dark::white(0.92))
-                .child(line.time_label.clone()),
-        );
-    }
+    row = row.child(
+        div()
+            .id(ElementId::named_usize("lyric-time", index))
+            .absolute()
+            .right(px(10.0))
+            .top(px(13.0))
+            .min_w(px(88.0))
+            .px_2p5()
+            .py_1()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(if interactive && hovered { 1.0 } else { 0.0 })
+            .transition(hover_transition())
+            .bg(dark::scrim(0.28))
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(dark::white(0.92))
+            .child(line.time_label.clone()),
+    );
 
     if !interactive {
         return row.into_any_element();
@@ -1604,20 +1699,9 @@ fn lyric_visual_profile(
     active: usize,
     viewport_alpha: f32,
     viewport_blur: f32,
-    reading_mode: bool,
+    _reading_mode: bool,
     depth_blur_active: bool,
 ) -> (f32, f32) {
-    if reading_mode {
-        return (
-            1.0,
-            if depth_blur_active {
-                viewport_blur.clamp(0.0, LYRIC_VIEWPORT_MAX_BLUR_PX)
-            } else {
-                0.0
-            },
-        );
-    }
-
     // QueMusic keeps inactive rows around 0.5 opacity and promotes only the current row. Focus
     // alpha is independent from the viewport field; callers may pass viewport_alpha=1 when the
     // row container owns edge fade through renderer translation_opacity. Blur remains text-only.
@@ -1641,8 +1725,8 @@ fn lyric_focus_alpha(distance: f32) -> f32 {
 }
 
 #[inline]
-fn lyric_focus_scale(index: usize, active: usize, reading_mode: bool) -> f32 {
-    if !reading_mode && index == active {
+fn lyric_focus_scale(index: usize, active: usize, _reading_mode: bool) -> f32 {
+    if index == active {
         LYRIC_ACTIVE_SCALE
     } else {
         1.0
@@ -1652,12 +1736,9 @@ fn lyric_focus_scale(index: usize, active: usize, reading_mode: bool) -> f32 {
 // Standalone helper retained for focused regression tests.
 fn lyric_focus_profile(
     distance: usize,
-    reading_mode: bool,
+    _reading_mode: bool,
     _depth_blur_active: bool,
 ) -> (f32, f32) {
-    if reading_mode {
-        return (1.0, 0.0);
-    }
     (lyric_focus_alpha(distance as f32), 0.0)
 }
 
@@ -1718,18 +1799,6 @@ fn next_karaoke_timestamp(line: &StageLyricLine, position_ms: u64) -> Option<u64
                     Some(next_timestamp.map_or(word_end, |current| current.min(word_end)));
             }
         }
-
-        let visual_word = bounded_sustained_word(
-            word,
-            line.words.get(word_index + 1).map(|next| next.timestamp_ms),
-        );
-        if let Some(release_timestamp) = sustained_tail_end_timestamp(&visual_word)
-            && release_timestamp > position_ms
-        {
-            next_timestamp = Some(
-                next_timestamp.map_or(release_timestamp, |current| current.min(release_timestamp)),
-            );
-        }
     }
 
     next_timestamp
@@ -1771,6 +1840,23 @@ fn is_cjk_text(text: &str) -> bool {
     })
 }
 
+/// Long-note emphasis follows sung content only. Punctuation, dashes, ellipses,
+/// musical notes and other symbols keep their normal reveal without scaling,
+/// glow or glyph-sweep participation.
+#[inline]
+fn is_lyric_content_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+}
+
+fn lyric_content_count(text: &str) -> usize {
+    text.chars().filter(|ch| is_lyric_content_char(*ch)).count()
+}
+
+fn lyric_has_symbols(text: &str) -> bool {
+    text.chars()
+        .any(|ch| !ch.is_whitespace() && !is_lyric_content_char(ch))
+}
+
 #[inline]
 fn should_emphasize_sustained_word(word: &StageLyricWord) -> bool {
     let Some(duration_ms) = word.duration_ms else {
@@ -1781,7 +1867,8 @@ fn should_emphasize_sustained_word(word: &StageLyricWord) -> bool {
     }
 
     let text = word.text.trim();
-    if text.is_empty() {
+    let content = lyric_content_count(text);
+    if content == 0 {
         return false;
     }
     if is_cjk_text(text) {
@@ -1789,9 +1876,8 @@ fn should_emphasize_sustained_word(word: &StageLyricWord) -> bool {
     }
 
     // AMLL intentionally keeps emphasis on short Latin words/syllables so a long phrase does not
-    // scale and glow as one oversized block.
-    let chars = text.chars().count();
-    (2..=7).contains(&chars)
+    // scale and glow as one oversized block. Punctuation does not count toward the syllable size.
+    (2..=7).contains(&content)
 }
 
 #[inline]
@@ -1800,27 +1886,23 @@ fn sustained_time_envelope(word: &StageLyricWord, position_ms: u64) -> f32 {
         return 0.0;
     };
     let start_ms = word.timestamp_ms;
-    let end_ms = start_ms.saturating_add(duration_ms);
     if position_ms < start_ms {
         return 0.0;
     }
-    let (attack_ms, release_ms) = sustained_attack_release_ms(word).unwrap_or((280, 320));
-    if position_ms >= end_ms.saturating_add(release_ms) {
-        return 0.0;
-    }
-    let attack_ms = attack_ms.min(duration_ms);
+    let attack_ms = sustained_attack_ms(word)
+        .unwrap_or(280)
+        .min(duration_ms)
+        .max(1);
     if position_ms < start_ms.saturating_add(attack_ms) {
-        smootherstep01(position_ms.saturating_sub(start_ms) as f32 / attack_ms.max(1) as f32)
-    } else if position_ms < end_ms {
-        1.0
+        smootherstep01(position_ms.saturating_sub(start_ms) as f32 / attack_ms as f32)
     } else {
-        // At 100% highlight, keep the glyph enlarged and settle afterwards.
-        1.0 - smootherstep01(position_ms.saturating_sub(end_ms) as f32 / release_ms.max(1) as f32)
+        // Hold the peak until the next authored onset/line takes over. A long
+        // note must not visibly shrink back while the syllable is still sung.
+        1.0
     }
 }
 
 /// The next authored onset bounds the previous note's visible hold.
-/// Its smooth release continues after that onset rather than snapping.
 fn bounded_sustained_word(word: &StageLyricWord, next_start_ms: Option<u64>) -> StageLyricWord {
     let mut visual = word.clone();
     if let Some(next_start_ms) = next_start_ms
@@ -1832,26 +1914,68 @@ fn bounded_sustained_word(word: &StageLyricWord, next_start_ms: Option<u64>) -> 
     visual
 }
 
+/// A long note holds its peak through the next authored onset, then releases as
+/// one group. The release window is anchored to the next onset (not the note's
+/// own end), so a gap before the next syllable does not shrink the note early.
+fn sustained_word_release(
+    word: &StageLyricWord,
+    next_start_ms: Option<u64>,
+    position_ms: u64,
+) -> f32 {
+    if position_ms < word.timestamp_ms {
+        return 0.0;
+    }
+    let Some(duration_ms) = word.duration_ms.filter(|duration| *duration > 0) else {
+        return 1.0;
+    };
+    let Some(next_start_ms) = next_start_ms else {
+        return 1.0;
+    };
+    let release_start_ms = next_start_ms.max(word.timestamp_ms.saturating_add(duration_ms));
+    if position_ms <= release_start_ms {
+        return 1.0;
+    }
+    let elapsed = position_ms - release_start_ms;
+    if elapsed >= SUSTAINED_RELEASE_MS {
+        return 0.0;
+    }
+    1.0 - smootherstep01(elapsed as f32 / SUSTAINED_RELEASE_MS as f32)
+}
+
+fn sustained_release_frame_delay(
+    word: &StageLyricWord,
+    next_start_ms: Option<u64>,
+    position_ms: u64,
+) -> Option<Duration> {
+    if position_ms < word.timestamp_ms {
+        return None;
+    }
+    let duration_ms = word.duration_ms.filter(|duration| *duration > 0)?;
+    let next_start_ms = next_start_ms?;
+    let release_start_ms = next_start_ms.max(word.timestamp_ms.saturating_add(duration_ms));
+    (position_ms >= release_start_ms && position_ms < release_start_ms + SUSTAINED_RELEASE_MS)
+        .then_some(SUSTAINED_TRANSITION_FRAME_INTERVAL)
+}
+
 /// The note envelope is authored-time driven. Request short invalidations
 /// ONLY while the scalar envelope is changing; a steady sustained vowel
 /// costs zero scheduled layout frames and retains its GPU word reveal.
 fn sustained_transition_frame_delay(word: &StageLyricWord, position_ms: u64) -> Option<Duration> {
     let duration_ms = word.duration_ms.filter(|duration| *duration > 0)?;
-    let (attack_ms, release_ms) = sustained_attack_release_ms(word)?;
+    let attack_ms = sustained_attack_ms(word)?.min(duration_ms);
     let elapsed_ms = position_ms.checked_sub(word.timestamp_ms)?;
-    if elapsed_ms >= duration_ms.saturating_add(release_ms) {
+    if elapsed_ms >= duration_ms {
         return None;
     }
-    (elapsed_ms < attack_ms.min(duration_ms) || elapsed_ms >= duration_ms)
-        .then_some(SUSTAINED_TRANSITION_FRAME_INTERVAL)
+    (elapsed_ms < attack_ms).then_some(SUSTAINED_TRANSITION_FRAME_INTERVAL)
 }
 
 /// A long note is a sequence of stationary glyphs, not a floating word.
 /// Keep the authored word as a single non-wrapping flex item and transform only
-/// its individual characters. Whitespace stays outside the visual envelope.
+/// its individual characters. Whitespace and symbols outside the visual envelope.
 #[inline]
 fn sustained_glyph_count(text: &str) -> usize {
-    text.chars().filter(|ch| !ch.is_whitespace()).count()
+    lyric_content_count(text)
 }
 
 /// Apple Music-style long-note motion: a gentle highlight travels across the
@@ -1868,14 +1992,11 @@ fn sustained_glyph_focus(progress: f32, index: usize, count: usize) -> f32 {
     let start = index as f32 * segment;
     let progress = progress.clamp(0.0, 1.0);
 
-    // A soft, overlapping attack replaces the sharp per-character pop.
-    let arrival = smootherstep01((progress - start) / (segment * 0.75));
-    // The travelling peak decays over multiple glyphs rather than snapping
-    // back as soon as the next glyph begins.
-    let rolloff = 1.0 - smootherstep01((progress - start - segment * 0.55) / (segment * 2.2));
-    // Keep a restrained shared sustain until the *word* release envelope
-    // settles every glyph together, including the final letter.
-    arrival * (0.28 + 0.72 * rolloff)
+    // A soft, overlapping attack replaces the sharp per-character pop. Once a
+    // glyph has been reached it stays lifted until the whole word releases as
+    // one group; a travelling rolloff made the word visibly contract/recover
+    // while the note was still being sung.
+    smootherstep01((progress - start) / (segment * 0.75)).clamp(0.0, 1.0)
 }
 
 fn sustained_glyph_transition_frame_delay(
@@ -1884,7 +2005,7 @@ fn sustained_glyph_transition_frame_delay(
     position_ms: u64,
 ) -> Option<Duration> {
     let count = sustained_glyph_count(original.text.as_str());
-    if (2..=12).contains(&count)
+    if (1..=12).contains(&count)
         && let Some(duration_ms) = visual.duration_ms
         && position_ms >= visual.timestamp_ms
         && position_ms < visual.timestamp_ms.saturating_add(duration_ms)
@@ -1899,16 +2020,14 @@ fn sustained_glyph_transition_frame_delay(
 #[allow(clippy::too_many_arguments)]
 fn karaoke_sustained_glyphs(
     word: &StageLyricWord,
-    visual_word: &StageLyricWord,
     progress: f32,
-    position_ms: u64,
     is_last_word: bool,
+    release_factor: f32,
 ) -> gpui::AnyElement {
     let glyph_count = sustained_glyph_count(word.text.as_str());
     // Text geometry stays fixed: only compositor paint transforms change.
     // Unlike a pronounced bounce, the iPad reference uses a subtle swell.
     let peak_scale = if is_last_word { 1.045 } else { 1.035 };
-    let release = sustained_time_envelope(visual_word, position_ms);
     let mut line = div().flex().flex_none().items_end().whitespace_nowrap();
     let mut glyph_index = 0usize;
 
@@ -1919,21 +2038,33 @@ fn karaoke_sustained_glyphs(
             continue;
         }
 
-        let focus = sustained_glyph_focus(progress, glyph_index, glyph_count) * release;
-        let letter_progress = (progress * glyph_count as f32 - glyph_index as f32).clamp(0.0, 1.0);
+        let content = is_lyric_content_char(ch);
+        let focus = if content {
+            sustained_glyph_focus(progress, glyph_index, glyph_count)
+        } else {
+            0.0
+        };
+        let letter_progress = if content {
+            (progress * glyph_count as f32 - glyph_index as f32).clamp(0.0, 1.0)
+        } else {
+            progress
+        };
         // Long notes use a continuous per-glyph luminance sweep instead of
         // constructing two text elements, a mask and an AnimationSpec for
-        // every letter at 60 Hz. Ordinary karaoke keeps its precise reveal.
+        // every letter at 60 Hz. Punctuation still reveals normally but never
+        // joins the long-note scale/glow sweep.
         let brightness = 0.64 + 0.36 * smootherstep01(letter_progress);
         let glyph = div()
             .flex_none()
             .whitespace_nowrap()
             .text_color(dark::white(brightness))
             .child(character)
-            .scale(1.0 + (peak_scale - 1.0) * focus)
+            .scale(1.0 + (peak_scale - 1.0) * focus * release_factor.clamp(0.0, 1.0))
             .transform_origin(TransformOrigin::new(0.5, 0.65));
         line = line.child(glyph);
-        glyph_index += 1;
+        if content {
+            glyph_index += 1;
+        }
     }
     line.into_any_element()
 }
@@ -1955,22 +2086,6 @@ fn sustained_visual_emphasis(
         scale: 1.0 + (peak.scale.clamp(1.0, 1.09) - 1.0) * envelope,
         lift_px: peak.lift_px * envelope,
     }
-}
-
-fn sustained_tail_active(
-    original: &StageLyricWord,
-    visual: &StageLyricWord,
-    position_ms: u64,
-) -> bool {
-    if !should_emphasize_sustained_word(original) {
-        return false;
-    }
-    let Some(duration_ms) = visual.duration_ms.filter(|duration| *duration > 0) else {
-        return false;
-    };
-    let end_ms = visual.timestamp_ms.saturating_add(duration_ms);
-    let (_, release_ms) = sustained_attack_release_ms(visual).unwrap_or((280, 320));
-    position_ms >= end_ms && position_ms < end_ms.saturating_add(release_ms)
 }
 
 fn sustained_word_emphasis(
@@ -2046,25 +2161,9 @@ fn word_reveal_remaining_duration(word: &StageLyricWord, position_ms: u64) -> Op
     (position_ms < end_ms).then(|| Duration::from_millis(end_ms - position_ms))
 }
 
-fn sustained_attack_release_ms(word: &StageLyricWord) -> Option<(u64, u64)> {
+fn sustained_attack_ms(word: &StageLyricWord) -> Option<u64> {
     let duration_ms = word.duration_ms.filter(|duration| *duration > 0)?;
-    Some((
-        (duration_ms as f32 * 0.22).clamp(280.0, 440.0) as u64,
-        (duration_ms as f32 * 0.20).clamp(260.0, 420.0) as u64,
-    ))
-}
-
-fn sustained_tail_end_timestamp(word: &StageLyricWord) -> Option<u64> {
-    if !should_emphasize_sustained_word(word) {
-        return None;
-    }
-    let duration_ms = word.duration_ms?;
-    let (_, release_ms) = sustained_attack_release_ms(word)?;
-    Some(
-        word.timestamp_ms
-            .saturating_add(duration_ms)
-            .saturating_add(release_ms),
-    )
+    Some((duration_ms as f32 * 0.22).clamp(280.0, 440.0) as u64)
 }
 
 fn sustained_word_peak_emphasis(
@@ -2130,12 +2229,18 @@ fn karaoke_word(
         && playback_animating
         && word_reveal_remaining_duration(word, position_ms).is_some();
     let visual_word = bounded_sustained_word(word, next_word_start_ms);
-    let emphasize = should_emphasize_sustained_word(word)
-        && (is_current_word || sustained_tail_active(word, &visual_word, position_ms));
+    let release_factor = sustained_word_release(word, next_word_start_ms, position_ms);
+    let emphasize = should_emphasize_sustained_word(word) && release_factor > 0.0;
     // Long Latin/CJK syllables are rendered as independent character zooms,
-    // while still wrapping as one authored word. Do not scale the word as a block.
-    if emphasize && (2..=12).contains(&sustained_glyph_count(word.text.as_str())) {
-        return karaoke_sustained_glyphs(word, &visual_word, progress, position_ms, is_last_word);
+    // while still wrapping as one authored word. Words that mix in punctuation
+    // always use the per-glyph path so symbols never scale with the note.
+    let content_count = sustained_glyph_count(word.text.as_str());
+    let has_symbols = lyric_has_symbols(word.text.as_str());
+    let per_glyph = content_count > 0
+        && (content_count >= 2 || has_symbols)
+        && (content_count <= 12 || has_symbols);
+    if emphasize && per_glyph {
+        return karaoke_sustained_glyphs(word, progress, is_last_word, release_factor);
     }
     // Never replace the animated glyph at precisely 100% reveal. Keep its
     // transform and glow until the post-completion settling tail finishes.
@@ -2179,6 +2284,12 @@ fn karaoke_word(
         sustained_word_emphasis(word, position_ms, true, is_last_word)
     } else {
         sustained_visual_emphasis(word, &visual_word, position_ms, is_last_word)
+    };
+    let emphasis = SustainedWordEmphasis {
+        glow_alpha: emphasis.glow_alpha * release_factor,
+        glow_blur_px: emphasis.glow_blur_px,
+        scale: 1.0 + (emphasis.scale - 1.0) * release_factor,
+        lift_px: emphasis.lift_px * release_factor,
     };
     let mut root = div().relative().flex_none().whitespace_nowrap();
     if emphasize {
@@ -2291,7 +2402,8 @@ fn take_reading_wheel_steps(remainder: &mut f32, delta: f32) -> isize {
     if !delta.is_finite() {
         return 0;
     }
-    *remainder = (*remainder + delta.clamp(-192.0, 192.0)).clamp(-192.0, 192.0);
+    let max_delta = READING_WHEEL_STEP_PX * MAX_READING_SCROLL_ROWS_PER_EVENT as f32;
+    *remainder = (*remainder + delta.clamp(-max_delta, max_delta)).clamp(-max_delta, max_delta);
     let rows = ((*remainder).abs() / READING_WHEEL_STEP_PX)
         .floor()
         .min(MAX_READING_SCROLL_ROWS_PER_EVENT as f32) as isize;
@@ -2696,6 +2808,7 @@ mod tests {
             first_index: 0,
             last_index: 2,
             started_at: now,
+            duration: LYRIC_STACK_SCROLL_DURATION,
         };
         let anchor_y = 300.0;
         let second = playback_stack_row_top(1, 2, &prefix, anchor_y);
@@ -2717,6 +2830,21 @@ mod tests {
     }
 
     #[test]
+    fn zero_duration_handoff_is_immediate_for_continuous_wheel_input() {
+        let now = Instant::now();
+        let motion = LyricPlaybackStackHandoff {
+            from_scroll_px: 0.0,
+            to_scroll_px: 120.0,
+            first_index: 0,
+            last_index: 3,
+            started_at: now,
+            duration: Duration::ZERO,
+        };
+        assert_eq!(motion.scroll_px(now), 120.0);
+        assert!(motion.finished(now));
+    }
+
+    #[test]
     fn interrupted_scroll_uses_sampled_pixel_offset() {
         let now = Instant::now();
         let first = LyricPlaybackStackHandoff {
@@ -2725,6 +2853,7 @@ mod tests {
             first_index: 0,
             last_index: 3,
             started_at: now,
+            duration: LYRIC_STACK_SCROLL_DURATION,
         };
         let half_time = now + first.duration() / 2;
         let sampled = first.scroll_px(half_time);
@@ -2735,6 +2864,7 @@ mod tests {
             first_index: 0,
             last_index: 4,
             started_at: half_time,
+            duration: LYRIC_STACK_SCROLL_DURATION,
         };
         assert!((second.scroll_px(half_time) - sampled).abs() < 0.001);
         assert!((second.scroll_px(half_time + second.duration()) - 300.0).abs() < 0.001);
@@ -2793,11 +2923,15 @@ mod tests {
 
     #[test]
     fn current_line_focus_matches_quemusic_scale_and_opacity_channels() {
+        // A scaled retained text layer clips the last glyph of a full-width CJK line during the
+        // compositor scroll handoff. Opacity alone carries the focus emphasis.
+        assert_eq!(LYRIC_ACTIVE_SCALE, 1.0);
         assert_eq!(lyric_focus_alpha(0.0), LYRIC_ACTIVE_ALPHA);
         assert_eq!(lyric_focus_alpha(1.0), LYRIC_INACTIVE_ALPHA);
         assert_eq!(lyric_focus_scale(4, 4, false), LYRIC_ACTIVE_SCALE);
         assert_eq!(lyric_focus_scale(3, 4, false), 1.0);
-        assert_eq!(lyric_focus_scale(4, 4, true), 1.0);
+        assert_eq!(lyric_focus_scale(4, 4, true), LYRIC_ACTIVE_SCALE);
+        assert_eq!(lyric_focus_scale(3, 4, true), 1.0);
     }
 
     #[test]
@@ -2808,7 +2942,30 @@ mod tests {
         assert_eq!(take_reading_wheel_steps(&mut remainder, -24.0), -1);
         assert_eq!(remainder, 0.0);
         assert_eq!(take_reading_wheel_steps(&mut remainder, 48.0), 1);
-        assert_eq!(take_reading_wheel_steps(&mut remainder, -192.0), -3);
+        assert_eq!(take_reading_wheel_steps(&mut remainder, -192.0), -4);
+        assert_eq!(take_reading_wheel_steps(&mut remainder, -400.0), -8);
+    }
+
+    #[test]
+    fn rapid_lyric_cues_bound_the_scroll_duration() {
+        assert_eq!(
+            bounded_lyric_scroll_duration(90),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            bounded_lyric_scroll_duration(300),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            bounded_lyric_scroll_duration(10_000),
+            LYRIC_STACK_SCROLL_DURATION
+        );
+        assert_eq!(bounded_focus_duration(90), Duration::from_millis(160));
+        assert_eq!(bounded_focus_duration(300), Duration::from_millis(300));
+        assert_eq!(
+            bounded_focus_duration(10_000),
+            LYRIC_FOCUS_TRANSITION_DURATION
+        );
     }
 
     #[test]
@@ -2842,9 +2999,9 @@ mod tests {
         assert!(sustained_glyph_focus(0.37, 1, 4) > 0.5);
         // Earlier glyphs now hold a subtle lift instead of snapping flat
         // whenever the next letter begins.
-        assert!(sustained_glyph_focus(0.5, 0, 4) > 0.28);
-        assert!(sustained_glyph_focus(1.0, 0, 4) >= 0.28);
-        assert!(sustained_glyph_focus(1.0, 3, 4) > 0.8);
+        assert_eq!(sustained_glyph_focus(0.5, 0, 4), 1.0);
+        assert_eq!(sustained_glyph_focus(1.0, 0, 4), 1.0);
+        assert_eq!(sustained_glyph_focus(1.0, 3, 4), 1.0);
         assert_eq!(sustained_glyph_focus(0.5, 7, 4), 0.0);
 
         let word = StageLyricWord {
@@ -2854,15 +3011,16 @@ mod tests {
             byte_end: 5,
             text: SharedString::from("hello"),
         };
-        // A long syllable needs real intermediate frames, not merely two
-        // updates at its attack and release boundaries.
+        // A long syllable needs real intermediate frames while its glyph sweep
+        // is still moving; after the authored end the peak holds with no
+        // shrink-back tail, so no more animation frames are needed.
         assert_eq!(
             sustained_glyph_transition_frame_delay(&word, &word, 2_000),
             Some(SUSTAINED_TRANSITION_FRAME_INTERVAL),
         );
         assert_eq!(
             sustained_glyph_transition_frame_delay(&word, &word, 3_100),
-            Some(SUSTAINED_TRANSITION_FRAME_INTERVAL),
+            None
         );
         assert_eq!(
             sustained_glyph_transition_frame_delay(&word, &word, 3_500),
@@ -2882,16 +3040,18 @@ mod tests {
                     (sample - previous).abs() < 0.025,
                     "glyph {glyph} jumped at {progress}"
                 );
-                assert!((0.0..=1.0).contains(&sample));
+                assert!(
+                    (0.0..=1.0).contains(&sample),
+                    "glyph {glyph} sample {sample} at {progress}"
+                );
                 previous = sample;
             }
         }
         let first = sustained_glyph_focus(1.0, 0, count);
         let last = sustained_glyph_focus(1.0, count - 1, count);
-        assert!(first >= 0.28);
-        assert!(last > first);
-        // End-of-word scale stays continuous: all characters use the same
-        // smooth release envelope, not a special last-letter snap.
+        assert_eq!(first, 1.0);
+        assert_eq!(last, 1.0);
+        // Completion holds the peak until the next onset; no shrink-back tail.
         let word = StageLyricWord {
             timestamp_ms: 1_000,
             duration_ms: Some(2_000),
@@ -2900,9 +3060,53 @@ mod tests {
             text: SharedString::from("whoa-oh"),
         };
         let held = sustained_time_envelope(&word, 3_000);
-        let settling = sustained_time_envelope(&word, 3_150);
+        let after_completion = sustained_time_envelope(&word, 3_150);
         assert_eq!(held, 1.0);
-        assert!(settling > 0.0 && settling < held);
+        assert_eq!(after_completion, 1.0);
+    }
+
+    #[test]
+    fn sustained_release_holds_through_gaps_then_settles_as_one_group() {
+        let word = StageLyricWord {
+            timestamp_ms: 1_000,
+            duration_ms: Some(2_000),
+            byte_start: 0,
+            byte_end: 6,
+            text: SharedString::from("whoa-oh"),
+        };
+        assert_eq!(sustained_word_release(&word, Some(3_200), 2_999), 1.0);
+        assert_eq!(sustained_word_release(&word, Some(3_200), 3_100), 1.0);
+        assert_eq!(sustained_word_release(&word, Some(3_200), 3_200), 1.0);
+        let releasing = sustained_word_release(&word, Some(3_200), 3_320);
+        assert!(releasing > 0.0 && releasing < 1.0);
+        assert_eq!(sustained_word_release(&word, Some(3_200), 3_440), 0.0);
+        assert_eq!(
+            sustained_release_frame_delay(&word, Some(3_200), 3_100),
+            None
+        );
+        assert_eq!(
+            sustained_release_frame_delay(&word, Some(3_200), 3_200),
+            Some(SUSTAINED_TRANSITION_FRAME_INTERVAL)
+        );
+        assert_eq!(
+            sustained_release_frame_delay(&word, Some(3_200), 3_320),
+            Some(SUSTAINED_TRANSITION_FRAME_INTERVAL)
+        );
+        assert_eq!(
+            sustained_release_frame_delay(&word, Some(3_200), 3_440),
+            None
+        );
+
+        let mut previous = sustained_word_release(&word, Some(3_200), 3_199);
+        for position_ms in 3_200..=3_450 {
+            let sample = sustained_word_release(&word, Some(3_200), position_ms);
+            assert!(
+                (sample - previous).abs() < 0.03,
+                "release jumped at {position_ms}: {previous} -> {sample}"
+            );
+            assert!((0.0..=1.0).contains(&sample));
+            previous = sample;
+        }
     }
 
     #[test]
@@ -2944,12 +3148,31 @@ mod tests {
         assert!(attack > 0.0 && attack < 1.0);
         assert_eq!(sustain, 1.0);
         assert_eq!(completed, 1.0);
-        assert!(release > 0.0 && release < 1.0);
-        assert_eq!(sustained_time_envelope(&word, 3_400), 0.0);
+        assert_eq!(release, 1.0);
+        assert_eq!(sustained_time_envelope(&word, 3_400), 1.0);
     }
 
     #[test]
-    fn sustained_animation_samples_only_the_attack_and_release() {
+    fn sustained_emphasis_ignores_symbol_only_words() {
+        let symbol_only = StageLyricWord {
+            timestamp_ms: 1_000,
+            duration_ms: Some(2_000),
+            byte_start: 0,
+            byte_end: 3,
+            text: SharedString::from("——…"),
+        };
+        let mixed = StageLyricWord {
+            text: SharedString::from("Oh..."),
+            ..symbol_only.clone()
+        };
+        assert!(!should_emphasize_sustained_word(&symbol_only));
+        assert_eq!(sustained_glyph_count(symbol_only.text.as_str()), 0);
+        assert!(should_emphasize_sustained_word(&mixed));
+        assert_eq!(sustained_glyph_count(mixed.text.as_str()), 2);
+    }
+
+    #[test]
+    fn sustained_animation_samples_only_the_attack() {
         let word = StageLyricWord {
             timestamp_ms: 1_000,
             duration_ms: Some(2_000),
@@ -2966,16 +3189,12 @@ mod tests {
             sustained_transition_frame_delay(&word, 1_180),
             Some(SUSTAINED_TRANSITION_FRAME_INTERVAL)
         );
+        // The attack ends at +440ms; the note then holds without frame churn.
+        assert_eq!(sustained_transition_frame_delay(&word, 1_500), None);
         assert_eq!(sustained_transition_frame_delay(&word, 2_000), None);
         assert_eq!(sustained_transition_frame_delay(&word, 2_850), None);
-        assert_eq!(
-            sustained_transition_frame_delay(&word, 3_000),
-            Some(SUSTAINED_TRANSITION_FRAME_INTERVAL)
-        );
-        assert_eq!(
-            sustained_transition_frame_delay(&word, 3_200),
-            Some(SUSTAINED_TRANSITION_FRAME_INTERVAL)
-        );
+        assert_eq!(sustained_transition_frame_delay(&word, 3_000), None);
+        assert_eq!(sustained_transition_frame_delay(&word, 3_200), None);
         assert_eq!(sustained_transition_frame_delay(&word, 3_400), None);
     }
 
@@ -2988,15 +3207,10 @@ mod tests {
             byte_end: 3,
             text: SharedString::from("啊"),
         };
-        let (attack, release) = sustained_attack_release_ms(&word).unwrap();
+        let attack = sustained_attack_ms(&word).unwrap();
         let attack_end = word.timestamp_ms + attack;
         let word_end = word.timestamp_ms + 2_000;
-        let release_end = word_end + release;
-        let times = [
-            (attack_end - 1, attack_end),
-            (word_end - 1, word_end),
-            (release_end - 1, release_end),
-        ];
+        let times = [(attack_end - 1, attack_end), (word_end - 1, word_end)];
         for (before, after) in times {
             let previous = sustained_time_envelope(&word, before);
             let current = sustained_time_envelope(&word, after);
@@ -3008,7 +3222,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_syllables_release_before_next_word_without_moving_mask() {
+    fn overlapping_syllables_hold_until_next_onset_without_moving_mask() {
         let original = StageLyricWord {
             timestamp_ms: 1_000,
             duration_ms: Some(3_000),
@@ -3018,17 +3232,15 @@ mod tests {
         };
         let visual = bounded_sustained_word(&original, Some(2_600));
         assert_eq!(visual.duration_ms, Some(1_600));
-        let tail_end = sustained_tail_end_timestamp(&visual).unwrap();
-        assert!(tail_end > 2_600);
         assert_eq!(sustained_time_envelope(&visual, 2_500), 1.0);
         assert_eq!(sustained_time_envelope(&visual, 2_600), 1.0);
-        assert!(sustained_tail_active(&original, &visual, 2_600));
+        // Completion keeps the authored peak; there is no shrink-back tail.
         let at_completion = sustained_visual_emphasis(&original, &visual, 2_600, false);
-        let settling = sustained_visual_emphasis(&original, &visual, (2_600 + tail_end) / 2, false);
-        assert!(at_completion.scale > settling.scale && settling.scale > 1.0);
-        assert!(at_completion.glow_alpha > settling.glow_alpha && settling.glow_alpha > 0.0);
-        assert!(!sustained_tail_active(&original, &visual, tail_end));
-        assert_eq!(sustained_time_envelope(&visual, tail_end), 0.0);
+        let after_completion = sustained_visual_emphasis(&original, &visual, 2_800, false);
+        assert!((at_completion.scale - after_completion.scale).abs() < 0.0001);
+        assert!((at_completion.glow_alpha - after_completion.glow_alpha).abs() < 0.0001);
+        assert!(at_completion.scale > 1.0);
+        assert!(at_completion.glow_alpha > 0.0);
         // The original timed-word reveal still uses its source duration.
         assert!((word_reveal_progress(&original, 2_500) - 0.5).abs() < 0.001);
 
@@ -3042,7 +3254,7 @@ mod tests {
     }
 
     #[test]
-    fn sustained_scale_uses_full_attack_release_without_early_clipping() {
+    fn sustained_scale_holds_the_peak_after_completion() {
         let word = StageLyricWord {
             timestamp_ms: 1_000,
             duration_ms: Some(4_000),
@@ -3050,33 +3262,30 @@ mod tests {
             byte_end: 3,
             text: SharedString::from("啊"),
         };
-        let (attack, release) = sustained_attack_release_ms(&word).unwrap();
+        let attack = sustained_attack_ms(&word).unwrap();
         let early = sustained_word_emphasis(&word, 1_000 + attack / 4, true, true);
         let middle = sustained_word_emphasis(&word, 1_000 + attack / 2, true, true);
         let late = sustained_word_emphasis(&word, 1_000 + attack * 3 / 4, true, true);
         let held = sustained_word_emphasis(&word, 3_000, true, true);
         assert!(1.0 < early.scale && early.scale < middle.scale);
         assert!(middle.scale < late.scale && late.scale < held.scale);
-        // The peak can change with the visual design. Assert that the held
-        // sample reaches the authored peak without early clipping, rather
-        // than pinning an obsolete hard-coded scale from an older animation.
+
         let expected_peak = sustained_word_peak_emphasis(&word, true)
             .scale
             .clamp(1.0, 1.09);
         assert!((held.scale - expected_peak).abs() < 0.0001);
 
+        // At and after the authored end the current word keeps the peak; the
+        // next onset/line removes it instead of a shrink-back animation.
         let completed = sustained_word_emphasis(&word, 5_000, true, true);
-        let settling = sustained_word_emphasis(&word, 5_000 + release / 2, true, true);
+        let after_completion = sustained_word_emphasis(&word, 5_400, true, true);
         assert!((completed.scale - held.scale).abs() < 0.0001);
-        assert!(1.0 < settling.scale && settling.scale < held.scale);
-        assert_eq!(
-            sustained_word_emphasis(&word, 5_000 + release, true, true).scale,
-            1.0
-        );
+        assert!((after_completion.scale - held.scale).abs() < 0.0001);
+        assert!((after_completion.glow_alpha - held.glow_alpha).abs() < 0.0001);
     }
 
     #[test]
-    fn sustained_emphasis_stays_visible_during_the_hold_and_releases_near_end() {
+    fn sustained_emphasis_stays_visible_through_completion() {
         let word = StageLyricWord {
             timestamp_ms: 5_000,
             duration_ms: Some(3_000),
@@ -3088,22 +3297,18 @@ mod tests {
         let middle = sustained_word_emphasis(&word, 6_500, true, false);
         let near_end = sustained_word_emphasis(&word, 7_900, true, false);
         let completed = sustained_word_emphasis(&word, 8_000, true, false);
-        let (_, release) = sustained_attack_release_ms(&word).unwrap();
-        let settling = sustained_word_emphasis(&word, 8_000 + release / 2, true, false);
-        let ended = sustained_word_emphasis(&word, 8_000 + release, true, false);
+        let after_completion = sustained_word_emphasis(&word, 8_500, true, false);
 
         assert!(middle.glow_alpha > 0.0);
         assert!(middle.scale > 1.0);
         assert_eq!(near_end.glow_alpha, middle.glow_alpha);
         assert_eq!(completed.scale, middle.scale);
-        assert!(settling.glow_alpha > 0.0 && settling.glow_alpha < middle.glow_alpha);
-        assert!(settling.scale > 1.0 && settling.scale < middle.scale);
-        assert_eq!(ended.glow_alpha, 0.0);
-        assert_eq!(ended.scale, 1.0);
+        assert_eq!(after_completion.glow_alpha, middle.glow_alpha);
+        assert_eq!(after_completion.scale, middle.scale);
     }
 
     #[test]
-    fn sustained_completion_uses_zero_velocity_curve_and_does_not_snap() {
+    fn sustained_completion_holds_without_a_shrink_back() {
         let word = StageLyricWord {
             timestamp_ms: 1_000,
             duration_ms: Some(2_000),
@@ -3111,21 +3316,21 @@ mod tests {
             byte_end: 3,
             text: SharedString::from("啊"),
         };
-        let (attack_ms, release_ms) = sustained_attack_release_ms(&word).unwrap();
+        let attack_ms = sustained_attack_ms(&word).unwrap();
         let attack_end = 1_000 + attack_ms;
         let end_ms = 3_000;
-        let final_ms = end_ms + release_ms;
 
-        for (before, after) in [
-            (attack_end - 1, attack_end),
-            (end_ms - 1, end_ms),
-            (final_ms - 1, final_ms),
-        ] {
+        for (before, after) in [(attack_end - 1, attack_end), (end_ms - 1, end_ms)] {
             let first = sustained_word_emphasis(&word, before, true, true);
             let second = sustained_word_emphasis(&word, after, true, true);
             assert!((first.scale - second.scale).abs() < 0.0001);
             assert!((first.glow_alpha - second.glow_alpha).abs() < 0.0001);
         }
+        let held = sustained_word_emphasis(&word, end_ms, true, true);
+        assert!(
+            (held.scale - sustained_word_emphasis(&word, end_ms + 600, true, true).scale).abs()
+                < 0.0001
+        );
         assert!((smootherstep01(0.5) - 0.5).abs() < 0.0001);
         assert!(smootherstep01(0.1) < smoothstep01(0.1));
         assert!(smootherstep01(0.9) > smoothstep01(0.9));
@@ -3166,13 +3371,27 @@ mod tests {
             lyric_focus_profile(5, false, true),
             (LYRIC_INACTIVE_ALPHA, 0.0)
         );
-        assert_eq!(lyric_focus_profile(2, true, true), (1.0, 0.0));
+        assert_eq!(
+            lyric_focus_profile(2, true, true),
+            (LYRIC_INACTIVE_ALPHA, 0.0)
+        );
+        assert_eq!(
+            lyric_focus_profile(0, true, true),
+            (LYRIC_ACTIVE_ALPHA, 0.0)
+        );
 
         let active = lyric_visual_profile(10, 10, 0.8, 2.0, false, true);
         let inactive = lyric_visual_profile(12, 10, 0.8, 2.0, false, true);
         assert!(active.0 > inactive.0);
         assert_eq!(active.1, 2.0);
         assert_eq!(inactive.1, 2.0);
+
+        // Manual reading keeps one focused row; it must not force every visible
+        // line to full white.
+        let reading_center = lyric_visual_profile(10, 10, 0.5, 2.0, true, true);
+        let reading_neighbor = lyric_visual_profile(12, 10, 0.5, 2.0, true, true);
+        assert!(reading_center.0 > reading_neighbor.0);
+        assert!(reading_neighbor.0 > 0.0 && reading_neighbor.0 < LYRIC_INACTIVE_ALPHA);
     }
 
     #[test]
@@ -3247,7 +3466,7 @@ mod tests {
     }
 
     #[test]
-    fn karaoke_leaf_owns_word_boundaries_and_release_deadlines() {
+    fn karaoke_leaf_owns_word_boundaries_and_end_deadlines() {
         let line = StageLyricLine {
             timestamp_ms: 1_000,
             text: SharedString::from("啊好"),
@@ -3272,11 +3491,7 @@ mod tests {
             time_label: SharedString::new_static(""),
         };
 
-        let release = sustained_tail_end_timestamp(&line.words[0]).unwrap();
-        assert_eq!(
-            next_karaoke_timestamp(&line, 1_100),
-            Some(release.min(3_000))
-        );
+        assert_eq!(next_karaoke_timestamp(&line, 1_100), Some(3_000));
         assert_eq!(next_karaoke_timestamp(&line, 2_999), Some(3_000));
         assert_eq!(next_karaoke_timestamp(&line, 3_100), Some(3_400));
         assert_eq!(next_karaoke_timestamp(&line, 3_400), None);

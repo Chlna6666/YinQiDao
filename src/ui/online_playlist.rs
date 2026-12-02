@@ -10,8 +10,8 @@ use crate::{
         image_cache,
         shell::{MusicApp, OnlinePlaylistViewData, app_listener},
         theme::{
-            self, ACCENT_RED, BORDER_CARD, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TEXT_WHITE,
-            format_time, press_transition, themed_icon,
+            self, ACCENT_RED, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TEXT_WHITE, format_time,
+            press_transition, themed_icon,
         },
     },
 };
@@ -62,25 +62,30 @@ pub(super) fn render<V: 'static>(
         .gap_3p5()
         // Top compact navigation
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .cursor_pointer()
-                .text_sm()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(TEXT_SECONDARY)
-                .hover(|s| s.text_color(ACCENT_RED))
-                .transition(theme::hover_transition())
-                .child(themed_icon(icon!(arrow_left), 16.0, TEXT_SECONDARY.into()))
-                .child("返回发现")
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    app_listener(view, |this, _, _, cx| {
-                        this.page = AppPage::Home;
-                        cx.notify();
-                    }),
-                ),
+            // A row wrapper stops the column's default stretch from turning the
+            // back label into a full-width click target.
+            div().w_full().flex().items_center().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_0p5()
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(TEXT_SECONDARY)
+                    .hover(|s| s.text_color(ACCENT_RED))
+                    .transition(theme::hover_transition())
+                    .child(themed_icon(icon!(arrow_left), 16.0, TEXT_SECONDARY.into()))
+                    .child("返回发现")
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        app_listener(view, |this, _, _, cx| {
+                            this.page = AppPage::Home;
+                            cx.notify();
+                        }),
+                    ),
+            ),
         )
         // Integrated compact playlist header (no heavy enclosing card)
         .child(
@@ -96,9 +101,6 @@ pub(super) fn render<V: 'static>(
                         .flex_none()
                         .rounded_xl()
                         .overflow_hidden()
-                        .border_1()
-                        .border_color(BORDER_CARD)
-                        .shadow_sm()
                         .child(image_cache::render_remote_cover(
                             cover_url.as_deref(),
                             88.0,
@@ -125,8 +127,6 @@ pub(super) fn render<V: 'static>(
                                         .py_0p5()
                                         .rounded_md()
                                         .bg(theme::accent_red_muted())
-                                        .border_1()
-                                        .border_color(theme::accent_red_border())
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(ACCENT_RED)
@@ -200,10 +200,7 @@ pub(super) fn render<V: 'static>(
                                         .px_3p5()
                                         .py_1p5()
                                         .rounded_full()
-                                        .bg(theme::BG_CARD)
-                                        .border_1()
-                                        .border_color(BORDER_CARD)
-                                        .text_color(TEXT_PRIMARY)
+                                        .text_color(TEXT_SECONDARY)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme::bg_hover()))
                                         .transition(press_transition())
@@ -244,10 +241,7 @@ pub(super) fn render<V: 'static>(
             if loading && data.tracks.is_empty() {
                 div()
                     .size_full()
-                    .rounded_2xl()
                     .bg(theme::BG_CARD)
-                    .border_1()
-                    .border_color(BORDER_CARD)
                     .flex()
                     .flex_col()
                     .items_center()
@@ -278,10 +272,7 @@ fn render_songs_table(
     if count == 0 {
         return div()
             .size_full()
-            .rounded_2xl()
             .bg(theme::BG_CARD)
-            .border_1()
-            .border_color(BORDER_CARD)
             .py_12()
             .flex()
             .items_center()
@@ -319,23 +310,14 @@ fn render_songs_table(
                 .map(|(index, _)| index)
         });
     // Cached IDs are not authoritative until the provider has returned a
-    // complete snapshot for the current session/account.
+    // complete snapshot for the current session/account. Host helper also
+    // overlays in-flight optimistic heart writes.
     let can_like =
         crate::plugin::management::supports_like_sync(&route.plugin_id, &route.provider_id);
-    let liked_source_ids: std::collections::HashSet<String> = if app.platform_likes_ready(route) {
-        app.config
-            .online_liked_sources
-            .iter()
-            .filter(|key| {
-                key.plugin_id == route.plugin_id
-                    && key.provider_id == route.provider_id
-                    && key.account_id == route.account_id
-            })
-            .map(|key| key.source_id.clone())
-            .collect()
-    } else {
-        std::collections::HashSet::new()
-    };
+    let liked_source_ids = app.online_liked_source_ids(route);
+    // The playing row must agree with the mini player even if the playlist's
+    // platform snapshot is still loading or came from a stale account scope.
+    let current_liked = current_index.and_then(|_| app.current_liked_state());
     let buffering_index = selected_queue.and_then(|queue| {
         queue.tracks.get(queue.current_index).and_then(|selected| {
             (app.online_track_buffering.as_deref() == Some(selected.source.source_id.as_str()))
@@ -347,10 +329,7 @@ fn render_songs_table(
         .size_full()
         .flex()
         .flex_col()
-        .rounded_2xl()
         .bg(theme::BG_CARD)
-        .border_1()
-        .border_color(BORDER_CARD)
         .overflow_hidden()
         .child(
             // Table Header
@@ -362,8 +341,6 @@ fn render_songs_table(
                 .items_center()
                 .px_4()
                 .bg(theme::BG_CANVAS)
-                .border_b_1()
-                .border_color(BORDER_CARD)
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(TEXT_TERTIARY)
@@ -390,7 +367,13 @@ fn render_songs_table(
                             if let Some(track) = tracks.get(idx) {
                                 let is_buffering = buffering_index == Some(idx);
                                 let is_current = current_index == Some(idx);
-                                let is_liked = liked_source_ids.contains(&track.source.source_id);
+                                let is_liked = if is_current {
+                                    current_liked.unwrap_or_else(|| {
+                                        liked_source_ids.contains(&track.source.source_id)
+                                    })
+                                } else {
+                                    liked_source_ids.contains(&track.source.source_id)
+                                };
 
                                 items.push(render_online_song_row(
                                     idx + 1,
@@ -416,6 +399,14 @@ fn render_songs_table(
             ),
         )
         .into_any_element()
+}
+
+fn online_row_liked(is_current: bool, current_liked: Option<bool>, snapshot_liked: bool) -> bool {
+    if is_current {
+        current_liked.unwrap_or(snapshot_liked)
+    } else {
+        snapshot_liked
+    }
 }
 
 fn render_online_song_row(
@@ -538,8 +529,6 @@ fn render_online_song_row(
                                         .py(px(0.5))
                                         .rounded(px(theme::RADIUS_SM))
                                         .bg(theme::accent_red_soft())
-                                        .border_1()
-                                        .border_color(theme::accent_red_soft_border())
                                         .text_color(ACCENT_RED)
                                         .text_size(px(theme::FONT_CAPTION_MIN))
                                         .line_height(px(11.0))
@@ -585,15 +574,14 @@ fn render_online_song_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(themed_icon(
-                    icon!(heart),
-                    15.0,
-                    if is_liked {
-                        ACCENT_RED.into()
-                    } else {
-                        TEXT_TERTIARY.into()
-                    },
-                ))
+                .child(if is_liked {
+                    // A liked row shares the mini player's solid heart for every
+                    // provider; a red outline still read as "not liked".
+                    lucide_gpui::filled_icon(icon!(heart), 15.0, ACCENT_RED.into())
+                        .into_any_element()
+                } else {
+                    themed_icon(icon!(heart), 15.0, TEXT_TERTIARY.into()).into_any_element()
+                })
                 .when(can_like, |element| {
                     element
                         .cursor_pointer()
@@ -640,4 +628,18 @@ fn render_online_song_row(
             }),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod heart_state_tests {
+    use super::online_row_liked;
+
+    #[test]
+    fn current_row_uses_the_playing_tracks_authoritative_like_state() {
+        assert!(online_row_liked(true, Some(true), false));
+        assert!(!online_row_liked(true, Some(false), true));
+        assert!(online_row_liked(true, None, true));
+        assert!(!online_row_liked(false, Some(true), false));
+        assert!(online_row_liked(false, Some(false), true));
+    }
 }

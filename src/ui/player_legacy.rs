@@ -4,8 +4,9 @@ use std::{
 };
 
 use gpui::{
-    Context, EncodedImageBytes, Entity, ImageFormat, IntoElement, ObjectFit, Render, Subscription,
-    WeakEntity, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    Context, EncodedImageBytes, Entity, ImageFormat, IntoElement, ObjectFit, Render,
+    StatefulInteractiveElement as _, Subscription, WeakEntity, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::*, px,
 };
 use lucide_gpui::icon;
 
@@ -15,7 +16,7 @@ use super::{
     app_ui_events::{self, AppUiEvent, AppUiEventBridge},
     components::{SliderStyle, slider::InteractiveSliderState},
     shell::MusicApp,
-    theme::{self, TEXT_TERTIARY, TEXT_WHITE, dark, elegant_gradient_for, themed_icon},
+    theme::{self, TEXT_SECONDARY, TEXT_WHITE, dark, elegant_gradient_for, themed_icon},
 };
 
 const MINI_PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
@@ -39,6 +40,11 @@ fn mini_clock_should_run(
             .is_some_and(|engine| engine.progress().0 == PlaybackState::Playing)
 }
 
+/// Emitted when the mini progress rail expands/collapses under the pointer. The floating time
+/// pill is owned by the player shell, so it needs this explicit hover boundary instead of showing
+/// for the whole mini-player surface.
+pub(super) struct ProgressHoverChanged(pub bool);
+
 pub(super) struct PlaybackProgress {
     parent: WeakEntity<MusicApp>,
     engine: Option<Arc<AudioEngine>>,
@@ -50,6 +56,7 @@ pub(super) struct PlaybackProgress {
     slider: Option<InteractiveSliderState>,
     ui_events: Entity<AppUiEventBridge>,
     last_preview_emit_at: Instant,
+    hovered: bool,
     _ui_subscription: Subscription,
 }
 
@@ -94,6 +101,7 @@ impl PlaybackProgress {
             slider: None,
             ui_events,
             last_preview_emit_at: Instant::now() - app_ui_events::PROGRESS_PREVIEW_INTERVAL,
+            hovered: false,
             _ui_subscription: ui_subscription,
         }
     }
@@ -250,12 +258,24 @@ impl Render for PlaybackProgress {
         // A multi-minute renderer animation keeps the entire window in PresentationAnimation
         // mode for the whole song. At high refresh rates that still generates/presents frames
         // continuously. Sample the atomic engine clock in this cached child instead.
-        slider
-            .render(ratio, SliderStyle::mini_progress())
+        div()
+            .id("mini-progress-hover")
+            .relative()
             .w_full()
+            .h_full()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.hovered != *hovered {
+                    this.hovered = *hovered;
+                    cx.emit(ProgressHoverChanged(*hovered));
+                    cx.notify();
+                }
+            }))
+            .child(slider.render(ratio, SliderStyle::mini_progress()))
             .into_any_element()
     }
 }
+
+impl gpui::EventEmitter<ProgressHoverChanged> for PlaybackProgress {}
 
 pub(super) struct PlaybackTime {
     parent: WeakEntity<MusicApp>,
@@ -334,7 +354,7 @@ impl Render for PlaybackTime {
             .gap_1()
             .whitespace_nowrap()
             .text_xs()
-            .text_color(TEXT_TERTIARY)
+            .text_color(TEXT_SECONDARY)
             .child(theme::format_time(display_position))
             .child("/")
             .child(theme::format_time(duration_ms))
