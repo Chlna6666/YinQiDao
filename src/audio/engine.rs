@@ -572,6 +572,14 @@ fn mix_crossfade_sample(current: f32, next: f32, current_gain: f32, next_gain: f
     current * current_gain + next * next_gain
 }
 
+fn apply_transport_snapshot_hint(snapshot: &mut PlayerSnapshot, command: &PlayerCommand) {
+    match command {
+        PlayerCommand::SetRepeat(repeat) => snapshot.repeat = *repeat,
+        PlayerCommand::SetShuffle(shuffle) => snapshot.shuffle = *shuffle,
+        _ => {}
+    }
+}
+
 pub struct AudioEngine {
     command_queue: Arc<CommandQueue<PlayerCommand>>,
     event_rx: Receiver<PlayerEvent>,
@@ -783,6 +791,14 @@ impl AudioEngine {
                 self.paused.store(!*play, Ordering::Release);
                 if !*play && let Ok(mut snapshot) = self.snapshot.write() {
                     snapshot.state = PlaybackState::Paused;
+                }
+            }
+            // Repeat/shuffle are transport state, not audio-callback work.
+            // Publish them to the shared snapshot immediately so a paused
+            // engine cannot leave the UI showing the pre-click mode.
+            PlayerCommand::SetRepeat(_) | PlayerCommand::SetShuffle(_) => {
+                if let Ok(mut snapshot) = self.snapshot.write() {
+                    apply_transport_snapshot_hint(&mut snapshot, &command);
                 }
             }
             _ => {}
@@ -1186,10 +1202,16 @@ impl AudioWorker {
             }
             PlayerCommand::SetRepeat(repeat) => {
                 self.repeat = repeat;
+                if let Ok(mut snapshot) = self.snapshot.write() {
+                    snapshot.repeat = repeat;
+                }
                 self.schedule_next_preload();
             }
             PlayerCommand::SetShuffle(shuffle) => {
                 self.shuffle = shuffle;
+                if let Ok(mut snapshot) = self.snapshot.write() {
+                    snapshot.shuffle = shuffle;
+                }
                 self.shuffle_played.clear();
                 if let Some(track_id) = self.current_track
                     && self.shuffle

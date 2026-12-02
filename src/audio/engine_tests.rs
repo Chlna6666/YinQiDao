@@ -497,3 +497,29 @@ fn user_av3a_m4a_7_1_4_playback() {
     }
     assert!(frames >= 20);
 }
+
+#[test]
+fn transport_snapshot_hint_updates_repeat_and_shuffle_without_audio_thread() {
+    let mut snapshot = PlayerSnapshot::default();
+    apply_transport_snapshot_hint(&mut snapshot, &PlayerCommand::SetRepeat(RepeatMode::One));
+    assert_eq!(snapshot.repeat, RepeatMode::One);
+    apply_transport_snapshot_hint(&mut snapshot, &PlayerCommand::SetShuffle(true));
+    assert!(snapshot.shuffle);
+    apply_transport_snapshot_hint(&mut snapshot, &PlayerCommand::Pause);
+    assert_eq!(snapshot.repeat, RepeatMode::One);
+    assert!(snapshot.shuffle);
+}
+
+#[test]
+fn paused_worker_publishes_repeat_and_shuffle_to_shared_snapshot() {
+    let (mut worker, _consumer, command_queue, _flush, _paused) = test_worker(1_024);
+    command_queue.push(
+        PlayerCommand::SetRepeat(RepeatMode::One),
+        can_coalesce_commands,
+    );
+    command_queue.push(PlayerCommand::SetShuffle(true), can_coalesce_commands);
+    assert!(worker.handle_commands());
+    let snapshot = worker.snapshot.read().expect("snapshot");
+    assert_eq!(snapshot.repeat, RepeatMode::One);
+    assert!(snapshot.shuffle);
+}
