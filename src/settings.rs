@@ -165,6 +165,33 @@ pub struct SavedOnlineQualityPreference {
     pub quality: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarMyModule {
+    #[default]
+    OnlineLiked,
+    PlayerFavorites,
+    Recent,
+    LocalMusic,
+    CloudDrive,
+    /// Tolerate modules removed from a newer/older build without failing the
+    /// whole config load; the sidebar sanitizer drops it.
+    #[serde(other)]
+    Unknown,
+}
+
+fn default_sidebar_my_pinned() -> Vec<SidebarMyModule> {
+    vec![
+        SidebarMyModule::OnlineLiked,
+        SidebarMyModule::PlayerFavorites,
+        SidebarMyModule::Recent,
+    ]
+}
+
+fn default_sidebar_my_collapsed() -> Vec<SidebarMyModule> {
+    vec![SidebarMyModule::LocalMusic, SidebarMyModule::CloudDrive]
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AppConfig {
     #[serde(default = "current_schema_version")]
@@ -207,6 +234,12 @@ pub struct AppConfig {
     /// Legacy IDs are readable; newly toggled favorites also persist by path.
     #[serde(default)]
     pub local_liked_tracks: HashSet<TrackId>,
+    /// "我的" sidebar modules always visible, in user order.
+    #[serde(default = "default_sidebar_my_pinned")]
+    pub sidebar_my_pinned: Vec<SidebarMyModule>,
+    /// "我的" sidebar modules hidden behind 更多/收起, in user order.
+    #[serde(default = "default_sidebar_my_collapsed")]
+    pub sidebar_my_collapsed: Vec<SidebarMyModule>,
     #[serde(default)]
     pub current_track: Option<TrackId>,
     #[serde(default)]
@@ -325,6 +358,8 @@ impl AppConfigV1 {
             online_liked_tracks: Vec::new(),
             local_liked_paths: HashSet::new(),
             local_liked_tracks: HashSet::new(),
+            sidebar_my_pinned: default_sidebar_my_pinned(),
+            sidebar_my_collapsed: default_sidebar_my_collapsed(),
             current_track: self.current_track,
             last_played_track: None,
             position_ms: self.position_ms,
@@ -398,6 +433,8 @@ impl Default for AppConfig {
             online_liked_tracks: Vec::new(),
             local_liked_paths: HashSet::new(),
             local_liked_tracks: HashSet::new(),
+            sidebar_my_pinned: default_sidebar_my_pinned(),
+            sidebar_my_collapsed: default_sidebar_my_collapsed(),
             current_track: None,
             last_played_track: None,
             position_ms: 0,
@@ -569,6 +606,25 @@ mod tests {
         assert_eq!(restored.desktop_lyrics.active_color, 0x3a_8d_ff);
         assert_eq!(restored.desktop_lyrics.font_size, 34.0);
         assert!(restored.lyrics_shortcuts.enabled);
+        fs::remove_file(path).expect("cleanup");
+    }
+
+    #[test]
+    fn sidebar_module_layout_round_trips() {
+        let path = temp_path("sidebar-modules");
+        let store = ConfigStore::from_path(path.clone());
+        let mut config = AppConfig::default();
+        config.sidebar_my_pinned = vec![SidebarMyModule::Recent, SidebarMyModule::LocalMusic];
+        config.sidebar_my_collapsed = vec![
+            SidebarMyModule::CloudDrive,
+            SidebarMyModule::OnlineLiked,
+            SidebarMyModule::PlayerFavorites,
+        ];
+        store.save(&config).expect("save");
+
+        let restored = store.load().expect("load");
+        assert_eq!(restored.sidebar_my_pinned, config.sidebar_my_pinned);
+        assert_eq!(restored.sidebar_my_collapsed, config.sidebar_my_collapsed);
         fs::remove_file(path).expect("cleanup");
     }
 

@@ -25,7 +25,7 @@ use crate::{
     library::{Library, ScanReport},
     model::{AppPage, LibraryTab, PlaybackState, PlayerSnapshot, RepeatMode, Track, TrackId},
     playback_cache::PlaybackAssetCache,
-    settings::{AppConfig, ConfigStore},
+    settings::{AppConfig, ConfigStore, SidebarMyModule},
 };
 
 use super::{
@@ -291,6 +291,10 @@ pub struct MusicApp {
     /// Pointer offset inside the scrollbar thumb captured on press, so
     /// grabbing the thumb does not snap it under the pointer center.
     sidebar_scroll_grab: Option<f32>,
+    /// Temporary expand/collapse state for the "我的" sidebar section.
+    pub(crate) sidebar_my_expanded: bool,
+    /// Draft edited by the "编辑我的模块" modal; committed only on 完成.
+    pub(crate) sidebar_modules_draft: Option<super::components::modal::SidebarModulesDraft>,
     online_playlist_view_revision: u64,
     pub(crate) stage_open: bool,
     pub(crate) stage_progress: f32,
@@ -1069,6 +1073,8 @@ impl MusicApp {
             online_playlist_scroll: gpui::UniformListScrollHandle::new(),
             sidebar_scroll: gpui::ScrollHandle::new(),
             sidebar_scroll_grab: None,
+            sidebar_my_expanded: false,
+            sidebar_modules_draft: None,
             online_playlist_view_revision: 0,
             stage_open: false,
             stage_progress: 0.0,
@@ -1237,6 +1243,32 @@ impl MusicApp {
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;
         cx.notify();
+    }
+
+    pub(crate) fn open_sidebar_modules_editor(&mut self, cx: &mut Context<Self>) {
+        let (pinned, collapsed) = sanitized_sidebar_modules(
+            &self.config.sidebar_my_pinned,
+            &self.config.sidebar_my_collapsed,
+            &SIDEBAR_MY_MODULES,
+        );
+        self.sidebar_modules_draft = Some(super::components::modal::SidebarModulesDraft::new(
+            pinned, collapsed,
+        ));
+        self.open_modal(super::components::modal::GlobalModal::SidebarModules, cx);
+    }
+
+    pub(crate) fn cancel_sidebar_modules_editor(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_modules_draft = None;
+        self.close_modal(cx);
+    }
+
+    pub(crate) fn commit_sidebar_modules_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = self.sidebar_modules_draft.take() {
+            self.config.sidebar_my_pinned = draft.pinned;
+            self.config.sidebar_my_collapsed = draft.collapsed;
+            self.save_config();
+        }
+        self.close_modal(cx);
     }
 
     #[inline]
@@ -7060,6 +7092,213 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
         .into_any_element()
 }
 
+const SIDEBAR_MY_MODULES: [SidebarMyModule; 5] = [
+    SidebarMyModule::OnlineLiked,
+    SidebarMyModule::PlayerFavorites,
+    SidebarMyModule::Recent,
+    SidebarMyModule::LocalMusic,
+    SidebarMyModule::CloudDrive,
+];
+
+pub(crate) fn sidebar_my_module_visual(module: SidebarMyModule) -> (&'static str, &'static str) {
+    match module {
+        SidebarMyModule::OnlineLiked => ("平台喜欢的音乐", icon!(heart)),
+        SidebarMyModule::PlayerFavorites => ("播放器收藏", icon!(heart_handshake)),
+        SidebarMyModule::Recent => ("最近播放", icon!(history)),
+        SidebarMyModule::LocalMusic => ("本地音乐", icon!(music)),
+        SidebarMyModule::CloudDrive => ("我的音乐网盘", icon!(cloud)),
+        SidebarMyModule::Unknown => ("未知模块", icon!(settings)),
+    }
+}
+
+/// Keep the user's pinned/collapsed order, drop duplicates and modules this
+/// build does not support, and append newly introduced modules to the
+/// collapsed group so they never push the pinned list taller unexpectedly.
+fn sanitized_sidebar_modules(
+    pinned: &[SidebarMyModule],
+    collapsed: &[SidebarMyModule],
+    available: &[SidebarMyModule],
+) -> (Vec<SidebarMyModule>, Vec<SidebarMyModule>) {
+    let mut seen = HashSet::new();
+    let mut next_pinned = Vec::new();
+    let mut next_collapsed = Vec::new();
+    for module in pinned {
+        if available.contains(module) && seen.insert(*module) {
+            next_pinned.push(*module);
+        }
+    }
+    for module in collapsed {
+        if available.contains(module) && seen.insert(*module) {
+            next_collapsed.push(*module);
+        }
+    }
+    for module in available {
+        if seen.insert(*module) {
+            next_collapsed.push(*module);
+        }
+    }
+    (next_pinned, next_collapsed)
+}
+
+fn sidebar_my_header(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
+    div()
+        .id("sidebar-my-header")
+        .group("sidebar-my-header")
+        .flex()
+        .items_center()
+        .justify_between()
+        .px_2()
+        .pt_2()
+        .pb_1()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(theme::TEXT_TERTIARY)
+                .child("我的"),
+        )
+        .child(
+            div()
+                .id("sidebar-my-edit")
+                .p_1()
+                .rounded_md()
+                .cursor_pointer()
+                .opacity(0.0)
+                .group_hover("sidebar-my-header", |style| style.opacity(1.0))
+                .hover(|style| style.bg(theme::bg_hover()))
+                .transition(theme::hover_transition())
+                .child(theme::themed_icon(
+                    icon!(pencil_line),
+                    13.0,
+                    theme::TEXT_TERTIARY.into(),
+                ))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.open_sidebar_modules_editor(cx)),
+                ),
+        )
+        .into_any_element()
+}
+
+fn sidebar_my_expand_toggle(expanded: bool, cx: &mut Context<MusicApp>) -> gpui::AnyElement {
+    div()
+        .id("sidebar-my-toggle")
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::bg_hover()))
+        .transition(theme::hover_transition())
+        .child(theme::themed_icon(
+            if expanded {
+                icon!(chevron_up)
+            } else {
+                icon!(chevron_down)
+            },
+            13.0,
+            theme::TEXT_TERTIARY.into(),
+        ))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::TEXT_TERTIARY)
+                .child(if expanded { "收起" } else { "更多" }),
+        )
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.sidebar_my_expanded = !this.sidebar_my_expanded;
+                cx.notify();
+            }),
+        )
+        .into_any_element()
+}
+
+fn sidebar_my_module_item(
+    module: SidebarMyModule,
+    app: &MusicApp,
+    cx: &mut Context<MusicApp>,
+) -> gpui::AnyElement {
+    let (label, icon) = sidebar_my_module_visual(module);
+    let active = match module {
+        SidebarMyModule::OnlineLiked => {
+            app.page == AppPage::OnlinePlaylist
+                && app
+                    .active_online_playlist
+                    .as_ref()
+                    .is_some_and(|playlist| playlist.title == "我喜欢的音乐")
+        }
+        SidebarMyModule::PlayerFavorites => {
+            app.page == AppPage::Library && app.library_tab == LibraryTab::Favorites
+        }
+        SidebarMyModule::Recent => {
+            app.page == AppPage::Library && app.library_tab == LibraryTab::Recent
+        }
+        SidebarMyModule::LocalMusic => {
+            app.page == AppPage::Library && app.library_tab == LibraryTab::Songs
+        }
+        SidebarMyModule::CloudDrive => {
+            app.page == AppPage::OnlinePlaylist
+                && app
+                    .active_online_playlist
+                    .as_ref()
+                    .is_some_and(|playlist| playlist.title == "我的音乐网盘")
+        }
+        SidebarMyModule::Unknown => false,
+    };
+    match module {
+        SidebarMyModule::OnlineLiked => sidebar_item(
+            label,
+            icon,
+            active,
+            cx.listener(|this, _, _, cx| {
+                this.load_and_show_user_favorite_playlist(cx);
+            }),
+        )
+        .into_any_element(),
+        SidebarMyModule::PlayerFavorites => sidebar_item(
+            label,
+            icon,
+            active,
+            cx.listener(|this, _, _, cx| {
+                this.show_library_tab(LibraryTab::Favorites, cx);
+            }),
+        )
+        .into_any_element(),
+        SidebarMyModule::Recent => sidebar_item(
+            label,
+            icon,
+            active,
+            cx.listener(|this, _, _, cx| {
+                this.show_library_tab(LibraryTab::Recent, cx);
+            }),
+        )
+        .into_any_element(),
+        SidebarMyModule::LocalMusic => sidebar_item(
+            label,
+            icon,
+            active,
+            cx.listener(|this, _, _, cx| {
+                this.show_library_tab(LibraryTab::Songs, cx);
+            }),
+        )
+        .into_any_element(),
+        SidebarMyModule::CloudDrive => sidebar_item(
+            label,
+            icon,
+            active,
+            cx.listener(|this, _, _, cx| {
+                this.load_and_show_cloud_library(cx);
+            }),
+        )
+        .into_any_element(),
+        SidebarMyModule::Unknown => div().into_any_element(),
+    }
+}
+
 fn sidebar(
     app: &MusicApp,
     search_input: Entity<crate::ui::components::input::HostTextInput>,
@@ -7167,59 +7406,29 @@ fn sidebar(
             Some(group)
         };
 
+        let (my_pinned, my_collapsed) = sanitized_sidebar_modules(
+            &app.config.sidebar_my_pinned,
+            &app.config.sidebar_my_collapsed,
+            &SIDEBAR_MY_MODULES,
+        );
+        let mut my_items = div().flex().flex_col().gap_1();
+        for module in &my_pinned {
+            my_items = my_items.child(sidebar_my_module_item(*module, app, cx));
+        }
+        if app.sidebar_my_expanded {
+            for module in &my_collapsed {
+                my_items = my_items.child(sidebar_my_module_item(*module, app, cx));
+            }
+        }
+        if !my_collapsed.is_empty() {
+            my_items = my_items.child(sidebar_my_expand_toggle(app.sidebar_my_expanded, cx));
+        }
         let my_sec = div()
             .flex()
             .flex_col()
             .gap_1()
-            .child(sidebar_section_header("我的"))
-            .child(sidebar_item(
-                "平台喜欢的音乐",
-                icon!(heart),
-                app.page == AppPage::OnlinePlaylist
-                    && app
-                        .active_online_playlist
-                        .as_ref()
-                        .is_some_and(|p| p.title == "我喜欢的音乐"),
-                cx.listener(|this, _, _, cx| {
-                    this.load_and_show_user_favorite_playlist(cx);
-                }),
-            ))
-            .child(sidebar_item(
-                "播放器收藏",
-                icon!(heart_handshake),
-                app.page == AppPage::Library && app.library_tab == LibraryTab::Favorites,
-                cx.listener(|this, _, _, cx| {
-                    this.show_library_tab(LibraryTab::Favorites, cx);
-                }),
-            ))
-            .child(sidebar_item(
-                "最近播放",
-                icon!(history),
-                app.page == AppPage::Library && app.library_tab == LibraryTab::Recent,
-                cx.listener(|this, _, _, cx| {
-                    this.show_library_tab(LibraryTab::Recent, cx);
-                }),
-            ))
-            .child(sidebar_item(
-                "本地音乐",
-                icon!(music),
-                app.page == AppPage::Library && app.library_tab == LibraryTab::Songs,
-                cx.listener(|this, _, _, cx| {
-                    this.show_library_tab(LibraryTab::Songs, cx);
-                }),
-            ))
-            .child(sidebar_item(
-                "我的音乐网盘",
-                icon!(cloud),
-                app.page == AppPage::OnlinePlaylist
-                    && app
-                        .active_online_playlist
-                        .as_ref()
-                        .is_some_and(|p| p.title == "我的音乐网盘"),
-                cx.listener(|this, _, _, cx| {
-                    this.load_and_show_cloud_library(cx);
-                }),
-            ));
+            .child(sidebar_my_header(cx))
+            .child(my_items);
 
         let lib_sec = div()
             .flex()
@@ -8536,5 +8745,32 @@ mod transport_queue_tests {
             sidebar_scroll_offset_for_pointer(150.0, 380.0, 100.0, 80.0, 600.0),
             Some(-150.0)
         );
+    }
+
+    #[test]
+    fn sidebar_modules_sanitizer_preserves_order_and_dedupes() {
+        use SidebarMyModule::*;
+        let (pinned, collapsed) = sanitized_sidebar_modules(
+            &[Recent, OnlineLiked, Recent],
+            &[CloudDrive, Unknown, PlayerFavorites],
+            &SIDEBAR_MY_MODULES,
+        );
+
+        assert_eq!(pinned, vec![Recent, OnlineLiked]);
+        assert_eq!(collapsed, vec![CloudDrive, PlayerFavorites, LocalMusic]);
+    }
+
+    #[test]
+    fn sidebar_modules_sanitizer_filters_unavailable_modules() {
+        use SidebarMyModule::*;
+        let available = [PlayerFavorites, Recent, LocalMusic];
+        let (pinned, collapsed) = sanitized_sidebar_modules(
+            &[OnlineLiked, Recent, Recent],
+            &[LocalMusic, CloudDrive, PlayerFavorites],
+            &available,
+        );
+
+        assert_eq!(pinned, vec![Recent]);
+        assert_eq!(collapsed, vec![LocalMusic, PlayerFavorites]);
     }
 }

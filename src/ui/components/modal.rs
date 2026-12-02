@@ -1,9 +1,14 @@
-use gpui::{AnyElement, Context, IntoElement, SharedString, div, hsla, prelude::*, px};
+use gpui::{
+    AnyElement, Context, IntoElement, Render, SharedString, WeakEntity, Window, div, hsla,
+    prelude::*, px,
+};
 use lucide_gpui::icon;
 
 use crate::plugin::management::{PluginImportCandidate, PluginInstallStatus};
+use crate::settings::SidebarMyModule;
+use crate::ui::shell::{MusicApp, sidebar_my_module_visual};
 use crate::ui::theme::dark;
-use crate::ui::{plugin_settings, shell::MusicApp, theme};
+use crate::ui::{plugin_settings, theme};
 
 #[derive(Clone, Debug)]
 pub enum ContextMenuAction {
@@ -50,6 +55,101 @@ pub enum GlobalModal {
     PluginImport(Box<PluginImportCandidate>),
     ServiceAuth,
     ContextMenu(Box<ContextMenuData>),
+    SidebarModules,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarModuleGroup {
+    Pinned,
+    Collapsed,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SidebarModuleDrag {
+    module: SidebarMyModule,
+}
+
+/// Modal-local editing state. Changes stay in the draft until 完成 is pressed,
+/// so closing the dialog discards an accidental reorder.
+#[derive(Clone, Debug)]
+pub(crate) struct SidebarModulesDraft {
+    pub pinned: Vec<SidebarMyModule>,
+    pub collapsed: Vec<SidebarMyModule>,
+}
+
+impl SidebarModulesDraft {
+    pub(crate) fn new(pinned: Vec<SidebarMyModule>, collapsed: Vec<SidebarMyModule>) -> Self {
+        Self { pinned, collapsed }
+    }
+
+    fn group_of(&self, module: SidebarMyModule) -> Option<SidebarModuleGroup> {
+        if self.pinned.contains(&module) {
+            Some(SidebarModuleGroup::Pinned)
+        } else if self.collapsed.contains(&module) {
+            Some(SidebarModuleGroup::Collapsed)
+        } else {
+            None
+        }
+    }
+
+    fn move_module(
+        &mut self,
+        module: SidebarMyModule,
+        target_group: SidebarModuleGroup,
+        target: Option<SidebarMyModule>,
+    ) {
+        let Some(from_group) = self.group_of(module) else {
+            return;
+        };
+        if from_group == target_group && target == Some(module) {
+            return;
+        }
+        let removed = match from_group {
+            SidebarModuleGroup::Pinned => {
+                let Some(index) = self
+                    .pinned
+                    .iter()
+                    .position(|candidate| *candidate == module)
+                else {
+                    return;
+                };
+                self.pinned.remove(index)
+            }
+            SidebarModuleGroup::Collapsed => {
+                let Some(index) = self
+                    .collapsed
+                    .iter()
+                    .position(|candidate| *candidate == module)
+                else {
+                    return;
+                };
+                self.collapsed.remove(index)
+            }
+        };
+        let list = match target_group {
+            SidebarModuleGroup::Pinned => &mut self.pinned,
+            SidebarModuleGroup::Collapsed => &mut self.collapsed,
+        };
+        let index = target
+            .and_then(|target| list.iter().position(|candidate| *candidate == target))
+            .unwrap_or(list.len());
+        list.insert(index.min(list.len()), removed);
+    }
+
+    /// The divider is the group boundary: dropping there moves the item to
+    /// the nearest edge of the other group.
+    fn move_module_across_divider(&mut self, module: SidebarMyModule) {
+        match self.group_of(module) {
+            Some(SidebarModuleGroup::Pinned) => {
+                let first = self.collapsed.first().copied();
+                self.move_module(module, SidebarModuleGroup::Collapsed, first);
+            }
+            Some(SidebarModuleGroup::Collapsed) => {
+                self.move_module(module, SidebarModuleGroup::Pinned, None);
+            }
+            None => {}
+        }
+    }
 }
 
 pub fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> Option<AnyElement> {
@@ -59,6 +159,7 @@ pub fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> Option<AnyElement> 
         }
         Some(GlobalModal::ServiceAuth) => Some(render_service_auth_modal(cx)),
         Some(GlobalModal::ContextMenu(data)) => Some(render_context_menu_modal(data, cx)),
+        Some(GlobalModal::SidebarModules) => Some(render_sidebar_modules_modal(app, cx)),
         None => None,
     }
 }
@@ -145,6 +246,232 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+struct SidebarModuleDragPreview {
+    label: &'static str,
+}
+
+impl Render for SidebarModuleDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(theme::BG_CARD)
+            .border_1()
+            .border_color(theme::BORDER_CARD)
+            .shadow_md()
+            .text_sm()
+            .text_color(theme::TEXT_PRIMARY)
+            .child(self.label)
+    }
+}
+
+fn render_sidebar_modules_modal(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
+    let Some(draft) = app.sidebar_modules_draft.clone() else {
+        return div().into_any_element();
+    };
+    let weak = cx.weak_entity();
+
+    let mut list = div()
+        .id("sidebar-modules-list")
+        .w_full()
+        .max_h(px(480.0))
+        .overflow_y_scroll()
+        .rounded_xl()
+        .bg(theme::BG_SIDEBAR)
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_0p5();
+    for module in &draft.pinned {
+        list = list.child(sidebar_module_editor_row(
+            *module,
+            SidebarModuleGroup::Pinned,
+            &weak,
+        ));
+    }
+    list = list.child(sidebar_module_editor_divider(&weak));
+    for module in &draft.collapsed {
+        list = list.child(sidebar_module_editor_row(
+            *module,
+            SidebarModuleGroup::Collapsed,
+            &weak,
+        ));
+    }
+
+    div()
+        .id("global-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(dark::scrim(0.50))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|app, _, _, cx| app.cancel_sidebar_modules_editor(cx)),
+        )
+        .child(
+            div()
+                .id("sidebar-modules-modal-card")
+                .occlude()
+                .w(px(430.0))
+                .max_w_full()
+                .bg(theme::BG_CARD)
+                .border_1()
+                .border_color(theme::BORDER_CARD)
+                .rounded_2xl()
+                .shadow_lg()
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().w(px(24.0)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_center()
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(theme::TEXT_PRIMARY)
+                                .child("编辑我的模块"),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-modules-close")
+                                .p_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme::bg_hover()))
+                                .child(theme::themed_icon(
+                                    icon!(x),
+                                    16.0,
+                                    theme::TEXT_SECONDARY.into(),
+                                ))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| {
+                                        app.cancel_sidebar_modules_editor(cx)
+                                    }),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_center()
+                        .text_xs()
+                        .text_color(theme::TEXT_TERTIARY)
+                        .child("拖动可调整功能常驻和排列顺序"),
+                )
+                .child(list)
+                .child(
+                    div()
+                        .id("sidebar-modules-done")
+                        .w_full()
+                        .h(px(42.0))
+                        .rounded_full()
+                        .bg(theme::ACCENT_RED)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::accent_red_active()))
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::TEXT_WHITE)
+                        .child("完成")
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|app, _, _, cx| app.commit_sidebar_modules_editor(cx)),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn sidebar_module_editor_row(
+    module: SidebarMyModule,
+    group: SidebarModuleGroup,
+    weak: &WeakEntity<MusicApp>,
+) -> AnyElement {
+    let (label, icon) = sidebar_my_module_visual(module);
+    let drop_weak = weak.clone();
+    div()
+        .id(SharedString::from(format!("sidebar-module-row-{label}")))
+        .h(px(40.0))
+        .px_3()
+        .rounded_lg()
+        .flex()
+        .items_center()
+        .justify_between()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::bg_hover()))
+        .drag_over::<SidebarModuleDrag>(|style, _, _, _| style.bg(theme::accent_red_muted()))
+        .on_drag(SidebarModuleDrag { module }, |payload, _, _, cx| {
+            cx.new(|_| SidebarModuleDragPreview {
+                label: sidebar_my_module_visual(payload.module).0,
+            })
+        })
+        .on_drop::<SidebarModuleDrag>(move |payload, _window, cx| {
+            let _ = drop_weak.update(cx, |app, cx| {
+                if let Some(draft) = app.sidebar_modules_draft.as_mut() {
+                    draft.move_module(payload.module, group, Some(module));
+                    cx.notify();
+                }
+            });
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(theme::themed_icon(icon, 14.0, theme::TEXT_SECONDARY.into()))
+                .child(div().text_sm().text_color(theme::TEXT_PRIMARY).child(label)),
+        )
+        .child(theme::themed_icon(
+            icon!(grip_vertical),
+            16.0,
+            theme::TEXT_TERTIARY.into(),
+        ))
+        .into_any_element()
+}
+
+fn sidebar_module_editor_divider(weak: &WeakEntity<MusicApp>) -> AnyElement {
+    let drop_weak = weak.clone();
+    div()
+        .id("sidebar-modules-divider")
+        .py_2()
+        .rounded_md()
+        .flex()
+        .items_center()
+        .justify_center()
+        .drag_over::<SidebarModuleDrag>(|style, _, _, _| style.bg(theme::accent_red_muted()))
+        .on_drop::<SidebarModuleDrag>(move |payload, _window, cx| {
+            let _ = drop_weak.update(cx, |app, cx| {
+                if let Some(draft) = app.sidebar_modules_draft.as_mut() {
+                    draft.move_module_across_divider(payload.module);
+                    cx.notify();
+                }
+            });
+        })
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme::TEXT_TERTIARY)
+                .child("移到下方的功能折叠后收起"),
+        )
+        .into_any_element()
 }
 
 fn render_plugin_import_modal(
@@ -631,4 +958,41 @@ fn render_context_menu_modal(data: &ContextMenuData, cx: &mut Context<MusicApp>)
                 })),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SidebarMyModule::*;
+
+    #[test]
+    fn sidebar_modules_draft_reorders_within_and_across_groups() {
+        let mut draft =
+            SidebarModulesDraft::new(vec![OnlineLiked, Recent], vec![LocalMusic, CloudDrive]);
+
+        draft.move_module(OnlineLiked, SidebarModuleGroup::Pinned, None);
+        assert_eq!(draft.pinned, vec![Recent, OnlineLiked]);
+        assert_eq!(draft.collapsed, vec![LocalMusic, CloudDrive]);
+
+        draft.move_module(OnlineLiked, SidebarModuleGroup::Collapsed, Some(LocalMusic));
+        assert_eq!(draft.pinned, vec![Recent]);
+        assert_eq!(draft.collapsed, vec![OnlineLiked, LocalMusic, CloudDrive]);
+
+        draft.move_module_across_divider(LocalMusic);
+        assert_eq!(draft.pinned, vec![Recent, LocalMusic]);
+        assert_eq!(draft.collapsed, vec![OnlineLiked, CloudDrive]);
+
+        draft.move_module_across_divider(Recent);
+        assert_eq!(draft.pinned, vec![LocalMusic]);
+        assert_eq!(draft.collapsed, vec![Recent, OnlineLiked, CloudDrive]);
+    }
+
+    #[test]
+    fn sidebar_modules_draft_ignores_drop_on_itself() {
+        let mut draft = SidebarModulesDraft::new(vec![OnlineLiked, Recent], vec![LocalMusic]);
+        draft.move_module(Recent, SidebarModuleGroup::Pinned, Some(Recent));
+
+        assert_eq!(draft.pinned, vec![OnlineLiked, Recent]);
+        assert_eq!(draft.collapsed, vec![LocalMusic]);
+    }
 }
