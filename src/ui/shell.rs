@@ -7588,7 +7588,8 @@ fn render_playlist_sidebar_item(
                         } else {
                             theme::TEXT_PRIMARY
                         })
-                        .truncate()
+                        .whitespace_normal()
+                        .line_clamp(2)
                         .child(pl_name),
                 )
                 .when_some(source_label, |row, label| {
