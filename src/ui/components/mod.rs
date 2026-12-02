@@ -2,6 +2,7 @@
 
 pub mod input;
 pub mod modal;
+pub mod scrollbar;
 pub mod slider;
 pub mod sortable_header;
 pub mod source_chip;

@@ -31,11 +31,12 @@ use crate::{
 use super::{
     app_runtime_events, app_ui_events,
     components::{
+        scrollbar::{scrollbar_geometry, scrollbar_progress_for_pointer},
         sortable_header::SortState,
         toast::{ToastAction, ToastKind, ToastStack},
     },
     home, library as library_page, mini_player_view,
-    online_playlist::OnlinePlaylistSortKey,
+    online_playlist::{ONLINE_PLAYLIST_FIRST_TRACK_ITEM, OnlinePlaylistSortKey},
     player,
     player::NowPlaying,
     player_stage, queue_drawer,
@@ -289,7 +290,13 @@ pub struct MusicApp {
     /// never resets these in Render; opening it applies a one-shot focus.
     pub(crate) queue_drawer_online_scroll: gpui::UniformListScrollHandle,
     pub(crate) queue_drawer_local_scroll: gpui::UniformListScrollHandle,
-    pub(crate) online_playlist_scroll: gpui::UniformListScrollHandle,
+    /// Variable-height list for the playlist page so the large playlist header
+    /// scrolls together with the rows while the back bar stays fixed.
+    pub(crate) online_playlist_list: gpui::ListState,
+    /// Identity of the playlist currently bound to `online_playlist_list`.
+    online_playlist_list_identity: Option<(String, String, String, String)>,
+    /// Pointer offset inside the playlist scrollbar thumb captured on press.
+    pub(crate) online_playlist_scroll_grab: Option<f32>,
     /// Sidebar navigation scroll position; the hover rail reads this handle
     /// for thumb geometry and writes it while dragging.
     pub(crate) sidebar_scroll: gpui::ScrollHandle,
@@ -735,6 +742,7 @@ struct OnlinePlaylistRenderKey {
     view_revision: u64,
     buffering_track: Option<String>,
     current_track: Option<TrackId>,
+    sort: Option<SortState<OnlinePlaylistSortKey>>,
 }
 
 fn online_playlist_render_key(app: &MusicApp) -> OnlinePlaylistRenderKey {
@@ -752,6 +760,7 @@ fn online_playlist_render_key(app: &MusicApp) -> OnlinePlaylistRenderKey {
         view_revision: app.online_playlist_view_revision,
         buffering_track: app.online_track_buffering.clone(),
         current_track: app.snapshot.current_track.as_ref().map(|track| track.id),
+        sort: app.online_playlist_sort,
     }
 }
 
@@ -1076,7 +1085,10 @@ impl MusicApp {
             queue_drawer_hovered_cover: None,
             queue_drawer_online_scroll: gpui::UniformListScrollHandle::new(),
             queue_drawer_local_scroll: gpui::UniformListScrollHandle::new(),
-            online_playlist_scroll: gpui::UniformListScrollHandle::new(),
+            online_playlist_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.0))
+                .measure_all(),
+            online_playlist_list_identity: None,
+            online_playlist_scroll_grab: None,
             sidebar_scroll: gpui::ScrollHandle::new(),
             sidebar_scroll_grab: None,
             sidebar_my_expanded: false,
@@ -2181,32 +2193,22 @@ impl MusicApp {
         }
     }
 
-    /// Focus the list once at navigation time, not on every render. GPUI
-    /// applies this deferred target during the virtual list's first prepaint.
+    /// Reveal the current song once at navigation/refresh time, not on every
+    /// render. The display order includes the user's active column sort.
     fn focus_online_playlist_on_current(&self, data: &OnlinePlaylistViewData) {
-        let source = self
+        let original: Arc<[crate::plugin::abi::RemoteTrack]> = data.tracks.clone().into();
+        let display =
+            super::online_playlist::sorted_online_playlist_tracks(self, &data.route, &original);
+        let index = self
             .current_online_source_for_route(&data.route)
-            .map(|source| source.source_id.as_str());
-        let selected_queue = self.online_playlist_queue.as_ref().filter(|queue| {
-            same_online_route(&queue.route, &data.route)
-                && queue.playlist_title == data.title
-                && queue.tracks.len() == data.tracks.len()
-        });
-        let preferred_index = selected_queue.map_or(0, |queue| queue.current_index);
-        let buffering = selected_queue.and(self.online_track_buffering.as_deref());
-        if let Some(index) = queue_drawer::focus_source_index(
-            data.tracks
-                .iter()
-                .map(|track| track.source.source_id.as_str()),
-            source,
-            buffering,
-            preferred_index,
-        ) {
-            self.online_playlist_scroll
-                .scroll_to_item_strict(index, gpui::ScrollStrategy::Center);
+            .and_then(|source| display.iter().position(|track| &track.source == source))
+            .map(|index| index + ONLINE_PLAYLIST_FIRST_TRACK_ITEM)
+            .filter(|index| *index < self.online_playlist_list.item_count());
+        if let Some(index) = index {
+            self.online_playlist_list.scroll_to_reveal_item(index);
         } else {
-            self.online_playlist_scroll
-                .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+            self.online_playlist_list
+                .scroll_to(gpui::ListOffset::default());
         }
     }
 
@@ -3919,23 +3921,14 @@ impl MusicApp {
             && let Some(data) = self.active_online_playlist.as_ref()
             && same_online_route(&data.route, &route)
         {
-            let preferred_index = self
-                .online_playlist_queue
-                .as_ref()
-                .filter(|queue| {
-                    same_online_route(&queue.route, &data.route)
-                        && queue.playlist_title == data.title
-                })
-                .map_or(0, |queue| queue.current_index);
-            if let Some((index, _)) = data
-                .tracks
-                .iter()
-                .enumerate()
-                .filter(|(_, track)| track.source == source)
-                .min_by_key(|(index, _)| index.abs_diff(preferred_index))
-            {
-                self.online_playlist_scroll
-                    .scroll_to_item_strict(index, gpui::ScrollStrategy::Center);
+            let original: Arc<[crate::plugin::abi::RemoteTrack]> = data.tracks.clone().into();
+            let display =
+                super::online_playlist::sorted_online_playlist_tracks(self, &data.route, &original);
+            if let Some(index) = display.iter().position(|track| track.source == source) {
+                let item_index = index + ONLINE_PLAYLIST_FIRST_TRACK_ITEM;
+                if item_index < self.online_playlist_list.item_count() {
+                    self.online_playlist_list.scroll_to_reveal_item(item_index);
+                }
             }
         }
         if self.queue_drawer_open {
@@ -4388,7 +4381,7 @@ impl MusicApp {
         }
     }
 
-    fn notify_online_playlist_surface(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn notify_online_playlist_surface(&mut self, cx: &mut Context<Self>) {
         if self.page == AppPage::OnlinePlaylist
             && let Some(page) = self.online_playlist_page.clone()
         {
@@ -4406,7 +4399,17 @@ impl MusicApp {
         cx: &mut Context<Self>,
     ) {
         Self::prefetch_online_playlist_images(&data, cx);
-        self.focus_online_playlist_on_current(&data);
+        let identity = (
+            data.route.plugin_id.clone(),
+            data.route.provider_id.clone(),
+            data.route.account_id.clone(),
+            data.title.clone(),
+        );
+        if self.online_playlist_list_identity.as_ref() != Some(&identity) {
+            self.online_playlist_list_identity = Some(identity);
+            self.online_playlist_list.reset(0);
+            self.online_playlist_scroll_grab = None;
+        }
         let liked_route = data.route.clone();
         let is_liked_placeholder = data.title == "我喜欢的音乐" && data.loading;
         self.active_online_playlist = Some(data);
@@ -4430,9 +4433,9 @@ impl MusicApp {
             key,
             key.initial_direction(),
         ));
-        self.online_playlist_scroll
-            .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
-        cx.notify();
+        self.online_playlist_list
+            .scroll_to(gpui::ListOffset::default());
+        self.notify_online_playlist_surface(cx);
     }
 
     pub(crate) fn load_and_show_online_playlist(
@@ -6923,58 +6926,6 @@ const SIDEBAR_SCROLLBAR_MIN_THUMB: f32 = 36.0;
 #[derive(Clone)]
 struct SidebarScrollDrag;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct SidebarScrollbarGeometry {
-    thumb_top: f32,
-    thumb_height: f32,
-}
-
-/// Map the sidebar viewport onto a proportional thumb. The rail is inset from
-/// the viewport so it does not collide with the top/bottom rounded corners.
-fn sidebar_scrollbar_geometry(
-    viewport_height: f32,
-    max_offset: f32,
-    offset: f32,
-    track_inset: f32,
-) -> Option<SidebarScrollbarGeometry> {
-    let track_height = viewport_height - track_inset * 2.0;
-    if !viewport_height.is_finite()
-        || !max_offset.is_finite()
-        || !offset.is_finite()
-        || max_offset <= 0.5
-        || track_height <= 0.0
-    {
-        return None;
-    }
-    let min_thumb = SIDEBAR_SCROLLBAR_MIN_THUMB.min(track_height);
-    let thumb_height = (track_height * viewport_height / (viewport_height + max_offset))
-        .clamp(min_thumb, track_height);
-    let progress = (-offset).clamp(0.0, max_offset) / max_offset;
-    Some(SidebarScrollbarGeometry {
-        thumb_top: progress * (track_height - thumb_height),
-        thumb_height,
-    })
-}
-
-/// Convert a pointer position inside the rail (local Y, track at 0) into a
-/// scroll offset. `thumb_grab_offset` is the pointer position inside the
-/// thumb captured on press; track clicks use half the thumb (center). Returns
-/// `None` when the thumb fills the whole track.
-fn sidebar_scroll_offset_for_pointer(
-    pointer_local_y: f32,
-    track_height: f32,
-    thumb_height: f32,
-    thumb_grab_offset: f32,
-    max_offset: f32,
-) -> Option<f32> {
-    let travel = track_height - thumb_height;
-    if !pointer_local_y.is_finite() || !travel.is_finite() || travel <= 0.0 || max_offset <= 0.0 {
-        return None;
-    }
-    let thumb_top = (pointer_local_y - thumb_grab_offset).clamp(0.0, travel);
-    Some(-(thumb_top / travel) * max_offset)
-}
-
 /// A real-width scroll rail revealed only while the pointer is inside the
 /// sidebar. Hidden rails still occupy the right padding but never cover list
 /// content, so hover reveal does not shift layout.
@@ -6983,11 +6934,12 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
     let viewport_height = f32::from(viewport.size.height);
     let max_offset = f32::from(app.sidebar_scroll.max_offset().height);
     let offset = f32::from(app.sidebar_scroll.offset().y);
-    let Some(geometry) = sidebar_scrollbar_geometry(
+    let Some(geometry) = scrollbar_geometry(
         viewport_height,
         max_offset,
         offset,
         SIDEBAR_SCROLLBAR_TRACK_INSET,
+        SIDEBAR_SCROLLBAR_MIN_THUMB,
     ) else {
         return div().into_any_element();
     };
@@ -7024,15 +6976,15 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
                 let viewport_height = f32::from(viewport.size.height);
                 let max_offset = f32::from(this.sidebar_scroll.max_offset().height);
                 let offset = f32::from(this.sidebar_scroll.offset().y);
-                let Some(geometry) = sidebar_scrollbar_geometry(
+                let Some(geometry) = scrollbar_geometry(
                     viewport_height,
                     max_offset,
                     offset,
                     SIDEBAR_SCROLLBAR_TRACK_INSET,
+                    SIDEBAR_SCROLLBAR_MIN_THUMB,
                 ) else {
                     return;
                 };
-                let track_height = viewport_height - SIDEBAR_SCROLLBAR_TRACK_INSET * 2.0;
                 let local_y = f32::from(event.position.y)
                     - f32::from(viewport.top())
                     - SIDEBAR_SCROLLBAR_TRACK_INSET;
@@ -7048,16 +7000,16 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
                 if on_thumb {
                     return;
                 }
-                let Some(target) = sidebar_scroll_offset_for_pointer(
+                let Some(progress) = scrollbar_progress_for_pointer(
                     local_y,
-                    track_height,
+                    geometry.track_height,
                     geometry.thumb_height,
                     grab_offset,
-                    max_offset,
                 ) else {
                     return;
                 };
-                this.sidebar_scroll.set_offset(point(px(0.0), px(target)));
+                this.sidebar_scroll
+                    .set_offset(point(px(0.0), px(-progress * max_offset)));
                 cx.stop_propagation();
                 cx.notify();
             }),
@@ -7077,15 +7029,15 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
         .on_drag(SidebarScrollDrag, |_, _, _, cx| cx.new(|_| gpui::Empty))
         .on_drag_move::<SidebarScrollDrag>(cx.listener(
             |this, event: &gpui::DragMoveEvent<SidebarScrollDrag>, _window, cx| {
-                let track_height = f32::from(event.bounds.size.height);
                 let viewport_height = f32::from(this.sidebar_scroll.bounds().size.height);
                 let max_offset = f32::from(this.sidebar_scroll.max_offset().height);
                 let offset = f32::from(this.sidebar_scroll.offset().y);
-                let Some(geometry) = sidebar_scrollbar_geometry(
+                let Some(geometry) = scrollbar_geometry(
                     viewport_height,
                     max_offset,
                     offset,
                     SIDEBAR_SCROLLBAR_TRACK_INSET,
+                    SIDEBAR_SCROLLBAR_MIN_THUMB,
                 ) else {
                     return;
                 };
@@ -7093,15 +7045,15 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
                 let grab_offset = this
                     .sidebar_scroll_grab
                     .unwrap_or(geometry.thumb_height / 2.0);
-                let Some(target) = sidebar_scroll_offset_for_pointer(
+                let Some(progress) = scrollbar_progress_for_pointer(
                     local_y,
-                    track_height,
+                    geometry.track_height,
                     geometry.thumb_height,
                     grab_offset,
-                    max_offset,
                 ) else {
                     return;
                 };
+                let target = -progress * max_offset;
                 if (offset - target).abs() < 0.5 {
                     return;
                 }
@@ -8688,84 +8640,6 @@ mod transport_queue_tests {
         mixed[1].0 = test_route("io.yinqidao.qqmusic", "account-b");
         assert!(online_search_queue_tracks(&mixed, &route).is_none());
         assert!(online_search_queue_tracks(&mixed, &mixed[1].0).is_none());
-    }
-
-    #[test]
-    fn sidebar_scrollbar_geometry_requires_overflow() {
-        assert!(sidebar_scrollbar_geometry(400.0, 0.0, 0.0, 6.0).is_none());
-        assert!(sidebar_scrollbar_geometry(400.0, 0.5, 0.0, 6.0).is_none());
-        assert!(sidebar_scrollbar_geometry(0.0, 800.0, 0.0, 6.0).is_none());
-        assert!(sidebar_scrollbar_geometry(400.0, 800.0, 0.0, 6.0).is_some());
-    }
-
-    #[test]
-    fn sidebar_scrollbar_thumb_tracks_scroll_edges() {
-        let viewport = 400.0;
-        let max = 800.0;
-        let track = viewport - SIDEBAR_SCROLLBAR_TRACK_INSET * 2.0;
-        let top = sidebar_scrollbar_geometry(viewport, max, 0.0, SIDEBAR_SCROLLBAR_TRACK_INSET)
-            .expect("overflowing sidebar");
-        let middle =
-            sidebar_scrollbar_geometry(viewport, max, -max / 2.0, SIDEBAR_SCROLLBAR_TRACK_INSET)
-                .expect("overflowing sidebar");
-        let bottom = sidebar_scrollbar_geometry(viewport, max, -max, SIDEBAR_SCROLLBAR_TRACK_INSET)
-            .expect("overflowing sidebar");
-
-        assert!((top.thumb_top - 0.0).abs() < 0.01);
-        assert!(middle.thumb_top > 0.0 && middle.thumb_top < track - top.thumb_height);
-        assert!((bottom.thumb_top - (track - bottom.thumb_height)).abs() < 0.01);
-        assert_eq!(top.thumb_height, bottom.thumb_height);
-        assert!((top.thumb_height - track * viewport / (viewport + max)).abs() < 0.01);
-    }
-
-    #[test]
-    fn sidebar_scrollbar_thumb_clamps_overscroll_and_minimum() {
-        let track = 400.0 - SIDEBAR_SCROLLBAR_TRACK_INSET * 2.0;
-        let huge = sidebar_scrollbar_geometry(400.0, 100_000.0, 0.0, SIDEBAR_SCROLLBAR_TRACK_INSET)
-            .expect("overflowing sidebar");
-        assert_eq!(huge.thumb_height, SIDEBAR_SCROLLBAR_MIN_THUMB);
-
-        let overscrolled =
-            sidebar_scrollbar_geometry(400.0, 800.0, -10_000.0, SIDEBAR_SCROLLBAR_TRACK_INSET)
-                .expect("overflowing sidebar");
-        assert!((overscrolled.thumb_top - (track - overscrolled.thumb_height)).abs() < 0.01);
-    }
-
-    #[test]
-    fn sidebar_scrollbar_pointer_maps_thumb_travel() {
-        let track = 380.0;
-        let thumb = 100.0;
-        let center = thumb / 2.0;
-        assert_eq!(
-            sidebar_scroll_offset_for_pointer(0.0, track, thumb, center, 600.0),
-            Some(0.0)
-        );
-        assert_eq!(
-            sidebar_scroll_offset_for_pointer(track, track, thumb, center, 600.0),
-            Some(-600.0)
-        );
-        assert_eq!(
-            sidebar_scroll_offset_for_pointer(track / 2.0, track, thumb, center, 600.0),
-            Some(-300.0)
-        );
-        assert_eq!(
-            sidebar_scroll_offset_for_pointer(100.0, track, track, center, 600.0),
-            None
-        );
-        assert_eq!(
-            sidebar_scroll_offset_for_pointer(f32::NAN, track, thumb, center, 600.0),
-            None
-        );
-    }
-
-    #[test]
-    fn sidebar_scrollbar_drag_preserves_grab_offset() {
-        // Grabbing 80px into a 100px thumb and moving to y=150 keeps that
-        // grab point under the cursor: thumb_top = 70, progress = 0.25.
-        assert_eq!(
-            sidebar_scroll_offset_for_pointer(150.0, 380.0, 100.0, 80.0, 600.0),
-            Some(-150.0)
-        );
     }
 
     #[test]

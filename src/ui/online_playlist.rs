@@ -1,21 +1,35 @@
-use std::{ops::Range, sync::Arc};
+use std::sync::Arc;
 
-use gpui::{App, IntoElement, WeakEntity, div, prelude::*, px, uniform_list};
+use gpui::{AnyElement, App, IntoElement, WeakEntity, div, list, point, prelude::*, px};
 use lucide_gpui::icon;
 
 use crate::{
     model::AppPage,
     plugin::abi::{PluginRoute, RemoteTrack},
     ui::{
-        components::sortable_header::{SortDirection, sort_indices, sortable_header_cell},
+        components::{
+            scrollbar::{scrollbar_geometry, scrollbar_progress_for_pointer},
+            sortable_header::{SortDirection, SortState, sort_indices, sortable_header_cell},
+        },
         image_cache,
-        shell::{MusicApp, OnlinePlaylistViewData, app_listener},
+        shell::{MusicApp, app_listener},
         theme::{
             self, ACCENT_RED, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TEXT_WHITE, format_time,
             press_transition, themed_icon,
         },
     },
 };
+
+const ONLINE_PLAYLIST_HEADER_ITEM: usize = 0;
+const ONLINE_PLAYLIST_TABLE_HEADER_ITEM: usize = 1;
+const ONLINE_PLAYLIST_SCROLL_TRACK_WIDTH: f32 = 10.0;
+const ONLINE_PLAYLIST_SCROLL_THUMB_WIDTH: f32 = 6.0;
+const ONLINE_PLAYLIST_SCROLL_RIGHT_INSET: f32 = 2.0;
+const ONLINE_PLAYLIST_SCROLL_TRACK_INSET: f32 = 8.0;
+const ONLINE_PLAYLIST_SCROLL_MIN_THUMB: f32 = 36.0;
+
+#[derive(Clone, Copy)]
+struct OnlinePlaylistScrollDrag;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OnlinePlaylistSortKey {
@@ -24,6 +38,9 @@ pub(crate) enum OnlinePlaylistSortKey {
     Duration,
     Liked,
 }
+
+/// The playlist header and table header are the first two list items.
+pub(crate) const ONLINE_PLAYLIST_FIRST_TRACK_ITEM: usize = 2;
 
 impl OnlinePlaylistSortKey {
     pub(crate) fn initial_direction(self) -> SortDirection {
@@ -59,11 +76,6 @@ pub(super) fn render<V: 'static>(
     let route = data.route.clone();
     let original_tracks: Arc<[RemoteTrack]> = data.tracks.clone().into();
     let tracks = sorted_online_playlist_tracks(app, &route, &original_tracks);
-    let first_track = tracks.first().cloned();
-    let all_tracks = tracks.clone();
-    let all_route = route.clone();
-    let all_title = title.clone();
-
     let display_subtitle =
         if subtitle.starts_with("共 ") || subtitle == format!("共 {track_count} 首歌曲") {
             String::new()
@@ -71,44 +83,158 @@ pub(super) fn render<V: 'static>(
             subtitle
         };
 
+    let item_count = ONLINE_PLAYLIST_FIRST_TRACK_ITEM + tracks.len();
+    if app.online_playlist_list.item_count() != item_count {
+        app.online_playlist_list.reset(item_count);
+    }
+
+    let current_index = app
+        .current_online_source_for_route(&route)
+        .and_then(|source| tracks.iter().position(|track| &track.source == source));
+    let can_like =
+        crate::plugin::management::supports_like_sync(&route.plugin_id, &route.provider_id);
+    let liked_source_ids = app.online_liked_source_ids(&route);
+    let current_liked = current_index.and_then(|_| app.current_liked_state());
+    let buffering_index = app.online_track_buffering.as_deref().and_then(|source_id| {
+        tracks
+            .iter()
+            .position(|track| track.source.source_id == source_id)
+    });
+    let sort = app.online_playlist_sort;
+
+    let list_view = view.clone();
+    let page_sink = cx.weak_entity();
+    let tracks_for_list = tracks.clone();
+    let title_for_list = title.clone();
+    let route_for_list = route.clone();
+    let cover_for_list = cover_url.clone();
+    let subtitle_for_list = display_subtitle;
+
+    let list = list(
+        app.online_playlist_list.clone(),
+        move |item, _window, cx| {
+            if item == ONLINE_PLAYLIST_HEADER_ITEM {
+                return render_playlist_header(
+                    &title_for_list,
+                    &subtitle_for_list,
+                    cover_for_list.as_deref(),
+                    &route_for_list,
+                    tracks_for_list.clone(),
+                    loading,
+                    track_count,
+                    &list_view,
+                    &page_sink,
+                    cx,
+                );
+            }
+            if item == ONLINE_PLAYLIST_TABLE_HEADER_ITEM {
+                return if tracks_for_list.is_empty() {
+                    render_playlist_empty_state(loading)
+                } else {
+                    render_online_table_header(sort, &list_view)
+                };
+            }
+            let index = item - ONLINE_PLAYLIST_FIRST_TRACK_ITEM;
+            let Some(track) = tracks_for_list.get(index) else {
+                return div().into_any_element();
+            };
+            let is_buffering = buffering_index == Some(index);
+            let is_current = current_index == Some(index);
+            let is_liked = if is_current {
+                current_liked.unwrap_or_else(|| liked_source_ids.contains(&track.source.source_id))
+            } else {
+                liked_source_ids.contains(&track.source.source_id)
+            };
+            div()
+                .w_full()
+                .px_8()
+                .child(render_online_song_row(
+                    index + 1,
+                    track,
+                    &route_for_list,
+                    &title_for_list,
+                    tracks_for_list.clone(),
+                    index,
+                    &list_view,
+                    is_buffering,
+                    is_current,
+                    is_liked,
+                    can_like,
+                    cx,
+                ))
+                .into_any_element()
+        },
+    )
+    .size_full();
+
     div()
         .id("online-playlist-page")
         .size_full()
         .overflow_hidden()
+        .bg(theme::BG_CANVAS)
         .flex()
         .flex_col()
-        .px_8()
-        .pt_5()
-        .pb_6()
-        .gap_3p5()
-        // Top compact navigation
         .child(
-            // A row wrapper stops the column's default stretch from turning the
-            // back label into a full-width click target.
-            div().w_full().flex().items_center().child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .py_0p5()
-                    .cursor_pointer()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(TEXT_SECONDARY)
-                    .hover(|s| s.text_color(ACCENT_RED))
-                    .transition(theme::hover_transition())
-                    .child(themed_icon(icon!(arrow_left), 16.0, TEXT_SECONDARY.into()))
-                    .child("返回发现")
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        app_listener(view, |this, _, _, cx| {
-                            this.page = AppPage::Home;
-                            cx.notify();
-                        }),
-                    ),
+            div().flex_none().px_8().pt_5().pb_2().child(
+                div().w_full().flex().items_center().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .py_0p5()
+                        .cursor_pointer()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(TEXT_SECONDARY)
+                        .hover(|s| s.text_color(ACCENT_RED))
+                        .transition(theme::hover_transition())
+                        .child(themed_icon(icon!(arrow_left), 16.0, TEXT_SECONDARY.into()))
+                        .child("返回发现")
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            app_listener(view, |this, _, _, cx| {
+                                this.page = AppPage::Home;
+                                cx.notify();
+                            }),
+                        ),
+                ),
             ),
         )
-        // Integrated compact playlist header (no heavy enclosing card)
+        .child(
+            div().flex_1().min_h(px(0.0)).pb_6().child(
+                div()
+                    .relative()
+                    .size_full()
+                    .group("online-playlist-scroll")
+                    .child(list)
+                    .child(online_playlist_scrollbar(app, view)),
+            ),
+        )
+        .into_any_element()
+}
+
+fn render_playlist_header<V: 'static>(
+    title: &str,
+    subtitle: &str,
+    cover_url: Option<&str>,
+    route: &PluginRoute,
+    tracks: Arc<[RemoteTrack]>,
+    loading: bool,
+    track_count: usize,
+    view: &WeakEntity<MusicApp>,
+    page_sink: &WeakEntity<V>,
+    cx: &mut App,
+) -> AnyElement {
+    let first_track = tracks.first().cloned();
+    let all_route = route.clone();
+    let all_title = title.to_string();
+    let all_tracks = tracks.clone();
+
+    div()
+        .w_full()
+        .px_8()
+        .pt_1()
+        .pb_4()
         .child(
             div()
                 .w_full()
@@ -122,12 +248,8 @@ pub(super) fn render<V: 'static>(
                         .flex_none()
                         .rounded_xl()
                         .overflow_hidden()
-                        .child(image_cache::render_remote_cover(
-                            cover_url.as_deref(),
-                            88.0,
-                            88.0,
-                            12.0,
-                            cx,
+                        .child(image_cache::render_remote_cover_with_sink(
+                            cover_url, 88.0, 88.0, 12.0, page_sink, cx,
                         )),
                 )
                 .child(
@@ -159,15 +281,15 @@ pub(super) fn render<V: 'static>(
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(TEXT_PRIMARY)
                                         .truncate()
-                                        .child(title),
+                                        .child(title.to_string()),
                                 ),
                         )
-                        .children((!display_subtitle.is_empty()).then(|| {
+                        .children((!subtitle.is_empty()).then(|| {
                             div()
                                 .text_xs()
                                 .text_color(TEXT_SECONDARY)
                                 .truncate()
-                                .child(display_subtitle)
+                                .child(subtitle.to_string())
                         }))
                         .child(
                             div()
@@ -258,141 +380,23 @@ pub(super) fn render<V: 'static>(
                         ),
                 ),
         )
-        .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(
-            if loading && data.tracks.is_empty() {
-                div()
-                    .size_full()
-                    .bg(theme::BG_CARD)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(themed_icon(icon!(loader_circle), 28.0, ACCENT_RED.into()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(TEXT_SECONDARY)
-                            .child("正在从网易云加载歌曲列表…"),
-                    )
-                    .into_any_element()
-            } else {
-                render_songs_table(data, &route, view, app, tracks.clone())
-            },
-        ))
         .into_any_element()
 }
 
-fn sorted_online_playlist_tracks(
-    app: &MusicApp,
-    route: &PluginRoute,
-    tracks: &Arc<[RemoteTrack]>,
-) -> Arc<[RemoteTrack]> {
-    let Some(sort) = app.online_playlist_sort else {
-        return tracks.clone();
-    };
-    let mut order: Vec<usize> = (0..tracks.len()).collect();
-    match sort.key {
-        OnlinePlaylistSortKey::Title => {
-            sort_indices(&mut order, sort.direction, |index| {
-                (
-                    tracks[index].title.trim().to_lowercase(),
-                    tracks[index].artists.join("/").to_lowercase(),
-                )
-            });
-        }
-        OnlinePlaylistSortKey::Album => {
-            sort_indices(&mut order, sort.direction, |index| {
-                (
-                    tracks[index].album.trim().to_lowercase(),
-                    tracks[index].title.trim().to_lowercase(),
-                )
-            });
-        }
-        OnlinePlaylistSortKey::Duration => {
-            sort_indices(&mut order, sort.direction, |index| {
-                tracks[index].duration_ms.unwrap_or(0)
-            });
-        }
-        OnlinePlaylistSortKey::Liked => {
-            let liked = app.online_liked_source_ids(route);
-            sort_indices(&mut order, sort.direction, |index| {
-                liked.contains(&tracks[index].source.source_id)
-            });
-        }
-    }
-    Arc::from(
-        order
-            .iter()
-            .map(|&index| tracks[index].clone())
-            .collect::<Vec<_>>(),
-    )
-}
-
-fn render_songs_table(
-    data: &OnlinePlaylistViewData,
-    route: &PluginRoute,
+fn render_online_table_header(
+    sort: Option<SortState<OnlinePlaylistSortKey>>,
     view: &WeakEntity<MusicApp>,
-    app: &MusicApp,
-    tracks: Arc<[RemoteTrack]>,
-) -> gpui::AnyElement {
-    let count = tracks.len();
-    if count == 0 {
-        return div()
-            .size_full()
-            .bg(theme::BG_CARD)
-            .py_12()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_sm()
-            .text_color(TEXT_TERTIARY)
-            .child(if data.loading {
-                "正在加载歌曲列表…"
-            } else {
-                "此歌单暂无可播放歌曲"
-            })
-            .into_any_element();
-    }
-
-    let track_route = route.clone();
-    let playlist_title = data.title.clone();
-    let view_clone = view.clone();
-    let current_index = app
-        .current_online_source_for_route(route)
-        .and_then(|source| tracks.iter().position(|track| &track.source == source));
-    // Cached IDs are not authoritative until the provider has returned a
-    // complete snapshot for the current session/account. Host helper also
-    // overlays in-flight optimistic heart writes.
-    let can_like =
-        crate::plugin::management::supports_like_sync(&route.plugin_id, &route.provider_id);
-    let liked_source_ids = app.online_liked_source_ids(route);
-    // The playing row must agree with the mini player even if the playlist's
-    // platform snapshot is still loading or came from a stale account scope.
-    let current_liked = current_index.and_then(|_| app.current_liked_state());
-    let buffering_index = app.online_track_buffering.as_deref().and_then(|source_id| {
-        tracks
-            .iter()
-            .position(|track| track.source.source_id == source_id)
-    });
-    let sort = app.online_playlist_sort;
-
+) -> AnyElement {
     div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .bg(theme::BG_CARD)
-        .overflow_hidden()
+        .w_full()
+        .px_8()
         .child(
-            // Table Header
             div()
                 .w_full()
                 .h(px(40.0))
-                .flex_none()
                 .flex()
                 .items_center()
                 .px_4()
-                .bg(theme::BG_CANVAS)
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(TEXT_TERTIARY)
@@ -451,49 +455,209 @@ fn render_songs_table(
                     .justify_end(),
                 ),
         )
-        .child(
-            div().flex_1().min_h(px(0.0)).overflow_hidden().child(
-                uniform_list(
-                    "online-playlist-songs-vlist",
-                    count,
-                    move |range: Range<usize>, _window, cx| {
-                        let mut items = Vec::with_capacity(range.end - range.start);
-                        for idx in range {
-                            if let Some(track) = tracks.get(idx) {
-                                let is_buffering = buffering_index == Some(idx);
-                                let is_current = current_index == Some(idx);
-                                let is_liked = if is_current {
-                                    current_liked.unwrap_or_else(|| {
-                                        liked_source_ids.contains(&track.source.source_id)
-                                    })
-                                } else {
-                                    liked_source_ids.contains(&track.source.source_id)
-                                };
-
-                                items.push(render_online_song_row(
-                                    idx + 1,
-                                    track,
-                                    &track_route,
-                                    &playlist_title,
-                                    tracks.clone(),
-                                    idx,
-                                    &view_clone,
-                                    is_buffering,
-                                    is_current,
-                                    is_liked,
-                                    can_like,
-                                    cx,
-                                ));
-                            }
-                        }
-                        items
-                    },
-                )
-                .track_scroll(app.online_playlist_scroll.clone())
-                .size_full(),
-            ),
-        )
         .into_any_element()
+}
+
+fn render_playlist_empty_state(loading: bool) -> AnyElement {
+    div()
+        .w_full()
+        .px_8()
+        .py_12()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_sm()
+        .text_color(TEXT_TERTIARY)
+        .child(if loading {
+            "正在加载歌曲列表…"
+        } else {
+            "此歌单暂无可播放歌曲"
+        })
+        .into_any_element()
+}
+
+fn online_playlist_scrollbar(app: &MusicApp, view: &WeakEntity<MusicApp>) -> AnyElement {
+    let state = app.online_playlist_list.clone();
+    let viewport_height = f32::from(state.viewport_bounds().size.height);
+    let max_offset = f32::from(state.scrollbar_max_offset().height);
+    let offset = f32::from(state.scrollbar_offset().y);
+    let Some(geometry) = scrollbar_geometry(
+        viewport_height,
+        max_offset,
+        offset,
+        ONLINE_PLAYLIST_SCROLL_TRACK_INSET,
+        ONLINE_PLAYLIST_SCROLL_MIN_THUMB,
+    ) else {
+        return div().into_any_element();
+    };
+
+    let thumb = div()
+        .absolute()
+        .top(px(geometry.thumb_top))
+        .right(px((ONLINE_PLAYLIST_SCROLL_TRACK_WIDTH
+            - ONLINE_PLAYLIST_SCROLL_THUMB_WIDTH)
+            / 2.0))
+        .w(px(ONLINE_PLAYLIST_SCROLL_THUMB_WIDTH))
+        .h(px(geometry.thumb_height))
+        .rounded_full()
+        .bg(theme::TEXT_TERTIARY)
+        .hover(|s| s.bg(theme::TEXT_SECONDARY));
+
+    div()
+        .id("online-playlist-scrollbar")
+        .absolute()
+        .top(px(ONLINE_PLAYLIST_SCROLL_TRACK_INSET))
+        .bottom(px(ONLINE_PLAYLIST_SCROLL_TRACK_INSET))
+        .right(px(ONLINE_PLAYLIST_SCROLL_RIGHT_INSET))
+        .w(px(ONLINE_PLAYLIST_SCROLL_TRACK_WIDTH))
+        .rounded_full()
+        .bg(theme::dark::scrim(0.05))
+        .opacity(0.55)
+        .group_hover("online-playlist-scroll", |style| style.opacity(1.0))
+        .transition(theme::hover_transition())
+        .cursor_pointer()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            app_listener(view, |this, event: &gpui::MouseDownEvent, _, cx| {
+                let state = this.online_playlist_list.clone();
+                let viewport = state.viewport_bounds();
+                let viewport_height = f32::from(viewport.size.height);
+                let max_offset = f32::from(state.scrollbar_max_offset().height);
+                let offset = f32::from(state.scrollbar_offset().y);
+                let Some(geometry) = scrollbar_geometry(
+                    viewport_height,
+                    max_offset,
+                    offset,
+                    ONLINE_PLAYLIST_SCROLL_TRACK_INSET,
+                    ONLINE_PLAYLIST_SCROLL_MIN_THUMB,
+                ) else {
+                    return;
+                };
+                let local_y = f32::from(event.position.y)
+                    - f32::from(viewport.top())
+                    - ONLINE_PLAYLIST_SCROLL_TRACK_INSET;
+                let on_thumb = local_y >= geometry.thumb_top
+                    && local_y <= geometry.thumb_top + geometry.thumb_height;
+                let grab_offset = if on_thumb {
+                    local_y - geometry.thumb_top
+                } else {
+                    geometry.thumb_height / 2.0
+                };
+                this.online_playlist_scroll_grab = Some(grab_offset);
+                state.scrollbar_drag_started();
+                if !on_thumb
+                    && let Some(progress) = scrollbar_progress_for_pointer(
+                        local_y,
+                        geometry.track_height,
+                        geometry.thumb_height,
+                        grab_offset,
+                    )
+                {
+                    state.set_offset_from_scrollbar(point(px(0.0), px(progress * max_offset)));
+                }
+                cx.stop_propagation();
+                this.notify_online_playlist_surface(cx);
+            }),
+        )
+        .on_mouse_up(
+            gpui::MouseButton::Left,
+            app_listener(view, |this, _: &gpui::MouseUpEvent, _, cx| {
+                this.online_playlist_scroll_grab = None;
+                this.online_playlist_list.scrollbar_drag_ended();
+                this.notify_online_playlist_surface(cx);
+            }),
+        )
+        .on_mouse_up_out(
+            gpui::MouseButton::Left,
+            app_listener(view, |this, _: &gpui::MouseUpEvent, _, cx| {
+                this.online_playlist_scroll_grab = None;
+                this.online_playlist_list.scrollbar_drag_ended();
+                this.notify_online_playlist_surface(cx);
+            }),
+        )
+        .on_drag(OnlinePlaylistScrollDrag, |_, _, _, cx| {
+            cx.new(|_| gpui::Empty)
+        })
+        .on_drag_move::<OnlinePlaylistScrollDrag>(app_listener(
+            view,
+            |this, event: &gpui::DragMoveEvent<OnlinePlaylistScrollDrag>, _, cx| {
+                let state = this.online_playlist_list.clone();
+                let viewport_height = f32::from(state.viewport_bounds().size.height);
+                let max_offset = f32::from(state.scrollbar_max_offset().height);
+                let offset = f32::from(state.scrollbar_offset().y);
+                let Some(geometry) = scrollbar_geometry(
+                    viewport_height,
+                    max_offset,
+                    offset,
+                    ONLINE_PLAYLIST_SCROLL_TRACK_INSET,
+                    ONLINE_PLAYLIST_SCROLL_MIN_THUMB,
+                ) else {
+                    return;
+                };
+                let local_y = f32::from(event.event.position.y) - f32::from(event.bounds.top());
+                let grab_offset = this
+                    .online_playlist_scroll_grab
+                    .unwrap_or(geometry.thumb_height / 2.0);
+                let Some(progress) = scrollbar_progress_for_pointer(
+                    local_y,
+                    geometry.track_height,
+                    geometry.thumb_height,
+                    grab_offset,
+                ) else {
+                    return;
+                };
+                state.set_offset_from_scrollbar(point(px(0.0), px(progress * max_offset)));
+                this.notify_online_playlist_surface(cx);
+            },
+        ))
+        .child(thumb)
+        .into_any_element()
+}
+
+pub(crate) fn sorted_online_playlist_tracks(
+    app: &MusicApp,
+    route: &PluginRoute,
+    tracks: &Arc<[RemoteTrack]>,
+) -> Arc<[RemoteTrack]> {
+    let Some(sort) = app.online_playlist_sort else {
+        return tracks.clone();
+    };
+    let mut order: Vec<usize> = (0..tracks.len()).collect();
+    match sort.key {
+        OnlinePlaylistSortKey::Title => {
+            sort_indices(&mut order, sort.direction, |index| {
+                (
+                    tracks[index].title.trim().to_lowercase(),
+                    tracks[index].artists.join("/").to_lowercase(),
+                )
+            });
+        }
+        OnlinePlaylistSortKey::Album => {
+            sort_indices(&mut order, sort.direction, |index| {
+                (
+                    tracks[index].album.trim().to_lowercase(),
+                    tracks[index].title.trim().to_lowercase(),
+                )
+            });
+        }
+        OnlinePlaylistSortKey::Duration => {
+            sort_indices(&mut order, sort.direction, |index| {
+                tracks[index].duration_ms.unwrap_or(0)
+            });
+        }
+        OnlinePlaylistSortKey::Liked => {
+            let liked = app.online_liked_source_ids(route);
+            sort_indices(&mut order, sort.direction, |index| {
+                liked.contains(&tracks[index].source.source_id)
+            });
+        }
+    }
+    Arc::from(
+        order
+            .iter()
+            .map(|&index| tracks[index].clone())
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn online_row_liked(is_current: bool, current_liked: Option<bool>, snapshot_liked: bool) -> bool {
@@ -555,12 +719,11 @@ fn render_online_song_row(
         .flex()
         .items_center()
         .px_4()
+        .rounded_lg()
         .bg(row_bg)
         .hover(|s| s.bg(theme::bg_hover()))
         .transition(press_transition())
         .cursor_pointer()
-        .border_b_1()
-        .border_color(theme::BORDER_HAIRLINE)
         // Number / Playing Indicator / Buffering Spinner
         .child(
             div()
