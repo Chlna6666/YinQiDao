@@ -23,8 +23,8 @@ struct DesktopLyricsWindowState {
     window: Option<WindowHandle<DesktopLyricsView>>,
     /// A hidden HWND is still owned by GPUI until the platform close callback fires.
     closing: bool,
-    /// A fast off->on toggle while closing is coalesced into one reopen after destruction.
-    reopen_after_close: bool,
+    /// App shutdown must not recreate a popup that the platform is closing.
+    shutting_down: bool,
 }
 
 impl Global for DesktopLyricsWindowState {}
@@ -53,20 +53,13 @@ impl MusicApp {
         ensure_window_state(cx);
 
         if !self.config.desktop_lyrics.visible {
-            request_overlay_close(cx, false);
+            request_overlay_close(cx);
             return;
         }
 
         // Never create a second HWND while the previous GPUI window is still in its deferred
         // destruction phase. A rapid second click merely records one reopen request.
-        let closing = cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
-            if state.closing {
-                state.reopen_after_close = true;
-                true
-            } else {
-                false
-            }
-        });
+        let closing = cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| state.closing);
         if closing {
             return;
         }
@@ -88,11 +81,27 @@ impl MusicApp {
 
             // Already-visible NOACTIVATE popups must not be shown/configured on
             // every lyric/cache refresh: repeating ShowWindow + refresh can
-            // expose an unfinished transparent DComp frame and flicker.
-            if window
-                .update(cx, |_view, _window, view_cx| view_cx.notify())
-                .is_ok()
-            {
+            // expose an unfinished transparent DComp frame and flicker. Only
+            // recover a native window that Show Desktop hid or minimized.
+            let always_on_top = self.config.desktop_lyrics.always_on_top;
+            let restored = window.update(cx, |_view, window, view_cx| {
+                let native_hidden = crate::window_platform::desktop_lyrics_native_hidden(window);
+                if native_hidden || window.is_minimized() {
+                    if window.is_minimized() {
+                        window.restore_window();
+                    }
+                    window.show_window();
+                    let _ = crate::window_platform::configure_desktop_lyrics_window(
+                        window,
+                        always_on_top,
+                    );
+                    window.refresh();
+                    window.request_animation_frame();
+                }
+                view_cx.notify();
+                native_hidden || window.is_minimized()
+            });
+            if restored.is_ok() {
                 return;
             }
             cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
@@ -113,7 +122,6 @@ impl MusicApp {
             cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
                 state.window = Some(primary.clone());
                 state.closing = false;
-                state.reopen_after_close = false;
             });
 
             let always_on_top = self.config.desktop_lyrics.always_on_top;
@@ -180,7 +188,6 @@ impl MusicApp {
                 cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
                     state.window = Some(window.clone());
                     state.closing = false;
-                    state.reopen_after_close = false;
                 });
                 let always_on_top = config.always_on_top;
                 let applied = window
@@ -206,7 +213,6 @@ impl MusicApp {
                 cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
                     state.window = None;
                     state.closing = false;
-                    state.reopen_after_close = false;
                 });
                 self.status = format!("打开桌面歌词失败：{error:#}");
                 self.config.desktop_lyrics.visible = false;
@@ -218,12 +224,12 @@ impl MusicApp {
     fn recreate_desktop_lyrics_window(&mut self, cx: &mut Context<Self>) {
         ensure_window_state(cx);
         if !self.config.desktop_lyrics.visible {
-            request_overlay_close(cx, false);
+            request_overlay_close(cx);
             return;
         }
 
         // Recreate only after GPUI confirms that the old native window is gone.
-        if !request_overlay_close(cx, true) {
+        if !request_overlay_close(cx) {
             self.sync_desktop_lyrics_window(cx);
         }
     }
@@ -272,7 +278,7 @@ impl MusicApp {
         ensure_window_state(cx);
         // The visibility toggle is authoritative. Any delayed close callback
         // must not revive the native window or leave an orphaned topmost HWND.
-        request_overlay_close(cx, false);
+        request_overlay_close(cx);
         cx.notify();
     }
 
@@ -403,9 +409,37 @@ impl MusicApp {
         cx.notify();
     }
 
+    fn valid_desktop_lyrics_position(x: f32, y: f32) -> bool {
+        x.is_finite()
+            && y.is_finite()
+            && (-10_000.0..=100_000.0).contains(&x)
+            && (-10_000.0..=100_000.0).contains(&y)
+    }
+
+    pub(crate) fn persist_desktop_lyrics_position(&mut self, x: f32, y: f32) {
+        if !Self::valid_desktop_lyrics_position(x, y) {
+            return;
+        }
+        let config = &mut self.config.desktop_lyrics;
+        let changed = config.x.is_none_or(|old| (old - x).abs() >= 0.5)
+            || config.y.is_none_or(|old| (old - y).abs() >= 0.5);
+        if !changed {
+            return;
+        }
+        tracing::debug!(x, y, "桌面歌词位置已记忆");
+        config.x = Some(x);
+        config.y = Some(y);
+        self.save_config();
+    }
+
     pub(crate) fn persist_desktop_lyrics_bounds(&mut self, bounds: Bounds<gpui::Pixels>) {
         let x = f32::from(bounds.origin.x);
         let y = f32::from(bounds.origin.y);
+        // Minimized/hidden Win32 windows commonly report -32000 origins. Keep
+        // the last on-screen position instead of overwriting it with that rect.
+        if !Self::valid_desktop_lyrics_position(x, y) {
+            return;
+        }
         let width = f32::from(bounds.size.width).max(MIN_OVERLAY_WIDTH);
         let height = f32::from(bounds.size.height).max(MIN_OVERLAY_HEIGHT);
         let config = &mut self.config.desktop_lyrics;
@@ -416,6 +450,7 @@ impl MusicApp {
         if !changed {
             return;
         }
+        tracing::debug!(x, y, width, height, "桌面歌词位置已记忆");
         config.x = Some(x);
         config.y = Some(y);
         config.width = width;
@@ -560,6 +595,9 @@ impl MusicApp {
 
 pub(crate) fn initialize(main_window: WindowHandle<MusicApp>, cx: &mut App) {
     ensure_window_state(cx);
+    cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
+        state.shutting_down = false;
+    });
 
     // Window removal is asynchronous with respect to the render/event turn. Keep the closing state
     // until GPUI tells us the final DesktopLyricsView is actually inaccessible, then perform at most
@@ -569,17 +607,17 @@ pub(crate) fn initialize(main_window: WindowHandle<MusicApp>, cx: &mut App) {
         if !desktop_lyrics_windows(cx).is_empty() {
             return;
         }
-        let (was_ours, reopen) = cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
-            // on_window_closed fires for ALL GPUI windows, not just our popup.
-            // Ignore unrelated secondary window closures.
-            let was_ours = state.window.is_some() || state.closing;
-            let reopen = state.reopen_after_close;
-            state.window = None;
-            state.closing = false;
-            state.reopen_after_close = false;
-            (was_ours, reopen)
-        });
-        if !was_ours {
+        let (was_ours, shutting_down) =
+            cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
+                // on_window_closed fires for ALL GPUI windows, not just our popup.
+                // Ignore unrelated secondary window closures.
+                let was_ours = state.window.is_some() || state.closing;
+                let shutting_down = state.shutting_down;
+                state.window = None;
+                state.closing = false;
+                (was_ours, shutting_down)
+            });
+        if !was_ours || shutting_down {
             return;
         }
         // remove_window may synchronously emit this global callback while
@@ -588,13 +626,11 @@ pub(crate) fn initialize(main_window: WindowHandle<MusicApp>, cx: &mut App) {
         let reopen_window = reopen_window.clone();
         cx.defer(move |cx| {
             let _ = reopen_window.update(cx, |app, _window, app_cx| {
-                if reopen && app.config.desktop_lyrics.visible {
+                if app.config.desktop_lyrics.visible {
+                    // A native close (Show Desktop, shell teardown or a lost
+                    // composition surface) must not flip the user's visible
+                    // preference. Recreate at the persisted bounds instead.
                     app.sync_desktop_lyrics_window(app_cx);
-                } else if app.config.desktop_lyrics.visible {
-                    // Native close, not the in-app close button.
-                    app.config.desktop_lyrics.visible = false;
-                    app.save_config();
-                    app_cx.notify();
                 }
             });
         });
@@ -609,9 +645,9 @@ pub(crate) fn initialize(main_window: WindowHandle<MusicApp>, cx: &mut App) {
 pub(crate) fn shutdown(cx: &mut App) {
     ensure_window_state(cx);
     cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
-        state.reopen_after_close = false;
+        state.shutting_down = true;
     });
-    request_overlay_close(cx, false);
+    request_overlay_close(cx);
 }
 
 fn ensure_window_state(cx: &mut App) {
@@ -627,20 +663,18 @@ fn desktop_lyrics_windows(cx: &App) -> Vec<WindowHandle<DesktopLyricsView>> {
         .collect()
 }
 
-fn request_overlay_close(cx: &mut App, reopen_after_close: bool) -> bool {
+fn request_overlay_close(cx: &mut App) -> bool {
     let overlays = desktop_lyrics_windows(cx);
     if overlays.is_empty() {
         cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
             state.window = None;
             state.closing = false;
-            state.reopen_after_close = false;
         });
         return false;
     }
 
     cx.update_global(|state: &mut DesktopLyricsWindowState, _cx| {
         state.closing = true;
-        state.reopen_after_close = reopen_after_close;
     });
 
     for overlay in overlays {
@@ -652,4 +686,20 @@ fn request_overlay_close(cx: &mut App, reopen_after_close: bool) -> bool {
         });
     }
     true
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::MusicApp;
+
+    #[test]
+    fn minimized_win32_origins_are_rejected() {
+        assert!(!MusicApp::valid_desktop_lyrics_position(
+            -32_000.0, -32_000.0
+        ));
+        assert!(!MusicApp::valid_desktop_lyrics_position(f32::NAN, 0.0));
+        assert!(!MusicApp::valid_desktop_lyrics_position(0.0, f32::INFINITY));
+        assert!(MusicApp::valid_desktop_lyrics_position(672.0, 557.0));
+        assert!(MusicApp::valid_desktop_lyrics_position(0.0, 0.0));
+    }
 }

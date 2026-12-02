@@ -17,6 +17,11 @@ fn native_hwnd(window: &gpui::Window) -> Option<*mut c_void> {
 }
 
 #[cfg(windows)]
+pub(crate) fn window_hwnd(window: &gpui::Window) -> Option<isize> {
+    native_hwnd(window).map(|hwnd| hwnd as isize)
+}
+
+#[cfg(windows)]
 fn remove_overlay_non_client_chrome(hwnd: *mut c_void) {
     const DWMWA_NCRENDERING_POLICY: u32 = 2;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -147,6 +152,74 @@ pub(crate) fn configure_desktop_lyrics_window(window: &gpui::Window, always_on_t
 #[cfg(not(windows))]
 pub(crate) fn configure_desktop_lyrics_window(window: &gpui::Window, always_on_top: bool) -> bool {
     set_always_on_top(window, always_on_top)
+}
+
+/// True when the native popup is hidden or iconic even if GPUI still believes
+/// it is visible. "Show Desktop" hides NOACTIVATE tool windows this way.
+#[cfg(windows)]
+pub(crate) fn desktop_lyrics_native_hidden(window: &gpui::Window) -> bool {
+    let Some(hwnd) = native_hwnd(window) else {
+        return false;
+    };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsIconic(hwnd: *mut c_void) -> i32;
+    }
+
+    // SAFETY: hwnd belongs to a live GPUI window; both calls only read state.
+    unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn desktop_lyrics_native_hidden(_window: &gpui::Window) -> bool {
+    false
+}
+
+/// Native window origin in GPUI logical screen coordinates.
+///
+/// GPUI's cached `Window::bounds()` does not refresh its origin for a pure
+/// native move (only content-size changes reach the bounds observer), so the
+/// HWND rect is the source of truth for position memory.
+#[cfg(windows)]
+pub(crate) fn desktop_lyrics_window_origin(window: &gpui::Window) -> Option<(f32, f32)> {
+    let hwnd = native_hwnd(window)?;
+
+    #[repr(C)]
+    struct WindowsRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut WindowsRect) -> i32;
+    }
+
+    let mut rect = WindowsRect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: hwnd belongs to a live GPUI window and `rect` is a valid RECT.
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let scale = window.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    Some((rect.left as f32 / scale, rect.top as f32 / scale))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn desktop_lyrics_window_origin(window: &gpui::Window) -> Option<(f32, f32)> {
+    let origin = window.bounds().origin;
+    Some((f32::from(origin.x), f32::from(origin.y)))
 }
 
 #[cfg(windows)]
