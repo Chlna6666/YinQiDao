@@ -1273,12 +1273,10 @@ fn song_table_row(
                     }),
             ),
         )
-        // Double-click plays, matching the queue/online rows and desktop music app conventions;
-        // single-click no longer risks accidental playback while scrolling.
-        .on_mouse_down(gpui::MouseButton::Left, move |event, _, cx| {
-            if event.click_count >= 2 {
-                let _ = view_play.update(cx, |this, cx| this.play_track(track_id, cx));
-            }
+        // A row press is the play action. Inline heart/queue buttons stop
+        // propagation, so only the row itself starts playback.
+        .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+            let _ = view_play.update(cx, |this, cx| this.play_track(track_id, cx));
         })
         .into_any_element()
 }
@@ -2026,19 +2024,16 @@ fn queue_item_row(
         .border_color(BORDER_CARD)
         .on_mouse_down(
             gpui::MouseButton::Left,
-            app_listener(view, move |this, event: &gpui::MouseDownEvent, _, cx| {
-                if event.click_count >= 2 {
-                    if track_id < 0 {
-                        if let Some((route, remote)) =
-                            this.online_remote_tracks.get(&track_id).cloned()
-                        {
-                            this.play_online_remote_track(route, remote, cx);
-                        } else if let Some(t) = this.online_track_cache.get(&track_id).cloned() {
-                            this.play_prepared_remote_track(t, cx);
-                        }
-                    } else {
-                        this.play_track(track_id, cx);
+            app_listener(view, move |this, _, _, cx| {
+                if track_id < 0 {
+                    if let Some((route, remote)) = this.online_remote_tracks.get(&track_id).cloned()
+                    {
+                        this.play_online_remote_track(route, remote, cx);
+                    } else if let Some(t) = this.online_track_cache.get(&track_id).cloned() {
+                        this.play_prepared_remote_track(t, cx);
                     }
+                } else {
+                    this.play_track(track_id, cx);
                 }
             }),
         )
