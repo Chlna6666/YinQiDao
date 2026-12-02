@@ -31,6 +31,15 @@ const DEFAULT_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const DEFAULT_MAX_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 2;
+
+/// Foreground playback keeps one download slot; the remaining slots are used
+/// for speculative prefetch. Scale with the machine while staying conservative
+/// because each transfer reserves worst-case disk capacity.
+pub(crate) fn recommended_download_concurrency() -> usize {
+    std::thread::available_parallelism().map_or(DEFAULT_MAX_CONCURRENT_DOWNLOADS, |parallelism| {
+        parallelism.get().clamp(2, 3)
+    })
+}
 const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_CACHE_IDENTITY_BYTES: usize = 32 * 1024;
 const WRITER_QUEUE_DEPTH: usize = 4;
@@ -127,7 +136,14 @@ impl EarlyReady {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if let Some(session) = session {
-            session.finish(result.as_ref().err().map(|err| format!("{err:#}")));
+            let terminal_error = result.as_ref().err().map(|err| format!("{err:#}"));
+            session.finish(terminal_error);
+            if result.is_err() {
+                // The blocking writer has already stopped when materialize_impl
+                // returns, so keep only the partial bytes that reached the temp
+                // file instead of the worst-case download reservation.
+                session.shrink_reservation(session.written_bytes().max(1));
+            }
         }
         match result {
             Ok(stream) => self.send(Ok(stream.clone())),
@@ -227,7 +243,7 @@ impl PluginStreamCache {
             max_stream_bytes: DEFAULT_MAX_STREAM_BYTES,
             cache_ttl: DEFAULT_CACHE_TTL,
             http: PluginHttpExecutor::default(),
-            download_gate: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_DOWNLOADS)),
+            download_gate: Arc::new(Semaphore::new(recommended_download_concurrency())),
         }
     }
 
@@ -442,14 +458,39 @@ impl PluginStreamCache {
         // A completed stream remains playable even when disk hard links are unsupported;
         // that case simply disables this download's persistent-cache promotion.
         let materialized = if let Some(session) = live {
-            if let Err(error) = &committed {
-                tracing::warn!(reason = %error, "渐进式下载已完成，但无法提交持久缓存");
-            }
+            let lease = match &committed {
+                Ok(entry) => {
+                    match stream_cache_gc::pin_materialized_path(&self.root, &entry.path) {
+                        Ok(lease) => {
+                            // The finalized bucket is now counted by GC and pinned for the
+                            // decoder. Keep only the one-byte live-session marker instead of
+                            // worst-case download headroom for the entire playback lifetime.
+                            session.shrink_reservation(1);
+                            Some(lease)
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                reason = %error,
+                                "渐进式缓存已提交，但无法 pin finalized bucket；按实际临时文件收紧预留"
+                            );
+                            session.shrink_reservation(session.written_bytes().max(1));
+                            None
+                        }
+                    }
+                }
+                Err(error) => {
+                    // No finalized bucket exists, so the temp session itself must
+                    // cover its actual bytes until the last reader/writer drops it.
+                    tracing::warn!(reason = %error, "渐进式下载已完成，但无法提交持久缓存");
+                    session.shrink_reservation(session.written_bytes().max(1));
+                    None
+                }
+            };
             PluginMaterializedStream {
                 path: session.file_path().to_path_buf(),
                 bytes: written,
                 cache_hit: false,
-                _lease: None,
+                _lease: lease,
                 _live: Some(session),
             }
         } else {
@@ -1362,8 +1403,9 @@ mod tests {
         let cache = PluginStreamCache::new(PathBuf::from("cache"));
         assert_eq!(
             cache.download_gate.available_permits(),
-            DEFAULT_MAX_CONCURRENT_DOWNLOADS
+            recommended_download_concurrency()
         );
+        assert!((2..=3).contains(&recommended_download_concurrency()));
     }
 
     #[test]

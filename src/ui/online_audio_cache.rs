@@ -20,8 +20,6 @@ use crate::{
 };
 
 const MAX_READY_TRACKS: usize = 6;
-// All online downloads (foreground AND background) share the same budget.
-const MAX_ACTIVE_DOWNLOADS: usize = 2;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct AudioKey {
@@ -108,9 +106,22 @@ impl CacheState {
 
 /// O(1) cache probes on the GPUI UI thread; every network and file operation
 /// runs on the existing Tokio runtime. Cache content retains Host leases.
-#[derive(Default)]
 pub(super) struct OnlineAudioCache {
     state: Mutex<CacheState>,
+    /// Foreground and speculative downloads share this budget. It is chosen
+    /// once from the machine's available parallelism instead of a hard-coded
+    /// two-track ceiling.
+    max_active_downloads: usize,
+}
+
+impl Default for OnlineAudioCache {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(CacheState::default()),
+            max_active_downloads:
+                crate::plugin::host::stream_cache::recommended_download_concurrency(),
+        }
+    }
 }
 
 impl OnlineAudioCache {
@@ -199,7 +210,7 @@ impl OnlineAudioCache {
             }
             return Some(pending.receiver.clone());
         }
-        if state.pending.len() >= MAX_ACTIVE_DOWNLOADS {
+        if state.pending.len() >= self.max_active_downloads {
             if background {
                 // Never displace an audible/foreground request just to warm
                 // another song. The following transport switch will rescan.

@@ -2,11 +2,16 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+
+use crate::audio::progressive::ProgressiveReservation;
 
 const DEFAULT_MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const DEFAULT_TARGET_CACHE_BYTES: u64 = 6 * 1024 * 1024 * 1024;
@@ -98,26 +103,59 @@ impl Drop for PluginStreamCacheLease {
 ///
 /// The reservation is intentionally held by both the async materializer and its blocking writer.
 /// If the async future is cancelled, the writer therefore keeps the reservation until it has
-/// observed the closed channel and removed its temp directory. No reservation bookkeeping runs on
-/// the realtime audio callback.
+/// observed the closed channel and removed its temp directory. Once the writer stops, the session
+/// shrinks the reservation to its actual bytes (or a one-byte live-session marker after a finalized
+/// bucket is pinned), so historical tracks cannot exhaust the cache budget with worst-case
+/// headroom. No reservation bookkeeping runs on the realtime audio callback.
 #[derive(Debug)]
 pub struct PluginStreamCacheReservation {
     root: PathBuf,
-    bytes: u64,
+    bytes: AtomicU64,
+}
+
+impl ProgressiveReservation for PluginStreamCacheReservation {
+    /// Replace worst-case download headroom with the bytes that actually exist.
+    /// A live session keeps at least one byte reserved so the orphan-temp sweep
+    /// still recognizes its temp directory as owned.
+    fn shrink(&self, bytes: u64) {
+        let Ok(mut reserved) = reserved_bytes().lock() else {
+            return;
+        };
+        let old = self.bytes.load(Ordering::Acquire);
+        let new = bytes.max(1).min(old);
+        if new == old {
+            return;
+        }
+        match reserved.get_mut(&self.root) {
+            Some(current) => {
+                let adjusted = current.saturating_sub(old).saturating_add(new);
+                *current = adjusted;
+            }
+            None if new > 0 => {
+                reserved.insert(self.root.clone(), new);
+            }
+            None => {}
+        }
+        self.bytes.store(new, Ordering::Release);
+    }
 }
 
 impl Drop for PluginStreamCacheReservation {
     fn drop(&mut self) {
+        let bytes = self.bytes.swap(0, Ordering::AcqRel);
+        if bytes == 0 {
+            return;
+        }
         let Ok(mut reserved) = reserved_bytes().lock() else {
             return;
         };
         let Some(current) = reserved.get_mut(&self.root) else {
             return;
         };
-        if *current <= self.bytes {
+        if *current <= bytes {
             reserved.remove(&self.root);
         } else {
-            *current -= self.bytes;
+            *current -= bytes;
         }
     }
 }
@@ -235,7 +273,10 @@ pub fn reserve_download_capacity(
     }
 
     reserved.insert(root.clone(), total_reserved);
-    Ok(Arc::new(PluginStreamCacheReservation { root, bytes }))
+    Ok(Arc::new(PluginStreamCacheReservation {
+        root,
+        bytes: AtomicU64::new(bytes),
+    }))
 }
 
 /// Run normal GC without consuming capacity already promised to active temp downloads.
@@ -620,6 +661,28 @@ mod tests {
         drop(first);
         let second = reserve_download_capacity(&root, 10, policy).expect("full reservation");
         drop(second);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shrinking_committed_reservation_releases_worst_case_headroom() {
+        let root = temp_root("reserve-shrink");
+        fs::create_dir_all(&root).expect("root");
+        let policy = PluginStreamCacheGcPolicy {
+            max_cache_bytes: 10,
+            target_cache_bytes: 10,
+            cache_ttl: Duration::from_secs(60 * 60),
+            stale_temp_ttl: Duration::from_secs(60 * 60),
+        };
+
+        let committed = reserve_download_capacity(&root, 10, policy).expect("full reservation");
+        // A committed progressive session keeps a one-byte ownership marker.
+        committed.shrink(1);
+        let next = reserve_download_capacity(&root, 9, policy).expect("freed headroom");
+        assert!(reserve_download_capacity(&root, 1, policy).is_err());
+        drop(next);
+        drop(committed);
 
         let _ = fs::remove_dir_all(&root);
     }

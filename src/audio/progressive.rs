@@ -4,7 +4,6 @@
 //! contiguous, already persisted byte prefix. Readers do not conflate a temporary
 //! underrun with end-of-file. No network or filesystem wait enters a CPAL callback.
 use std::{
-    any::Any,
     collections::HashMap,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
@@ -15,6 +14,13 @@ use std::{
 use symphonia::core::io::MediaSource;
 
 const READ_POLL: Duration = Duration::from_millis(24);
+
+/// Host reservation held by a progressive session. Implementations own the
+/// budget accounting; the session only asks them to shrink to the bytes that
+/// are actually present once the writer stops.
+pub(crate) trait ProgressiveReservation: Send + Sync {
+    fn shrink(&self, bytes: u64);
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DownloadState {
@@ -36,8 +42,10 @@ pub(crate) struct ProgressiveSession {
     file: PathBuf,
     progress: Mutex<Progress>,
     changed: Condvar,
-    // Keep the Host disk reservation alive for the lifetime of any streaming reader.
-    reservation: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+    // Keeps a minimal Host disk reservation alive for every live temp session.
+    // This is also the marker that prevents orphan-temp cleanup from deleting a
+    // file that an early-published reader still owns.
+    reservation: Mutex<Option<Arc<dyn ProgressiveReservation>>>,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<PathBuf, Weak<ProgressiveSession>>>> = OnceLock::new();
@@ -78,8 +86,32 @@ impl ProgressiveSession {
         session
     }
 
-    pub(crate) fn hold_reservation<T: Any + Send + Sync>(&self, reservation: Arc<T>) {
+    pub(crate) fn hold_reservation<T: ProgressiveReservation + 'static>(
+        &self,
+        reservation: Arc<T>,
+    ) {
         *self.reservation.lock().unwrap_or_else(|e| e.into_inner()) = Some(reservation);
+    }
+
+    /// Shrink the worst-case download reservation to the bytes that actually
+    /// exist. A non-zero value is kept for the whole session lifetime so the
+    /// orphan-temp sweep never deletes a temp file an early reader still owns.
+    pub(crate) fn shrink_reservation(&self, bytes: u64) {
+        if let Some(reservation) = self
+            .reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            reservation.shrink(bytes);
+        }
+    }
+
+    pub(crate) fn written_bytes(&self) -> u64 {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .written
     }
 
     pub(crate) fn written(&self, available: u64) {
@@ -369,5 +401,55 @@ mod tests {
         );
         drop(reader);
         drop(session);
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    #[test]
+    fn shrinking_reservation_keeps_the_session_marker_alive() {
+        let root =
+            std::env::temp_dir().join(format!("yqd-reservation-shrink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("audio.mp3");
+        fs::File::create(&path).unwrap();
+        let session = ProgressiveSession::register(path);
+
+        #[derive(Debug)]
+        struct Probe {
+            drops: Arc<AtomicUsize>,
+            shrunk: Arc<AtomicU64>,
+        }
+        impl ProgressiveReservation for Probe {
+            fn shrink(&self, bytes: u64) {
+                self.shrunk.store(bytes, Ordering::Release);
+            }
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let shrunk = Arc::new(AtomicU64::new(u64::MAX));
+        session.hold_reservation(Arc::new(Probe {
+            drops: drops.clone(),
+            shrunk: shrunk.clone(),
+        }));
+        session.shrink_reservation(1);
+        assert_eq!(shrunk.load(Ordering::Acquire), 1);
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        assert!(matches!(
+            session.snapshot(),
+            DownloadState::Downloading { available: 0 }
+        ));
+        drop(session);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        let _ = fs::remove_dir_all(&root);
     }
 }
