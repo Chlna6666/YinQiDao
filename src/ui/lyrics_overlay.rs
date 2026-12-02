@@ -9,8 +9,11 @@ use gpui::{
     WindowControlArea, div, hsla, point, prelude::*, px, rgb,
 };
 
-use crate::gpu::{ShaderKind, ShaderParams16, next_shader_effect_id, shader_effect_canvas};
-use crate::ui::theme::{RADIUS_LG, RADIUS_MD, dark};
+use crate::gpu::{
+    LiquidGlassShape, LiquidGlassStyle, desktop_window_backdrop, liquid_glass_view,
+    next_shader_effect_id,
+};
+use crate::ui::theme::{RADIUS_LG, RADIUS_MD};
 use crate::{
     desktop_lyrics::LyricsDisplay, lyrics::LyricWord, model::TrackId,
     settings::DesktopLyricsAlignment,
@@ -22,6 +25,13 @@ use super::{
 };
 
 const LIQUID_GLASS_CORNER_RADIUS: f32 = 18.0;
+const LIQUID_GLASS_THICKNESS: f32 = 28.0;
+const LIQUID_GLASS_BEVEL_WIDTH: f32 = 22.0;
+const LIQUID_GLASS_REFRACTION: f32 = 1.0;
+const LIQUID_GLASS_FRESNEL: f32 = 1.80;
+const LIQUID_GLASS_SPECULAR: f32 = 1.00;
+const LIQUID_GLASS_IOR: f32 = 1.45;
+const LIQUID_GLASS_ROUGHNESS: f32 = 0.06;
 const LYRIC_LINE_TRANSITION_DURATION: Duration = Duration::from_millis(260);
 
 pub(crate) struct DesktopLyricsView {
@@ -29,7 +39,16 @@ pub(crate) struct DesktopLyricsView {
     _parent_subscription: Option<Subscription>,
     _ui_subscription: Subscription,
     bounds_subscription: Option<Subscription>,
-    hovered: bool,
+    /// Pending background press. A release without movement toggles the
+    /// controls; movement past the drag threshold starts a native window move.
+    press_origin: Option<gpui::Point<gpui::Pixels>>,
+    /// A native move was started and its final rect still needs persisting.
+    drag_moved: bool,
+    /// Throttles the post-move bounds write. GPUI's bounds observer reports
+    /// client-size changes, not position-only native moves.
+    last_bounds_persist: Option<Instant>,
+    /// Explicit click-to-reveal state for the transport controls.
+    toolbar_revealed: bool,
     settings_open: bool,
     display_key: Option<(TrackId, usize)>,
     last_display: Option<LyricsDisplay>,
@@ -92,7 +111,10 @@ impl DesktopLyricsView {
             _parent_subscription: parent_subscription,
             _ui_subscription: ui_subscription,
             bounds_subscription: None,
-            hovered: false,
+            press_origin: None,
+            drag_moved: false,
+            last_bounds_persist: None,
+            toolbar_revealed: false,
             settings_open: false,
             display_key: None,
             last_display: None,
@@ -115,6 +137,23 @@ impl DesktopLyricsView {
         let parent = self.parent.clone();
         self.bounds_subscription =
             Some(cx.observe_window_bounds(window, move |_view, window, cx| {
+                // Show Desktop hides/iconifies the widget before GPUI notices.
+                // Never persist those transient bounds: they would replace the
+                // user's remembered desktop position with an off-screen rect.
+                #[cfg(windows)]
+                if window.is_minimized()
+                    || !window.is_window_visible()
+                    || crate::window_platform::desktop_lyrics_native_hidden(window)
+                {
+                    tracing::debug!(
+                        minimized = window.is_minimized(),
+                        gpui_visible = window.is_window_visible(),
+                        native_hidden =
+                            crate::window_platform::desktop_lyrics_native_hidden(window),
+                        "桌面歌词 bounds 观察跳过隐藏/最小化状态"
+                    );
+                    return;
+                }
                 let bounds = window.bounds();
                 #[cfg(windows)]
                 if let Some(config) = _view.observed_config.as_ref() {
@@ -153,6 +192,46 @@ impl DesktopLyricsView {
             }));
     }
 
+    /// Position-only native moves do not emit a content-bounds change, so the
+    /// bounds observer alone never remembered dragging. Compare the live
+    /// window rect on each rendered frame and persist the final position.
+    fn persist_bounds_if_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(config) = self.observed_config.as_ref() else {
+            return;
+        };
+        #[cfg(windows)]
+        if window.is_minimized() || crate::window_platform::desktop_lyrics_native_hidden(window) {
+            return;
+        }
+        let Some((x, y)) = crate::window_platform::desktop_lyrics_window_origin(window) else {
+            return;
+        };
+        let moved = config.x.is_none_or(|old| (old - x).abs() >= 1.0)
+            || config.y.is_none_or(|old| (old - y).abs() >= 1.0);
+        if !moved {
+            return;
+        }
+        if self
+            .last_bounds_persist
+            .is_some_and(|instant| instant.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        self.last_bounds_persist = Some(Instant::now());
+        // Re-check after the move settles. The parent notify refreshes
+        // observed_config so this loop stops once the saved rect matches.
+        window.request_invalidation_at(Instant::now() + Duration::from_millis(180), cx);
+        let parent = self.parent.clone();
+        cx.defer(move |cx| {
+            let _ = parent.update(cx, |app, app_cx| {
+                if app.config.desktop_lyrics.visible {
+                    app.persist_desktop_lyrics_position(x, y);
+                    app_cx.notify();
+                }
+            });
+        });
+    }
+
     fn schedule_transport_deadline(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(parent) = self.parent.upgrade() else {
             return;
@@ -189,6 +268,7 @@ impl gpui::Render for DesktopLyricsView {
         };
         self.observed_config = Some(config.clone());
         self.observed_track_id = track_id;
+        self.persist_bounds_if_changed(window, cx);
         if self.playback_state != playback_state {
             self.playback_state = playback_state;
             self.word_animation_epoch = self.word_animation_epoch.wrapping_add(1);
@@ -241,12 +321,13 @@ impl gpui::Render for DesktopLyricsView {
             window.request_invalidation_at(deadline, cx);
         }
 
-        let interacting = self.hovered || self.settings_open;
+        // Controls are revealed by an explicit click, not by pointer presence.
+        // The settings panel keeps the toolbar available while it is open.
+        let toolbar_visible = self.toolbar_revealed || self.settings_open;
         // Entering or leaving the popup must not flash the entire window from
         // 22% to 36% background opacity. Toolbar hover is independent from the
         // user-selected substrate transparency.
         let background_opacity = config.background_opacity.clamp(0.0, 0.85);
-
         let lyrics = if let Some(display) = &display {
             desktop_lyrics_stack(
                 display,
@@ -352,42 +433,87 @@ impl gpui::Render for DesktopLyricsView {
         }
         let lyrics = lyric_viewport.into_any_element();
 
+        // Do NOT tag the entire popup as native HTCAPTION/Drag on Windows.
+        // The non-activating tool window must route client mouse events to its
+        // close/settings/lock buttons before starting a move gesture.
         let mut root = div()
             .id("desktop-lyrics-root")
             .size_full()
             .relative()
             .overflow_hidden()
-            .window_control_area(WindowControlArea::Client)
-            // Do NOT tag the entire popup as native HTCAPTION/Drag on Windows.
-            // The non-activating tool window must route client mouse events to
-            // its close/settings/lock buttons before starting a move gesture.
-            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                if this.hovered != *hovered {
-                    this.hovered = *hovered;
-                    cx.notify();
-                }
-            }));
+            .window_control_area(WindowControlArea::Client);
 
-        if !config.locked {
-            // All platforms use client-area hit testing. Child controls stop
-            // propagation; only a press on unused background starts window move.
-            // This is essential for NOACTIVATE Win32 popups: marking the entire
-            // surface as a caption swallows the toolbar click before GPUI sees it.
-            root = root.on_mouse_down(
+        // Click-to-reveal, drag-to-move. A press only records its origin; a
+        // release without movement toggles the controls, while movement past a
+        // small threshold starts the native move. Starting a move on every
+        // click made the popup jump under the pointer and the old hover
+        // auto-hide then removed the controls as soon as the window shifted.
+        let locked = config.locked;
+        let gesture = div()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
                 gpui::MouseButton::Left,
-                move |_: &gpui::MouseDownEvent, window, cx| {
+                cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
-                    window.start_window_move();
-                },
+                    this.press_origin = Some(event.position);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                    if !event.dragging() {
+                        return;
+                    }
+                    let Some(origin) = this.press_origin else {
+                        return;
+                    };
+                    if !desktop_lyrics_drag_started(origin, event.position) {
+                        return;
+                    }
+                    this.press_origin = None;
+                    if !locked {
+                        this.drag_moved = true;
+                        window.start_window_move();
+                        // Position-only moves never emit a content-bounds
+                        // change, and start_window_move can return before the
+                        // OS modal loop finishes. Sample a few settled frames;
+                        // the final tick persists the release position.
+                        let now = Instant::now();
+                        for delay_ms in [80_u64, 240, 600, 1200, 2400] {
+                            window
+                                .request_invalidation_at(now + Duration::from_millis(delay_ms), cx);
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _event: &gpui::MouseUpEvent, window, cx| {
+                    let clicked = this.press_origin.take().is_some();
+                    if this.drag_moved {
+                        this.drag_moved = false;
+                        this.persist_bounds_if_changed(window, cx);
+                    }
+                    if !clicked {
+                        return;
+                    }
+                    if this.settings_open {
+                        this.settings_open = false;
+                        this.toolbar_revealed = false;
+                    } else {
+                        this.toolbar_revealed = !this.toolbar_revealed;
+                    }
+                    cx.notify();
+                }),
             );
-        }
 
-        if background_opacity > 0.001 && !cfg!(windows) {
-            // Transparent Windows tool windows can replay renderer-extension
-            // quads with stale DComp damage/clip state. Until the native path
-            // supplies a verified per-window scissor, prefer GPUI's clipped
-            // retained glass substrate. Avoid *all* custom extension draws in
-            // the NOACTIVATE HWND: they caused desktop-wide flashes.
+        if background_opacity > 0.001 {
+            // The host clips renderer-extension draws with the popup's content mask, and the WGSL
+            // shader rejects bounds that do not match this configured popup. A stale DComp/Snap
+            // frame therefore cannot expand the glass over the desktop, so the same liquid-glass
+            // material runs on Windows and other backends.
             let logical_width = if cfg!(windows) {
                 config.width.clamp(420.0, 1_600.0)
             } else {
@@ -398,31 +524,39 @@ impl gpui::Render for DesktopLyricsView {
             } else {
                 f32::from(window.bounds().size.height)
             };
-            root = root.child(liquid_glass_surface(
+            // The standalone transparent window has no sampleable desktop
+            // texture. Run the explicit optical-decoration mode: the OS
+            // compositor supplies the real desktop through the window and the
+            // material adds only light (Fresnel/specular). Never claim this
+            // path refracts external pixels.
+            root = root.child(liquid_glass_view(
                 self.optical_glass_effect_id,
-                background_opacity,
-                interacting,
+                &LiquidGlassStyle {
+                    shape: LiquidGlassShape::RoundedRectangle,
+                    corner_radius: LIQUID_GLASS_CORNER_RADIUS,
+                    opacity: background_opacity,
+                    thickness: LIQUID_GLASS_THICKNESS,
+                    bevel_width: LIQUID_GLASS_BEVEL_WIDTH,
+                    ior: LIQUID_GLASS_IOR,
+                    refraction: LIQUID_GLASS_REFRACTION,
+                    dispersion: 0.0,
+                    fresnel: LIQUID_GLASS_FRESNEL,
+                    specular: LIQUID_GLASS_SPECULAR,
+                    roughness: LIQUID_GLASS_ROUGHNESS,
+                    f0_scale: 1.0,
+                    reflection: 1.80,
+                    blur_px: 0.0,
+                    tint: [1.0, 1.0, 1.0],
+                    transmission: 0.0,
+                    droplet_blend: 9.0,
+                    host_blur_px: 18.0,
+                },
                 (logical_width, logical_height),
                 window.scale_factor(),
+                &[],
+                desktop_window_backdrop(),
+                false,
             ));
-        }
-
-        if background_opacity > 0.001 && cfg!(windows) {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(px(LIQUID_GLASS_CORNER_RADIUS))
-                    .overflow_hidden()
-                    .bg(hsla(0.62, 0.09, 0.24, background_opacity * 0.72))
-                    .border_1()
-                    .border_color(hsla(
-                        0.60,
-                        0.09,
-                        0.88,
-                        if interacting { 0.22 } else { 0.13 },
-                    )),
-            );
         }
 
         root = root.child(
@@ -435,12 +569,17 @@ impl gpui::Render for DesktopLyricsView {
                 .child(lyrics),
         );
 
-        if interacting {
+        // Transparent gesture layer above the text so a click anywhere in the
+        // glass reveals the controls even when the deepest hit target is a lyric glyph.
+        root = root.child(gesture);
+
+        {
             let lock_parent = self.parent.clone();
             let translation_parent = self.parent.clone();
             let close_parent = self.parent.clone();
             let settings_view = cx.weak_entity();
             let toolbar = div()
+                .id("desktop-lyrics-toolbar")
                 .absolute()
                 .top(px(7.0))
                 .right(px(8.0))
@@ -449,10 +588,6 @@ impl gpui::Render for DesktopLyricsView {
                 .gap(px(5.0))
                 .occlude()
                 .window_control_area(WindowControlArea::Client)
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    |_: &gpui::MouseDownEvent, _, cx| cx.stop_propagation(),
-                )
                 .child(toolbar_button(
                     "desktop-lyrics-lock",
                     if config.locked { "解" } else { "锁" },
@@ -487,6 +622,9 @@ impl gpui::Render for DesktopLyricsView {
                     move |_, _window, cx| {
                         // The owner serializes hide -> native close -> optional reopen. Do not call
                         // remove_window a second time here or clear the tracked handle prematurely.
+                        // Hide immediately so the click always has visible feedback even if the
+                        // owner performs its native destroy on the next effect turn.
+                        _window.hide_window();
                         let closed = close_parent
                             .update(cx, |app, app_cx| {
                                 app.desktop_lyrics_window_closed(app_cx);
@@ -495,12 +633,17 @@ impl gpui::Render for DesktopLyricsView {
                         if !closed {
                             // The owner was already destroyed (or is closing).
                             // Do not leave an orphan topmost popup on the desktop.
-                            _window.hide_window();
                             _window.remove_window();
                         }
                     },
                 ));
-            root = root.child(toolbar);
+            // Mount controls only while explicitly revealed. The old always-
+            // mounted opacity layer kept invisible hitboxes alive, so merely
+            // crossing the top-right corner could reveal the toolbar. Visibility
+            // is now click-driven and stable, so mount/unmount cannot loop.
+            if toolbar_visible {
+                root = root.child(toolbar);
+            }
         }
 
         if self.settings_open {
@@ -509,6 +652,18 @@ impl gpui::Render for DesktopLyricsView {
 
         root.into_any_element()
     }
+}
+
+const DESKTOP_LYRICS_DRAG_THRESHOLD: f32 = 4.0;
+
+#[inline]
+fn desktop_lyrics_drag_started(
+    origin: gpui::Point<gpui::Pixels>,
+    current: gpui::Point<gpui::Pixels>,
+) -> bool {
+    let dx = f32::from(current.x - origin.x).abs();
+    let dy = f32::from(current.y - origin.y).abs();
+    dx.max(dy) > DESKTOP_LYRICS_DRAG_THRESHOLD
 }
 
 #[cfg(windows)]
@@ -941,11 +1096,13 @@ fn toolbar_button(
         .justify_center()
         .rounded_full()
         .cursor_pointer()
-        .bg(hsla(0.0, 0.0, 0.10, 0.80))
+        .bg(hsla(0.0, 0.0, 1.0, 0.58))
+        .border_1()
+        .border_color(hsla(0.0, 0.0, 1.0, 0.36))
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(dark::white(1.0))
-        .hover(|style| style.bg(hsla(0.0, 0.0, 0.04, 0.92)))
+        .text_color(rgb(0x24242a))
+        .hover(|style| style.bg(hsla(0.0, 0.0, 1.0, 0.84)))
         .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
             cx.stop_propagation();
             handler(event, window, cx);
@@ -977,9 +1134,9 @@ fn settings_panel(
         .rounded(px(RADIUS_LG))
         .occlude()
         .window_control_area(WindowControlArea::Client)
-        .bg(hsla(0.0, 0.0, 0.16, 0.92))
+        .bg(hsla(0.0, 0.0, 1.0, 0.88))
         .border_1()
-        .border_color(dark::hover_fill_strong())
+        .border_color(hsla(0.0, 0.0, 0.0, 0.08))
         .shadow_md()
         .flex()
         .flex_wrap()
@@ -1067,8 +1224,8 @@ fn settings_row(
         .cursor_pointer()
         .window_control_area(WindowControlArea::Client)
         .text_xs()
-        .text_color(dark::text_primary())
-        .hover(|style| style.bg(dark::hover_fill()))
+        .text_color(rgb(0x2a2a30))
+        .hover(|style| style.bg(hsla(0.0, 0.0, 0.0, 0.06)))
         .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
             cx.stop_propagation();
             handler(event, window, cx);
@@ -1079,52 +1236,9 @@ fn settings_row(
                 .min_w(px(18.0))
                 .text_right()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(dark::white(1.0))
+                .text_color(rgb(0x1b1b20))
                 .child(value),
         )
-}
-
-/// GPU optical-glass material, clipped in WGSL to the stable popup bounds.
-///
-/// No extra swapchain, CPU readback, background bitmap or timer. The clear
-/// interior, anti-aliased rounded corners and bevel reflections are drawn by
-/// Nova in one premultiplied-alpha pass. The desktop itself is transmitted by
-/// the host compositor; live refraction requires a separate native backdrop
-/// sampler and must not be fabricated from synthetic desktop colors.
-fn optical_glass_uniforms(
-    opacity: f32,
-    interacting: bool,
-    logical_size: (f32, f32),
-    device_scale: f32,
-) -> ShaderParams16 {
-    ShaderParams16::from_columns([
-        [
-            opacity.clamp(0.0, 0.85),
-            if interacting { 1.0 } else { 0.0 },
-            LIQUID_GLASS_CORNER_RADIUS,
-            logical_size.0.max(1.0),
-        ],
-        [logical_size.1.max(1.0), device_scale.max(1.0), 0.0, 0.0],
-        [0.0; 4],
-        [0.0; 4],
-    ])
-}
-
-fn liquid_glass_surface(
-    effect_id: u64,
-    opacity: f32,
-    interacting: bool,
-    logical_size: (f32, f32),
-    device_scale: f32,
-) -> gpui::AnyElement {
-    // Alpha is constant across hover state; only edge light intensity changes.
-    // The renderer owns its cached shader and 96-byte per-draw parameter buffer.
-    shader_effect_canvas(
-        ShaderKind::LiquidGlass,
-        effect_id,
-        optical_glass_uniforms(opacity, interacting, logical_size, device_scale),
-        false,
-    )
 }
 
 #[cfg(test)]
@@ -1144,17 +1258,6 @@ mod tests {
     fn native_snap_geometry_cannot_be_persisted_as_lyric_popup_size() {
         assert!(desktop_popup_size_mismatch((1114.0, 640.0), (760.0, 148.0)));
         assert!(!desktop_popup_size_mismatch((763.0, 151.0), (760.0, 148.0)));
-    }
-
-    #[test]
-    fn optical_glass_hover_does_not_mutate_transmission_opacity() {
-        let idle = optical_glass_uniforms(0.22, false, (760.0, 148.0), 1.5);
-        let hovered = optical_glass_uniforms(0.22, true, (760.0, 148.0), 1.5);
-        assert_ne!(idle, hovered);
-        assert_eq!(
-            optical_glass_uniforms(0.22, false, (760.0, 148.0), 1.5),
-            idle,
-        );
     }
 
     #[test]
@@ -1231,5 +1334,21 @@ mod tests {
         assert_eq!(word_reveal_progress(&word, Some(400), 2_000), 0.0);
         assert!((word_reveal_progress(&word, Some(400), 2_200) - 0.5).abs() < 0.001);
         assert_eq!(word_reveal_progress(&word, Some(400), 2_400), 1.0);
+    }
+    #[test]
+    fn desktop_lyrics_click_and_drag_are_separated_by_a_small_threshold() {
+        let origin = point(px(100.0), px(100.0));
+        assert!(!desktop_lyrics_drag_started(
+            origin,
+            point(px(103.0), px(102.0))
+        ));
+        assert!(desktop_lyrics_drag_started(
+            origin,
+            point(px(106.0), px(100.0))
+        ));
+        assert!(desktop_lyrics_drag_started(
+            origin,
+            point(px(100.0), px(105.0))
+        ));
     }
 }

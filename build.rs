@@ -19,10 +19,10 @@ fn main() {
                 .entry("fs_apple_fluid_opaque", ShaderStage::Fragment),
         )
         .shader(
-            Shader::new("lyrics_glass")
-                .wgsl_file("src/ui/lyrics_liquid_glass.wgsl")
-                .entry("vs_lyrics_liquid_glass", ShaderStage::Vertex)
-                .entry("fs_lyrics_liquid_glass", ShaderStage::Fragment),
+            Shader::new("liquid_glass")
+                .wgsl_file("src/gpu/liquid_glass.wgsl")
+                .entry("vs_liquid_glass", ShaderStage::Vertex)
+                .entry("fs_liquid_glass", ShaderStage::Fragment),
         )
         .emit()
         .unwrap_or_else(|error| panic!("failed to compile YinQiDao native shaders: {error}"));
