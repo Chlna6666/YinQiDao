@@ -251,6 +251,9 @@ fn apply_runtime_event(app: &mut MusicApp, event: &AppRuntimeEvent, cx: &mut Con
         AppRuntimeEvent::Audio(AudioUiEvent::TrackEnded) => {
             app.handle_track_ended(cx);
         }
+        AppRuntimeEvent::Audio(AudioUiEvent::TrackTransitioned { track_id }) => {
+            app.handle_track_transitioned(*track_id, cx);
+        }
         AppRuntimeEvent::Audio(AudioUiEvent::Error(error)) => {
             app.clear_pending_track_ack_on_error(cx);
             app.status.clone_from(error);

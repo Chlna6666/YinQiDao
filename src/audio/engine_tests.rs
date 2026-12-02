@@ -38,6 +38,37 @@ fn test_worker(
     (worker, consumer, command_queue, flush, paused)
 }
 
+#[allow(clippy::type_complexity)]
+fn test_worker_with_events(
+    ring_capacity: usize,
+) -> (
+    AudioWorker,
+    ringbuf::HeapCons<f32>,
+    Arc<CommandQueue<PlayerCommand>>,
+    crossbeam_channel::Receiver<PlayerEvent>,
+) {
+    let command_queue = Arc::new(CommandQueue::new());
+    let (event_tx, event_rx) = unbounded();
+    let ring = HeapRb::<f32>::new(ring_capacity);
+    let (producer, consumer) = ring.split();
+    let worker = AudioWorker::new(
+        command_queue.clone(),
+        event_tx,
+        producer,
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(PlayerSnapshot::default())),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+        AudioWorkerConfig {
+            output_rate: 8_000,
+            eq: EqSettings::default(),
+            spatial: SpatialSettings::default(),
+        },
+    );
+    (worker, consumer, command_queue, event_rx)
+}
+
 fn test_track(id: TrackId, path: std::path::PathBuf) -> Track {
     Track::new(crate::model::TrackData {
         id,
@@ -469,6 +500,72 @@ fn smooth_crossfade_does_not_boost_correlated_material() {
 
     let opposite = mix_crossfade_sample(0.8, -0.8, 0.5, 0.5);
     assert!(opposite.abs() < 1.0e-6);
+}
+
+#[test]
+fn crossfade_completion_emits_transition_with_handoff_progress() {
+    let (mut worker, _consumer, _command_tx, event_rx) = test_worker_with_events(8);
+    let path = std::env::temp_dir().join(format!(
+        "yinqidao-crossfade-transition-{}.wav",
+        std::process::id()
+    ));
+    fs::write(&path, pcm_wav()).expect("write wav");
+    worker
+        .tracks
+        .write()
+        .unwrap()
+        .insert(2, test_track(2, path.clone()));
+    worker.queue = Arc::new(vec![1, 2]);
+    worker.queue_index = 0;
+    worker.current_track = Some(1);
+    worker.state = PlaybackState::Playing;
+
+    let decoder = DecoderStream::open(&path).expect("open next decoder");
+    let mut crossfade = CrossfadeState::new(
+        PreloadedTrack {
+            track_id: 2,
+            decoder,
+            first_chunk: None,
+            smart_cue: SmartCue::default(),
+            use_smart_cue: false,
+            max_smart_cue_ms: 0,
+        },
+        8_000,
+        EqSettings::default(),
+        SpatialSettings::default(),
+        8_000,
+    );
+    // 0.5 s of the incoming track was already audible before the handoff.
+    crossfade.next_frames_consumed = 4_000;
+    worker.crossfade = Some(crossfade);
+
+    let position = worker
+        .complete_crossfade(0, false)
+        .expect("crossfade completes");
+
+    assert_eq!(worker.current_track, Some(2));
+    assert_eq!(position.as_millis(), 500);
+    let events: Vec<PlayerEvent> = event_rx.try_iter().collect();
+    assert!(
+        events.iter().any(
+            |event| matches!(event, PlayerEvent::TrackTransitioned { track_id } if *track_id == 2)
+        ),
+        "engine-driven handoff must be reported separately from TrackEnded"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, PlayerEvent::TrackEnded)),
+        "a crossfade handoff must not trigger the UI auto-next path"
+    );
+    let snapshot = worker.snapshot.read().unwrap().clone();
+    assert_eq!(
+        snapshot.current_track.as_ref().map(|track| track.id),
+        Some(2)
+    );
+    assert_eq!(snapshot.position_ms, 500);
+
+    let _ = fs::remove_file(&path);
 }
 
 #[test]

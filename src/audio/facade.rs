@@ -39,6 +39,9 @@ const SEEK_ACK_TOLERANCE_MS: u64 = 50;
 pub enum AudioUiEvent {
     SnapshotChanged,
     TrackEnded,
+    /// Crossfade already committed the next track inside the engine. The UI
+    /// must align queue state but must not send another PlayTrack.
+    TrackTransitioned { track_id: TrackId },
     Error(String),
 }
 
@@ -697,6 +700,10 @@ fn run_bridge(
                 PlayerEvent::TrackEnded => {
                     refresh_snapshot = true;
                     let _ = ui_event_tx.send(AudioUiEvent::TrackEnded);
+                }
+                PlayerEvent::TrackTransitioned { track_id } => {
+                    refresh_snapshot = true;
+                    let _ = ui_event_tx.send(AudioUiEvent::TrackTransitioned { track_id });
                 }
                 PlayerEvent::Error(error) => {
                     refresh_snapshot = true;

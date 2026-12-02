@@ -497,6 +497,23 @@ fn previous_queue_index(current: Option<usize>, len: usize, repeat: RepeatMode) 
     }
 }
 
+/// Map an engine transitioned online source back to its playlist row. A
+/// crossfade can advance the engine before the UI-owned queue index moves, so
+/// this keeps Next/Previous and persisted queue state aligned without playing.
+fn online_queue_index_for_source(
+    queue: &OnlinePlaylistQueue,
+    route: &crate::plugin::abi::PluginRoute,
+    source: &crate::plugin::abi::SourceTrackRef,
+) -> Option<usize> {
+    if !same_online_route(route, &queue.route) {
+        return None;
+    }
+    queue
+        .tracks
+        .iter()
+        .position(|track| &track.source == source)
+}
+
 /// Build a queue for a clicked search row only when the whole result list
 /// belongs to the same provider route. Mixed-provider results must fall back to
 /// single-track playback instead of putting foreign tracks behind one route.
@@ -2765,6 +2782,55 @@ impl MusicApp {
             return;
         }
         self.next(cx);
+    }
+
+    /// Crossfade completion is engine-owned: the next decoder is already
+    /// audible at the handoff position. Align UI-owned queue indices, but never
+    /// send another PlayTrack (that restarted the incoming track at 0.0). The
+    /// facade sends a SnapshotChanged immediately after this event, which
+    /// applies the new track and audible position.
+    pub(crate) fn handle_track_transitioned(&mut self, track_id: TrackId, cx: &mut Context<Self>) {
+        // The UI auto-next path normally records the incoming track. Crossfade
+        // skips that path, so keep recents and render keys coherent here.
+        if let Some(track) = self
+            .track_index_by_id
+            .get(&track_id)
+            .and_then(|index| self.tracks.get(*index))
+            .cloned()
+            .or_else(|| self.online_track_cache.get(&track_id).cloned())
+        {
+            self.record_recent_play(&track);
+            self.bump_ui_content_revision();
+        }
+        let transitioned_source = self
+            .online_playback_meta
+            .get(&track_id)
+            .map(|(route, source, _)| (route.clone(), source.clone()));
+        let mut advanced_index = None;
+        if let Some((route, source)) = transitioned_source
+            && let Some(queue) = self.online_playlist_queue.as_mut()
+            && let Some(index) = online_queue_index_for_source(queue, &route, &source)
+            && queue.current_index != index
+        {
+            queue.current_index = index;
+            advanced_index = Some(index);
+        }
+        if let Some(index) = advanced_index {
+            self.config.online_playlist_queue = self.online_playlist_queue.as_ref().map(|queue| {
+                crate::settings::SavedOnlinePlaylistQueue {
+                    route: queue.route.clone(),
+                    playlist_title: queue.playlist_title.clone(),
+                    tracks: queue.tracks.clone(),
+                    current_index: queue.current_index,
+                }
+            });
+            self.save_config();
+            if self.queue_drawer_open {
+                self.queue_drawer_online_scroll
+                    .scroll_to_item_strict(index, gpui::ScrollStrategy::Center);
+            }
+            self.schedule_online_playlist_prefetch(cx);
+        }
     }
 
     fn active_queue_position(&self) -> (Option<usize>, usize) {
@@ -8337,6 +8403,30 @@ mod transport_queue_tests {
         assert_eq!(next_queue_index(Some(1), 3, RepeatMode::Off), Some(2));
         assert_eq!(next_queue_index(None, 3, RepeatMode::Off), Some(0));
         assert_eq!(next_queue_index(None, 0, RepeatMode::All), None);
+    }
+
+    #[test]
+    fn crossfaded_online_source_maps_to_its_queue_row() {
+        let route = test_route("io.yinqidao.netease", "account-a");
+        let queue = OnlinePlaylistQueue {
+            route: route.clone(),
+            playlist_title: "List".into(),
+            tracks: Arc::from([test_remote("1"), test_remote("2")]),
+            current_index: 0,
+        };
+
+        assert_eq!(
+            online_queue_index_for_source(&queue, &route, &queue.tracks[1].source),
+            Some(1)
+        );
+        assert_eq!(
+            online_queue_index_for_source(
+                &queue,
+                &test_route("io.yinqidao.qqmusic", "account-b"),
+                &queue.tracks[1].source
+            ),
+            None
+        );
     }
 
     #[test]

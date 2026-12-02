@@ -89,6 +89,12 @@ pub enum PlayerEvent {
     StateChanged(PlaybackState),
     PositionChanged(Duration),
     TrackEnded,
+    /// The engine committed a crossfade handoff by itself. UI layers must
+    /// adopt the new track/position instead of issuing another PlayTrack,
+    /// which would restart the already-audible next track at zero.
+    TrackTransitioned {
+        track_id: TrackId,
+    },
     #[allow(dead_code)]
     Buffering,
     Error(PlaybackError),
@@ -1733,7 +1739,6 @@ impl AudioWorker {
         let carry_end_position = next_position
             + Duration::from_secs_f64(carry_frames as f64 / f64::from(self.output_rate.max(1)));
 
-        self.emit(PlayerEvent::TrackEnded);
         self.decode_generation = self.decode_generation.wrapping_add(1);
         self.current_track = Some(next_track_id);
         if let Some(index) = self.queue_position(next_track_id) {
@@ -1777,6 +1782,9 @@ impl AudioWorker {
         self.paused.store(false, Ordering::Release);
         self.emit(PlayerEvent::PositionChanged(audible_next_position));
         self.emit(PlayerEvent::StateChanged(self.state));
+        self.emit(PlayerEvent::TrackTransitioned {
+            track_id: next_track_id,
+        });
         self.schedule_next_preload();
         Some(audible_next_position)
     }
@@ -1968,7 +1976,9 @@ impl AudioWorker {
                     snapshot.error = Some(error.to_string());
                     snapshot.state = PlaybackState::Error;
                 }
-                PlayerEvent::TrackEnded | PlayerEvent::Buffering => {}
+                PlayerEvent::TrackEnded
+                | PlayerEvent::TrackTransitioned { .. }
+                | PlayerEvent::Buffering => {}
             }
             snapshot.current_track = self.current_track.and_then(|track_id| {
                 self.tracks
