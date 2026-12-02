@@ -5,9 +5,8 @@ use std::{
 
 use gpui::{
     Animation, AnimationExt as _, AnimationProperty, AnimationSpec, AnyView, BorrowAppContext as _,
-    Context, Easing, ElementId, Entity, Global, HorizontalRevealEdge, IntoElement, Render,
-    SharedString, Subscription, TransformOrigin, WeakEntity, Window, bounds_observer, div, point,
-    prelude::*, px,
+    Context, Easing, ElementId, Entity, Global, IntoElement, Render, SharedString, Subscription,
+    TransformOrigin, WeakEntity, Window, bounds_observer, div, point, prelude::*, px,
 };
 use lucide_gpui::icon;
 
@@ -22,6 +21,9 @@ use super::{
     shell::MusicApp,
     theme::{dark, hover_transition, themed_icon},
 };
+
+#[path = "stage_lyrics_shaped.rs"]
+mod shaped;
 
 const READING_MODE_DURATION: Duration = Duration::from_secs(3);
 const READING_WHEEL_STEP_PX: f32 = 48.0;
@@ -105,7 +107,6 @@ const TRANSPORT_MIN_SLEEP: u64 = 8;
 const SUSTAINED_TRANSITION_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 // Limit malformed enhanced lyrics from expanding into an unbounded number of
 // per-word renderer trees on the main UI stack.
-const MAX_KARAOKE_WORDS_PER_LINE: usize = 96;
 
 #[derive(Clone, Copy, Debug)]
 struct LyricPlaybackStackHandoff {
@@ -190,8 +191,7 @@ impl StageLyricLine {
     }
 
     fn from_source(line: &LyricLine) -> Self {
-        let enhanced_complete = line.words.len() <= MAX_KARAOKE_WORDS_PER_LINE
-            && enhanced_words_cover_primary_text(line);
+        let enhanced_complete = enhanced_words_cover_primary_text(line);
         // Providers occasionally concatenate English timed tokens without
         // spaces. Normalize once for both static text and karaoke rendering.
         let mut display_text = String::new();
@@ -265,7 +265,6 @@ struct StageKaraokeLineView {
     position_ms: u64,
     playback_state: PlaybackState,
     scrubbing: bool,
-    animation_epoch: u64,
     _ui_subscription: Subscription,
 }
 
@@ -277,30 +276,18 @@ impl StageKaraokeLineView {
         playback_state: PlaybackState,
         scrubbing: bool,
         ui_events: Entity<app_ui_events::AppUiEventBridge>,
-        animation_epoch: u64,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscription = cx.subscribe(&ui_events, |this, _bridge, event, cx| match *event {
             AppUiEvent::PlaybackStateChanged(state) => {
                 if this.playback_state != state {
                     this.playback_state = state;
-                    this.animation_epoch = this.animation_epoch.wrapping_add(1);
                     cx.notify();
                 }
             }
             AppUiEvent::ProgressChanged { position_ms, ratio } => {
                 let scrubbing = ratio.is_some();
                 if this.position_ms != position_ms || this.scrubbing != scrubbing {
-                    // Do not restart a running GPU word-reveal animation on
-                    // every routine position notification.
-                    if karaoke_seek_discontinuity(
-                        this.position_ms,
-                        position_ms,
-                        this.scrubbing,
-                        scrubbing,
-                    ) {
-                        this.animation_epoch = this.animation_epoch.wrapping_add(1);
-                    }
                     this.position_ms = position_ms;
                     this.scrubbing = scrubbing;
                     cx.notify();
@@ -313,7 +300,6 @@ impl StageKaraokeLineView {
             position_ms,
             playback_state,
             scrubbing,
-            animation_epoch,
             _ui_subscription: subscription,
         }
     }
@@ -342,6 +328,15 @@ impl StageKaraokeLineView {
             });
         let mut animated_delay: Option<Duration> = None;
         if let Some(active) = active_enhanced_word_index(&self.line, self.position_ms) {
+            // The shaped renderer sweeps the highlight through real glyphs,
+            // so a timed syllable needs native frame samples while it reveals.
+            if self.line.words.get(active).is_some_and(|word| {
+                word.duration_ms.is_some_and(|duration| {
+                    duration > 0 && self.position_ms < word.timestamp_ms.saturating_add(duration)
+                })
+            }) {
+                animated_delay = Some(SUSTAINED_TRANSITION_FRAME_INTERVAL);
+            }
             // Drive both the newly expanding glyph and the previous glyph's
             // post-highlight settle; no full-row polling while they hold.
             for index in [Some(active), active.checked_sub(1), active.checked_sub(2)]
@@ -386,15 +381,12 @@ impl Render for StageKaraokeLineView {
             window.request_invalidation_at(Instant::now() + delay, cx);
         }
 
-        let current_word = active_enhanced_word_index(&self.line, self.position_ms);
         let animate = self.playback_state == PlaybackState::Playing && !self.scrubbing;
-        karaoke_words_overlay(
-            &self.line,
-            KaraokeLineState::Active,
-            current_word,
-            self.position_ms,
+        shaped::element(
+            self.line.text.clone(),
+            self.line.words.clone(),
+            shaped::LyricProgress::At(self.position_ms),
             animate,
-            self.animation_epoch,
         )
     }
 }
@@ -446,7 +438,6 @@ pub(super) struct StageLyricsView {
     active_karaoke_line: Option<Entity<StageKaraokeLineView>>,
     ui_events: Entity<app_ui_events::AppUiEventBridge>,
     hovered_index: Option<usize>,
-    karaoke_epoch: u64,
     motion_epoch: u64,
     transport_generation: u64,
     reading_until: Option<Instant>,
@@ -495,7 +486,6 @@ impl StageLyricsView {
             active_karaoke_line: None,
             ui_events: ui_events_for_view,
             hovered_index: None,
-            karaoke_epoch: 0,
             motion_epoch: 0,
             transport_generation,
             reading_until: None,
@@ -518,7 +508,6 @@ impl StageLyricsView {
             AppUiEvent::PlaybackStateChanged(state) => {
                 if self.playback_state != state {
                     self.playback_state = state;
-                    self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
                     cx.notify();
                 }
             }
@@ -529,7 +518,6 @@ impl StageLyricsView {
 
                 if self.scrubbing != scrubbing {
                     self.scrubbing = scrubbing;
-                    self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
                     changed = true;
                 }
                 if self.position_ms != position_ms {
@@ -639,13 +627,11 @@ impl StageLyricsView {
             self.playback_stack_handoff = None;
             self.reset_row_geometry();
             self.scrubbing = false;
-            self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
             self.motion_epoch = self.motion_epoch.wrapping_add(1);
             changed = true;
         }
 
         if transport_changed && !source_changed {
-            self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
             self.active_karaoke_index = None;
             self.active_karaoke_line = None;
             changed = true;
@@ -667,7 +653,6 @@ impl StageLyricsView {
 
         if playback_state_changed {
             self.playback_state = app.snapshot.state;
-            self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
             changed = true;
         }
 
@@ -680,7 +665,6 @@ impl StageLyricsView {
             self.active_karaoke_index = None;
             self.active_karaoke_line = None;
             if stage_active {
-                self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
             } else {
                 self.reading_until = None;
                 self.reading_center_index = None;
@@ -722,7 +706,6 @@ impl StageLyricsView {
             let position_ms = self.position_ms;
             let playback_state = self.playback_state;
             let scrubbing = self.scrubbing;
-            let animation_epoch = self.karaoke_epoch;
             cx.new(move |cx| {
                 StageKaraokeLineView::new(
                     engine,
@@ -731,7 +714,6 @@ impl StageLyricsView {
                     playback_state,
                     scrubbing,
                     ui_events,
-                    animation_epoch,
                     cx,
                 )
             })
@@ -914,7 +896,6 @@ impl StageLyricsView {
         if !self.is_reading() {
             self.hovered_index = None;
         }
-        self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
         if !self.is_reading() {
             self.reading_center_index = None;
         }
@@ -1059,7 +1040,6 @@ impl StageLyricsView {
             self.reading_center_index = None;
             self.focus_from_index = None;
             self.focus_started_at = None;
-            self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
         }
 
         if self
@@ -1195,7 +1175,6 @@ impl Render for StageLyricsView {
         let focus_from_index = self.focus_from_index;
         let focus_started_at = self.focus_started_at;
         let focus_duration = self.focus_duration;
-        let karaoke_epoch = self.karaoke_epoch;
         let motion_epoch = self.motion_epoch;
         // Explicit width sidesteps Taffy 0.11's percent-width text measurement
         // mismatch when a padded flex parent contains wrapped lyric text.
@@ -1288,7 +1267,6 @@ impl Render for StageLyricsView {
                 "lyric-text",
                 hovered,
                 reading_mode || handoff.is_none(),
-                karaoke_epoch,
                 active_karaoke_overlay,
                 true, // Track wrapped row geometry throughout karaoke/focus transitions.
                 view.clone(),
@@ -1407,7 +1385,6 @@ fn render_lyric_row(
     text_id: &'static str,
     hovered: bool,
     interactive: bool,
-    karaoke_epoch: u64,
     active_karaoke_overlay: Option<AnyView>,
     measure_height: bool,
     view: WeakEntity<StageLyricsView>,
@@ -1470,8 +1447,6 @@ fn render_lyric_row(
     let mut text = lyric_text_layer(
         line,
         karaoke_state,
-        should_render_karaoke_detail(index, active, reading_mode),
-        karaoke_epoch,
         active_karaoke_overlay,
         content_width_px,
         static_blur,
@@ -1605,7 +1580,6 @@ fn render_lyric_row(
             this.active_index = Some(index);
             this.active_karaoke_index = None;
             this.active_karaoke_line = None;
-            this.karaoke_epoch = this.karaoke_epoch.wrapping_add(1);
             this.reading_center_index = Some(index);
             cx.notify();
         });
@@ -1622,8 +1596,6 @@ fn render_lyric_row(
 fn lyric_text_layer(
     line: &StageLyricLine,
     karaoke_state: KaraokeLineState,
-    karaoke_detail: bool,
-    karaoke_epoch: u64,
     active_karaoke_overlay: Option<AnyView>,
     content_width_px: f32,
     blur_sigma: f32,
@@ -1649,8 +1621,6 @@ fn lyric_text_layer(
                 .child(stage_primary_lyric(
                     line,
                     karaoke_state,
-                    karaoke_detail,
-                    karaoke_epoch,
                     active_karaoke_overlay,
                 )),
         );
@@ -1751,10 +1721,6 @@ enum KaraokeLineState {
 }
 
 #[inline]
-fn should_render_karaoke_detail(index: usize, active: usize, reading_mode: bool) -> bool {
-    !reading_mode && (index == active || index.checked_add(1) == Some(active))
-}
-
 fn active_enhanced_word_index(line: &StageLyricLine, position_ms: u64) -> Option<usize> {
     if !line.enhanced_complete {
         return None;
@@ -1777,15 +1743,6 @@ fn next_enhanced_word_timestamp(line: &StageLyricLine, position_ms: u64) -> Opti
 }
 
 #[inline]
-fn karaoke_seek_discontinuity(
-    previous_ms: u64,
-    position_ms: u64,
-    was_scrubbing: bool,
-    scrubbing: bool,
-) -> bool {
-    was_scrubbing != scrubbing || previous_ms.abs_diff(position_ms) > 1_500
-}
-
 fn next_karaoke_timestamp(line: &StageLyricLine, position_ms: u64) -> Option<u64> {
     let mut next_timestamp = next_enhanced_word_timestamp(line, position_ms);
 
@@ -2018,57 +1975,6 @@ fn sustained_glyph_transition_frame_delay(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn karaoke_sustained_glyphs(
-    word: &StageLyricWord,
-    progress: f32,
-    is_last_word: bool,
-    release_factor: f32,
-) -> gpui::AnyElement {
-    let glyph_count = sustained_glyph_count(word.text.as_str());
-    // Text geometry stays fixed: only compositor paint transforms change.
-    // Unlike a pronounced bounce, the iPad reference uses a subtle swell.
-    let peak_scale = if is_last_word { 1.045 } else { 1.035 };
-    let mut line = div().flex().flex_none().items_end().whitespace_nowrap();
-    let mut glyph_index = 0usize;
-
-    for ch in word.text.chars() {
-        let character = ch.to_string();
-        if ch.is_whitespace() {
-            line = line.child(div().whitespace_nowrap().child(character));
-            continue;
-        }
-
-        let content = is_lyric_content_char(ch);
-        let focus = if content {
-            sustained_glyph_focus(progress, glyph_index, glyph_count)
-        } else {
-            0.0
-        };
-        let letter_progress = if content {
-            (progress * glyph_count as f32 - glyph_index as f32).clamp(0.0, 1.0)
-        } else {
-            progress
-        };
-        // Long notes use a continuous per-glyph luminance sweep instead of
-        // constructing two text elements, a mask and an AnimationSpec for
-        // every letter at 60 Hz. Punctuation still reveals normally but never
-        // joins the long-note scale/glow sweep.
-        let brightness = 0.64 + 0.36 * smootherstep01(letter_progress);
-        let glyph = div()
-            .flex_none()
-            .whitespace_nowrap()
-            .text_color(dark::white(brightness))
-            .child(character)
-            .scale(1.0 + (peak_scale - 1.0) * focus * release_factor.clamp(0.0, 1.0))
-            .transform_origin(TransformOrigin::new(0.5, 0.65));
-        line = line.child(glyph);
-        if content {
-            glyph_index += 1;
-        }
-    }
-    line.into_any_element()
-}
-
 fn sustained_visual_emphasis(
     original: &StageLyricWord,
     visual: &StageLyricWord,
@@ -2102,63 +2008,6 @@ fn sustained_word_emphasis(
     }
 
     sustained_visual_emphasis(word, word, position_ms, is_last_word)
-}
-
-fn karaoke_reveal_word(
-    content: impl IntoElement + 'static,
-    word: &StageLyricWord,
-    word_index: usize,
-    progress: f32,
-    position_ms: u64,
-    animate: bool,
-    karaoke_epoch: u64,
-) -> gpui::AnyElement {
-    let progress = progress.clamp(0.0, 1.0);
-    let (duration, to_progress) = if animate
-        && progress < 1.0
-        && let Some(remaining) = word_reveal_remaining_duration(word, position_ms)
-    {
-        (remaining, 1.0)
-    } else {
-        // Keep future/past/current words on the same AnimationElement type. A zero-duration
-        // timeline samples its terminal value immediately, so this is a paint-only static mask
-        // while the child keeps its full intrinsic width for flex wrapping.
-        (Duration::ZERO, progress)
-    };
-
-    // No animation wrapper is necessary for the numerous already-complete
-    // or not-yet-started words. This also bounds recursion depth in GPUI's
-    // layout, prepaint and retained animation traversal when entering Stage.
-    // A 0%-revealed current word must still animate from zero; returning
-    // an empty element here made the highlight appear only at the next tick.
-    if progress <= 0.0 && !animate {
-        return div().into_any_element();
-    }
-    if progress >= 1.0 {
-        return content.into_any_element();
-    }
-
-    let animation =
-        Animation::from_spec(AnimationSpec::new(duration).ease(Easing::Linear)).with_property(
-            AnimationProperty::horizontal_reveal(HorizontalRevealEdge::Left, progress, to_progress),
-        );
-
-    content
-        .with_animation(
-            ElementId::NamedInteger(
-                SharedString::new_static("lyric-word-reveal"),
-                lyric_animation_instance_id(karaoke_epoch, word_index),
-            ),
-            animation,
-            |element, _| element,
-        )
-        .into_any_element()
-}
-
-fn word_reveal_remaining_duration(word: &StageLyricWord, position_ms: u64) -> Option<Duration> {
-    let duration_ms = word.duration_ms.filter(|duration| *duration > 0)?;
-    let end_ms = word.timestamp_ms.saturating_add(duration_ms);
-    (position_ms < end_ms).then(|| Duration::from_millis(end_ms - position_ms))
 }
 
 fn sustained_attack_ms(word: &StageLyricWord) -> Option<u64> {
@@ -2213,187 +2062,29 @@ fn sustained_word_peak_emphasis(
 /// Past/future words use ONE GPUI text element, not an invisible word, a
 /// duplicate foreground, a glow layer and several nested animations. Only
 /// the currently revealing syllable uses one dim text + one clipped text.
-fn karaoke_word(
-    word: &StageLyricWord,
-    index: usize,
-    next_word_start_ms: Option<u64>,
-    reveal_progress: f32,
-    position_ms: u64,
-    is_current_word: bool,
-    is_last_word: bool,
-    karaoke_epoch: u64,
-    playback_animating: bool,
-) -> gpui::AnyElement {
-    let progress = reveal_progress.clamp(0.0, 1.0);
-    let animate = is_current_word
-        && playback_animating
-        && word_reveal_remaining_duration(word, position_ms).is_some();
-    let visual_word = bounded_sustained_word(word, next_word_start_ms);
-    let release_factor = sustained_word_release(word, next_word_start_ms, position_ms);
-    let emphasize = should_emphasize_sustained_word(word) && release_factor > 0.0;
-    // Long Latin/CJK syllables are rendered as independent character zooms,
-    // while still wrapping as one authored word. Words that mix in punctuation
-    // always use the per-glyph path so symbols never scale with the note.
-    let content_count = sustained_glyph_count(word.text.as_str());
-    let has_symbols = lyric_has_symbols(word.text.as_str());
-    let per_glyph = content_count > 0
-        && (content_count >= 2 || has_symbols)
-        && (content_count <= 12 || has_symbols);
-    if emphasize && per_glyph {
-        return karaoke_sustained_glyphs(word, progress, is_last_word, release_factor);
-    }
-    // Never replace the animated glyph at precisely 100% reveal. Keep its
-    // transform and glow until the post-completion settling tail finishes.
-    if progress >= 1.0 && !animate && !emphasize {
-        return div()
-            .flex_none()
-            .whitespace_nowrap()
-            .text_color(dark::white(1.0))
-            .child(word.text.clone())
-            .into_any_element();
-    }
-    if progress <= 0.0 && !animate && !emphasize {
-        return div()
-            .flex_none()
-            .whitespace_nowrap()
-            .text_color(dark::white(0.64))
-            .child(word.text.clone())
-            .into_any_element();
-    }
-
-    let highlighted = karaoke_reveal_word(
-        div()
-            .whitespace_nowrap()
-            .text_color(dark::white(1.0))
-            .child(word.text.clone()),
-        word,
-        index,
-        progress,
-        position_ms,
-        animate,
-        karaoke_epoch,
-    );
-    // The same scalar drives zoom and bloom through the full reveal and
-    // immediately following settle. Amplitude stays tied to original duration.
-    let emphasis = if !emphasize {
-        SustainedWordEmphasis {
-            scale: 1.0,
-            ..SustainedWordEmphasis::default()
-        }
-    } else if visual_word.duration_ms == word.duration_ms {
-        sustained_word_emphasis(word, position_ms, true, is_last_word)
-    } else {
-        sustained_visual_emphasis(word, &visual_word, position_ms, is_last_word)
-    };
-    let emphasis = SustainedWordEmphasis {
-        glow_alpha: emphasis.glow_alpha * release_factor,
-        glow_blur_px: emphasis.glow_blur_px,
-        scale: 1.0 + (emphasis.scale - 1.0) * release_factor,
-        lift_px: emphasis.lift_px * release_factor,
-    };
-    let mut root = div().relative().flex_none().whitespace_nowrap();
-    if emphasize {
-        let peak = sustained_word_peak_emphasis(word, is_last_word);
-        root = root.child(
-            div()
-                .absolute()
-                .inset_0()
-                .opacity(emphasis.glow_alpha.min(0.14))
-                .text_color(dark::white(1.0))
-                .filter_blur(px(peak.glow_blur_px.clamp(1.0, 2.0)))
-                .child(word.text.clone()),
-        );
-    }
-    let root = root
-        .child(div().text_color(dark::white(0.64)).child(word.text.clone()))
-        .child(div().absolute().inset_0().child(highlighted));
-    if emphasize {
-        return root
-            .scale(emphasis.scale.clamp(1.0, 1.06))
-            .transform_origin(TransformOrigin::new(0.5, 0.65))
-            .into_any_element();
-    }
-    root.into_any_element()
-}
-
-fn karaoke_words_overlay(
-    line: &StageLyricLine,
-    karaoke_state: KaraokeLineState,
-    current_word: Option<usize>,
-    position_ms: u64,
-    animate: bool,
-    karaoke_epoch: u64,
-) -> gpui::Div {
-    let mut overlay = div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .text_size(px(28.0))
-        .font_weight(gpui::FontWeight::SEMIBOLD);
-
-    for (index, word) in line.words.iter().enumerate() {
-        let progress = match karaoke_state {
-            KaraokeLineState::Static | KaraokeLineState::Past => 1.0,
-            KaraokeLineState::Future => 0.0,
-            KaraokeLineState::Active => match current_word {
-                Some(current) if index < current => 1.0,
-                Some(current) if index == current => word_reveal_progress(word, position_ms),
-                _ => 0.0,
-            },
-        };
-
-        overlay = overlay.child(karaoke_word(
-            word,
-            index,
-            line.words.get(index + 1).map(|next| next.timestamp_ms),
-            progress,
-            position_ms,
-            karaoke_state == KaraokeLineState::Active && current_word == Some(index),
-            index + 1 == line.words.len(),
-            karaoke_epoch,
-            animate,
-        ));
-    }
-
-    overlay
-}
-
 fn stage_primary_lyric(
     line: &StageLyricLine,
     karaoke_state: KaraokeLineState,
-    karaoke_detail: bool,
-    karaoke_epoch: u64,
     active_karaoke_overlay: Option<AnyView>,
 ) -> gpui::AnyElement {
-    // Enhanced lines must be laid out exactly once. A full-sentence text
-    // under an independently flex-wrapped word overlay breaks at different
-    // positions (especially with long English words), making two copies of
-    // the playing lyric overlap.
-    if line.enhanced_complete && karaoke_detail {
-        if let Some(active_overlay) = active_karaoke_overlay {
-            return div()
-                .w_full()
-                .min_w(px(0.0))
-                .child(active_overlay)
-                .into_any_element();
-        }
-        return karaoke_words_overlay(line, karaoke_state, None, 0, false, karaoke_epoch)
+    // The active line is the only row that changes every few milliseconds.
+    // Keep it in a leaf view, but both paths paint the SAME shaped glyph
+    // layout: no sentence Text / word Flex / character Div split.
+    if let Some(active_overlay) = active_karaoke_overlay {
+        return div()
+            .w_full()
+            .min_w(px(0.0))
+            .child(active_overlay)
             .into_any_element();
     }
 
-    let base_alpha = match karaoke_state {
-        KaraokeLineState::Static | KaraokeLineState::Past | KaraokeLineState::Active => 1.0,
-        KaraokeLineState::Future => 0.68,
+    let progress = match karaoke_state {
+        KaraokeLineState::Static | KaraokeLineState::Past | KaraokeLineState::Active => {
+            shaped::LyricProgress::Complete
+        }
+        KaraokeLineState::Future => shaped::LyricProgress::Pending,
     };
-    div()
-        .w_full()
-        .min_w(px(0.0))
-        .text_size(px(28.0))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(dark::white(base_alpha))
-        .child(line.text.clone())
-        .into_any_element()
+    shaped::element(line.text.clone(), line.words.clone(), progress, false).into_any_element()
 }
 
 /// Convert high-resolution trackpad deltas into bounded logical rows.
@@ -2652,8 +2343,10 @@ mod tests {
     }
 
     #[test]
-    fn dense_enhanced_lyrics_fall_back_to_single_text_layout() {
-        let words = (0..=MAX_KARAOKE_WORDS_PER_LINE)
+    fn dense_enhanced_lyrics_keep_real_word_timing() {
+        // The shaped renderer paints glyphs from one line layout, so a dense
+        // line no longer needs to throw away every authored syllable time.
+        let words = (0..200)
             .map(|index| LyricWord {
                 timestamp_ms: index as u64 * 10,
                 duration_ms: Some(10),
@@ -2666,17 +2359,7 @@ mod tests {
             translation: None,
             words: words.into(),
         };
-        assert!(!StageLyricLine::from_source(&line).enhanced_complete);
-    }
-
-    #[test]
-    fn karaoke_detail_is_limited_to_current_and_previous_rows() {
-        let active = 10;
-        assert!(should_render_karaoke_detail(10, active, false));
-        assert!(should_render_karaoke_detail(9, active, false));
-        assert!(!should_render_karaoke_detail(8, active, false));
-        assert!(!should_render_karaoke_detail(11, active, false));
-        assert!(!should_render_karaoke_detail(10, active, true));
+        assert!(StageLyricLine::from_source(&line).enhanced_complete);
     }
 
     #[test]
@@ -2910,15 +2593,6 @@ mod tests {
         assert!(!line.enhanced_complete);
         assert_eq!(lyric_focus_alpha(0.0), 1.0);
         assert!(lyric_focus_alpha(0.0) > 2.0 * lyric_focus_alpha(1.0));
-    }
-
-    #[test]
-    fn routine_progress_does_not_restart_karaoke_reveal() {
-        assert!(!karaoke_seek_discontinuity(1_000, 1_250, false, false));
-        assert!(!karaoke_seek_discontinuity(1_000, 2_000, false, false));
-        assert!(karaoke_seek_discontinuity(1_000, 4_000, false, false));
-        assert!(karaoke_seek_discontinuity(4_000, 4_000, false, true));
-        assert!(karaoke_seek_discontinuity(4_000, 4_000, true, false));
     }
 
     #[test]
