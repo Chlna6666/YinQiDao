@@ -85,6 +85,10 @@ pub const BG_SIDEBAR: Rgba = rgb(0xf4_f5_f8);
 /// 高层级卡片与面板白底 (Elevated Card)
 pub const BG_CARD: Rgba = rgb(0xff_ff_ff);
 
+/// 叠放提示的奶白卡片与后层淡玫瑰洗色（Toast stack fan-out）。
+pub const TOAST_CARD: Rgba = rgb(0xff_fa_f8);
+pub const TOAST_WASH: Rgba = rgb(0xf8_d3_dc);
+
 pub fn bg_card_transparent() -> Hsla {
     hsla(0.0, 0.0, 1.0, 0.78)
 }

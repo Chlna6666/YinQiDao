@@ -4,6 +4,7 @@ pub mod input;
 pub mod modal;
 pub mod slider;
 pub mod source_chip;
+pub mod toast;
 
 pub use modal::{GlobalModal, render as render_global_modal};
 pub use slider::{SliderStyle, interactive_slider, interactive_vertical_slider};

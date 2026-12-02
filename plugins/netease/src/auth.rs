@@ -212,11 +212,105 @@ pub fn refresh_token(account_id: &str) -> Result<bool, String> {
     Ok(code == 200)
 }
 
-#[allow(dead_code)]
+/// Checks whether the stored cookie still represents the *same* account.
+///
+/// `/api/nuser/account/get` also answers with a guest `profile` when the
+/// authenticated cookie has expired. Treating any non-null profile as success
+/// hid that case and let stream failures surface as copyright/VIP errors. The
+/// profile userId must match the stored account id; anonymous accounts store
+/// their guest uid, so they still validate.
+fn session_matches_account(account_id: &str, response: &Value) -> bool {
+    if response.get("code").and_then(Value::as_i64).unwrap_or(0) != 200 {
+        return false;
+    }
+    let Some(profile) = response.get("profile").filter(|profile| !profile.is_null()) else {
+        return false;
+    };
+    let profile_uid = profile
+        .get("userId")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            profile
+                .get("userId")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<u64>().ok())
+        });
+    let Some(profile_uid) = profile_uid else {
+        return false;
+    };
+    account_id
+        .parse::<u64>()
+        .map_or(profile_uid > 0, |expected| profile_uid == expected)
+}
+
 pub fn check_login_status(account_id: &str) -> Result<bool, String> {
     let response = protocol::get(account_id, "/api/nuser/account/get")?;
-    let profile = response.get("profile");
-    Ok(profile.is_some_and(|p| !p.is_null()))
+    Ok(session_matches_account(account_id, &response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qr_challenge_id_is_bounded_and_namespaced() {
+        assert_eq!(qr_key("qr:abc-123_def.0").unwrap(), "abc-123_def.0");
+        assert!(qr_key("cookie-import-v1").is_err());
+        assert!(qr_key("qr:../escape").is_err());
+        assert!(qr_key("qr:").is_err());
+    }
+
+    #[test]
+    fn qr_key_validation_rejects_special_characters() {
+        assert!(validate_qr_key("normalKey123").is_ok());
+        assert!(validate_qr_key("key-with_special.dots").is_ok());
+        assert!(validate_qr_key("").is_err());
+        assert!(validate_qr_key("key with spaces").is_err());
+        assert!(validate_qr_key("key/with/slashes").is_err());
+    }
+
+    #[test]
+    fn form_challenge_id_is_stable() {
+        assert_eq!(FORM_CHALLENGE_ID, "phone-login-v1");
+        assert_eq!(COOKIE_CHALLENGE_ID, "cookie-import-v1");
+    }
+#[test]
+    fn matching_profile_uid_is_authenticated() {
+        let response = json!({
+            "code": 200,
+            "account": { "id": 42 },
+            "profile": { "userId": 42, "nickname": "listener" }
+        });
+        assert!(session_matches_account("42", &response));
+    }
+
+    #[test]
+    fn expired_cookie_falling_back_to_guest_is_not_authenticated() {
+        let response = json!({
+            "code": 200,
+            "account": null,
+            "profile": { "userId": 0, "nickname": "guest" }
+        });
+        assert!(!session_matches_account("42", &response));
+    }
+
+    #[test]
+    fn string_user_id_is_accepted() {
+        let response = json!({
+            "code": 200,
+            "profile": { "userId": "42" }
+        });
+        assert!(session_matches_account("42", &response));
+    }
+
+    #[test]
+    fn missing_profile_or_error_code_is_not_authenticated() {
+        assert!(!session_matches_account("42", &json!({ "code": 200 })));
+        assert!(!session_matches_account(
+            "42",
+            &json!({ "code": 301, "profile": { "userId": 42 } })
+        ));
+    }
 }
 
 fn begin_form() -> Result<types::AuthChallenge, String> {
@@ -304,33 +398,5 @@ fn ensure_provider(provider_id: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("unknown provider id: {provider_id}"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn qr_challenge_id_is_bounded_and_namespaced() {
-        assert_eq!(qr_key("qr:abc-123_def.0").unwrap(), "abc-123_def.0");
-        assert!(qr_key("cookie-import-v1").is_err());
-        assert!(qr_key("qr:../escape").is_err());
-        assert!(qr_key("qr:").is_err());
-    }
-
-    #[test]
-    fn qr_key_validation_rejects_special_characters() {
-        assert!(validate_qr_key("normalKey123").is_ok());
-        assert!(validate_qr_key("key-with_special.dots").is_ok());
-        assert!(validate_qr_key("").is_err());
-        assert!(validate_qr_key("key with spaces").is_err());
-        assert!(validate_qr_key("key/with/slashes").is_err());
-    }
-
-    #[test]
-    fn form_challenge_id_is_stable() {
-        assert_eq!(FORM_CHALLENGE_ID, "phone-login-v1");
-        assert_eq!(COOKIE_CHALLENGE_ID, "cookie-import-v1");
     }
 }

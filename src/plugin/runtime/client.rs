@@ -36,6 +36,16 @@ pub trait PluginProviderClient: Send + Sync {
         provider_id: &'a str,
     ) -> PluginClientFuture<'a, Vec<ProviderAccount>>;
 
+    /// Proves that the provider still holds a valid session for `account_id`.
+    /// The Host uses this during session restore; `accounts()` only reflects the
+    /// persisted index and may outlive the provider credential.
+    fn validate_account<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        provider_id: &'a str,
+        account_id: &'a str,
+    ) -> PluginClientFuture<'a, bool>;
+
     fn auth_begin<'a>(
         &'a self,
         plugin_id: &'a str,

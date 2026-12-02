@@ -8,8 +8,9 @@ use crate::{
     plugin::{
         abi::{AuthMethod, PluginCapability},
         accounts::{self, PluginAccountSessionStatus, PluginProviderSummary, PluginServiceSummary},
-        extensions, frontend,
+        frontend,
         logout::{PluginAccountLogoutOutcome, PluginLogoutAllResult},
+        runtime_ports,
     },
     ui::{MusicApp, theme},
 };
@@ -69,7 +70,7 @@ fn begin_refresh(generation: u64) -> bool {
 }
 
 fn complete_refresh(generation: u64, result: Result<Vec<PluginServiceSummary>>) {
-    let current_generation = extensions::theme_registry_generation();
+    let current_generation = runtime_ports::package_mutation_generation();
     let Ok(mut state) = state().lock() else {
         return;
     };
@@ -108,7 +109,7 @@ fn complete_refresh(generation: u64, result: Result<Vec<PluginServiceSummary>>) 
 }
 
 fn refresh_services(cx: &mut Context<MusicApp>) {
-    let generation = extensions::theme_registry_generation();
+    let generation = runtime_ports::package_mutation_generation();
     if !begin_refresh(generation) {
         return;
     }
@@ -139,7 +140,7 @@ fn refresh_services(cx: &mut Context<MusicApp>) {
 }
 
 fn begin_action(generation: u64, message: &str) -> bool {
-    let current_generation = extensions::theme_registry_generation();
+    let current_generation = runtime_ports::package_mutation_generation();
     let Ok(mut state) = state().lock() else {
         return false;
     };
@@ -159,7 +160,7 @@ fn begin_action(generation: u64, message: &str) -> bool {
 }
 
 fn complete_action(generation: u64, result: Result<String>) -> bool {
-    let current_generation = extensions::theme_registry_generation();
+    let current_generation = runtime_ports::package_mutation_generation();
     let Ok(mut state) = state().lock() else {
         return false;
     };
@@ -383,7 +384,7 @@ fn summarize_bulk_logout(scope: &str, result: &PluginLogoutAllResult) -> String 
 }
 
 pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
-    let generation = extensions::theme_registry_generation();
+    let generation = runtime_ports::package_mutation_generation();
     let (initial, should_refresh) = snapshot_for_generation(generation);
     if should_refresh {
         refresh_services(cx);

@@ -434,6 +434,15 @@ impl PluginHostServices {
         })
     }
 
+    /// Upper bound for concurrent guest calls to one provider route. Audio
+    /// resolution uses this to decide whether a hedged route race is legal.
+    pub fn max_concurrent_calls_per_route(&self) -> usize {
+        self.health
+            .lock()
+            .map(|health| health.limits.max_concurrent_calls_per_route.max(1))
+            .unwrap_or(1)
+    }
+
     pub async fn http_request(
         &self,
         plugin_id: &str,

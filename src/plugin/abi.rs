@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// ABI-facing Rust records in this module mirror the WIT contract under `plugins/wit/`. Host-only
 /// routing/account state is kept in separate types in the same module so Wasmtime adapters do not
 /// accidentally expose local ids, persisted session state, priorities, or defaults to guests.
-pub const PLUGIN_ABI_VERSION: u32 = 1;
+pub const PLUGIN_ABI_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

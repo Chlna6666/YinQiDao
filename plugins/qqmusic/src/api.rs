@@ -255,6 +255,26 @@ pub fn register_authenticated_cookie(raw_cookie: &str) -> ApiResult<types::Accou
     })
 }
 
+pub fn validate_account(provider_id: &str, account_id: &str) -> ApiResult<bool> {
+    ensure_provider(provider_id)?;
+    let account = require_stored_account(account_id)?;
+    let cookie = account_cookie(account_id)?;
+    let qm_keyst = cookie_value(&cookie, "qm_keyst");
+    let g_tk = crypto::g_tk(qm_keyst.as_deref());
+    let session = Session::logged_in(
+        cookie,
+        account.account_id.clone(),
+        qm_keyst,
+        host::now_ms(),
+    );
+    let url = format!(
+        "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?g_tk={g_tk}&format=json&cid=205360838&needNewCode=0&loginUin={uin}&hostUin=0&userid={uin}&reqfrom=1",
+        uin = account.account_id
+    );
+    let homepage = protocol::fcgi_get(&session, None, &url)?;
+    Ok(homepage.get("code").and_then(Value::as_i64) == Some(0))
+}
+
 pub fn logout(provider_id: &str, account_id: &str) -> ApiResult<bool> {
     ensure_provider(provider_id)?;
     validate_account_id(account_id)?;

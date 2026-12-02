@@ -8,15 +8,6 @@ use anyhow::{Context, Result, anyhow};
 use super::{
     client::{self, PluginProviderClient},
     component::{gc, registry as component_registry},
-    host::runtime::{self as host_runtime, PluginCallKey, PluginHostServices},
-    ui::{
-        self,
-        client::{
-            PluginUiClient, PluginUiEvent, PluginUiFuture, PluginUiResponse, UiCommandContext,
-            UiCommandResponse,
-        },
-        schema::UiPageModel,
-    },
 };
 
 static PORT_SWAP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -36,7 +27,7 @@ impl Drop for PortSwapGuard {
 
 /// Runtime-neutral generation hook implemented by the private Component adapter.
 ///
-/// Package management calls this while Provider/UI reads are fail-closed. The adapter must advance
+/// Package management calls this while Provider reads are fail-closed. The adapter must advance
 /// its plugin generation and drop every plugin-local compiled/warm state so calls created after this
 /// method returns can only resolve the newly committed package. Checked-out old instances may finish
 /// existing calls, but lifecycle generation tickets must prevent them from re-entering warm pools.
@@ -48,18 +39,15 @@ pub(crate) trait PluginRuntimeHotSwap: Send + Sync {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RuntimePortSwapReport {
     pub replaced_provider_client: bool,
-    pub replaced_ui_client: bool,
-    pub invalidated_ui_pages: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RuntimePluginRefreshReport {
     pub invalidated_component_snapshot: bool,
     pub released_runtime_resources: usize,
-    pub invalidated_ui_pages: usize,
     pub adapter_refreshed: bool,
     /// True means the package operation committed, but runtime refresh could not be proven safe.
-    /// Provider/UI ports are cleared before the swap gate is released, so this is fail-closed and a
+    /// Provider ports are cleared before the swap gate is released, so this is fail-closed and a
     /// later adapter reinstall/restart is required instead of continuing on stale guest code.
     pub provider_runtime_refresh_pending: bool,
 }
@@ -91,7 +79,7 @@ fn hot_swap_adapter() -> &'static Mutex<Option<Arc<dyn PluginRuntimeHotSwap>>> {
     HOT_SWAP_ADAPTER.get_or_init(|| Mutex::new(None))
 }
 
-/// Execute one package-management mutation while new Provider/UI calls are fail-closed, then
+/// Execute one package-management mutation while new Provider calls are fail-closed, then
 /// invalidate every Host-owned plugin runtime generation before releasing the gate.
 ///
 /// `plugin_id` runs only after the mutation succeeds, which lets imports discover the canonical id
@@ -131,11 +119,6 @@ where
 
 fn fail_closed_after_mutation_error() {
     debug_assert!(is_swapping());
-    if let Some(cache) = ui::page_cache::global()
-        && let Err(error) = cache.clear()
-    {
-        tracing::error!(%error, "插件管理失败后清空 UI page cache 失败");
-    }
     if let Some(components) = component_registry::global()
         && let Err(error) = components.clear()
     {
@@ -150,16 +133,6 @@ fn refresh_plugin_under_swap(plugin_id: &str) -> RuntimePluginRefreshReport {
     debug_assert!(is_swapping());
     let mut report = RuntimePluginRefreshReport::default();
     let mut refresh_failed = false;
-
-    if let Some(cache) = ui::page_cache::global() {
-        match cache.invalidate_plugin(plugin_id) {
-            Ok(invalidated) => report.invalidated_ui_pages = invalidated,
-            Err(error) => {
-                refresh_failed = true;
-                tracing::error!(%error, %plugin_id, "热替换时失效插件 UI page generation 失败");
-            }
-        }
-    }
 
     if let Some(components) = component_registry::global() {
         match components.invalidate(plugin_id) {
@@ -208,105 +181,23 @@ fn refresh_plugin_under_swap(plugin_id: &str) -> RuntimePluginRefreshReport {
     report
 }
 
-/// Host-owned proxy for every plugin-level UI export. Provider calls already pass through
-/// `PluginServiceFrontend`; this proxy gives UI page/event/command calls the same concurrency,
-/// deadline and circuit policy without making `plugin::ui` depend on Host runtime internals.
-struct BudgetedUiAdapter<T> {
-    inner: Arc<T>,
-    runtime: Arc<PluginHostServices>,
-}
-
-impl<T> PluginUiClient for BudgetedUiAdapter<T>
-where
-    T: PluginUiClient + Send + Sync + 'static,
-{
-    fn load_page<'a>(
-        &'a self,
-        plugin_id: &'a str,
-        page_id: &'a str,
-    ) -> PluginUiFuture<'a, UiPageModel> {
-        Box::pin(async move {
-            self.runtime
-                .execute_guest_call(
-                    PluginCallKey::plugin(plugin_id),
-                    self.inner.load_page(plugin_id, page_id),
-                )
-                .await
-        })
-    }
-
-    fn handle_event<'a>(
-        &'a self,
-        plugin_id: &'a str,
-        page_id: &'a str,
-        event: PluginUiEvent,
-    ) -> PluginUiFuture<'a, PluginUiResponse> {
-        Box::pin(async move {
-            self.runtime
-                .execute_guest_call(
-                    PluginCallKey::plugin(plugin_id),
-                    self.inner.handle_event(plugin_id, page_id, event),
-                )
-                .await
-        })
-    }
-
-    fn invoke_command<'a>(
-        &'a self,
-        plugin_id: &'a str,
-        command_id: &'a str,
-        context: UiCommandContext,
-    ) -> PluginUiFuture<'a, UiCommandResponse> {
-        Box::pin(async move {
-            self.runtime
-                .execute_guest_call(
-                    PluginCallKey::plugin(plugin_id),
-                    self.inner.invoke_command(plugin_id, command_id, context),
-                )
-                .await
-        })
-    }
-}
-
-/// Install one Component adapter into both semantic ports and the package hot-swap hook.
+/// Install one Component adapter into the Provider semantic port and the package hot-swap hook.
 ///
-/// The adapter type is shared so Provider and UI calls always refer to the same runtime generation.
-/// Provider calls are budgeted by `PluginServiceFrontend`; UI calls are published through a
-/// `BudgetedUiAdapter` proxy using the same Host runtime policy. Readers fail closed while all three
-/// slots are replaced. UI page snapshots are invalidated before the swap, preventing models produced
-/// by the previous adapter from surviving a runtime reload.
+/// Readers fail closed while both slots are replaced, so a half-installed adapter can never serve a
+/// request. Provider calls remain budgeted by `PluginServiceFrontend`.
 #[allow(dead_code)]
 pub(crate) fn install<T>(adapter: Arc<T>) -> Result<RuntimePortSwapReport>
 where
-    T: PluginProviderClient + PluginUiClient + PluginRuntimeHotSwap + 'static,
+    T: PluginProviderClient + PluginRuntimeHotSwap + 'static,
 {
     let _swap = begin_swap()?;
-    let invalidated_ui_pages = if let Some(cache) = ui::page_cache::global() {
-        cache.clear()?
-    } else {
-        0
-    };
 
-    let runtime = host_runtime::global()
-        .ok_or_else(|| anyhow!("插件 Host runtime 尚未初始化，拒绝安装 Component adapter"))?;
     let provider_clients = client::initialize();
-    let ui_clients = ui::client::initialize();
     let provider_adapter: Arc<dyn PluginProviderClient> = adapter.clone();
-    let hot_adapter: Arc<dyn PluginRuntimeHotSwap> = adapter.clone();
-    let ui_adapter: Arc<dyn PluginUiClient> = Arc::new(BudgetedUiAdapter {
-        inner: adapter,
-        runtime,
-    });
+    let hot_adapter: Arc<dyn PluginRuntimeHotSwap> = adapter;
 
     let previous_provider = provider_clients.install(provider_adapter)?;
     let replaced_provider_client = previous_provider.is_some();
-    let previous_ui = match ui_clients.install(ui_adapter) {
-        Ok(previous) => previous,
-        Err(error) => {
-            restore_provider(&provider_clients, previous_provider.clone());
-            return Err(error).context("安装插件 UI client 失败，Provider client 已回滚");
-        }
-    };
 
     if let Err(error) = hot_swap_adapter()
         .lock()
@@ -315,15 +206,12 @@ where
         })
         .map_err(|error| anyhow!("插件 hot-swap adapter registry 锁已损坏: {error}"))
     {
-        restore_ui(&ui_clients, previous_ui.clone());
         restore_provider(&provider_clients, previous_provider);
-        return Err(error).context("安装插件 hot-swap adapter 失败，Provider/UI client 已回滚");
+        return Err(error).context("安装插件 hot-swap adapter 失败，Provider client 已回滚");
     }
 
     Ok(RuntimePortSwapReport {
         replaced_provider_client,
-        replaced_ui_client: previous_ui.is_some(),
-        invalidated_ui_pages,
     })
 }
 
@@ -341,41 +229,17 @@ fn restore_provider(
     }
 }
 
-fn restore_ui(
-    clients: &Arc<ui::client::PluginUiClientRegistry>,
-    previous: Option<Arc<dyn PluginUiClient>>,
-) {
-    match previous {
-        Some(previous) => {
-            let _ = clients.install(previous);
-        }
-        None => {
-            let _ = clients.clear();
-        }
-    }
-}
-
 /// Clear every executable runtime slot without rollback. All slots are attempted even if one lock
 /// is poisoned, so a failure in one registry cannot keep an otherwise-clearable stale adapter live.
-fn clear_ports_under_swap() -> Result<(bool, bool)> {
+fn clear_ports_under_swap() -> Result<bool> {
     debug_assert!(is_swapping());
     let provider_clients = client::initialize();
-    let ui_clients = ui::client::initialize();
     let mut first_error = None;
 
     let replaced_provider_client = match provider_clients.clear() {
         Ok(previous) => previous.is_some(),
         Err(error) => {
             first_error = Some(anyhow!("清理插件 Provider client 失败: {error:#}"));
-            false
-        }
-    };
-    let replaced_ui_client = match ui_clients.clear() {
-        Ok(previous) => previous.is_some(),
-        Err(error) => {
-            if first_error.is_none() {
-                first_error = Some(anyhow!("清理插件 UI client 失败: {error:#}"));
-            }
             false
         }
     };
@@ -390,25 +254,18 @@ fn clear_ports_under_swap() -> Result<(bool, bool)> {
     if let Some(error) = first_error {
         Err(error)
     } else {
-        Ok((replaced_provider_client, replaced_ui_client))
+        Ok(replaced_provider_client)
     }
 }
 
-/// Remove both semantic ports and the hot-swap hook under the same read gate. Existing in-flight
-/// calls retain their cloned `Arc`; new calls fail closed until all runtime slots are cleared.
+/// Remove the Provider semantic port and the hot-swap hook under the same read gate. Existing
+/// in-flight calls retain their cloned `Arc`; new calls fail closed until both slots are cleared.
 #[allow(dead_code)]
 pub(crate) fn clear() -> Result<RuntimePortSwapReport> {
     let _swap = begin_swap()?;
-    let invalidated_ui_pages = if let Some(cache) = ui::page_cache::global() {
-        cache.clear()?
-    } else {
-        0
-    };
-    let (replaced_provider_client, replaced_ui_client) = clear_ports_under_swap()?;
+    let replaced_provider_client = clear_ports_under_swap()?;
 
     Ok(RuntimePortSwapReport {
         replaced_provider_client,
-        replaced_ui_client,
-        invalidated_ui_pages,
     })
 }

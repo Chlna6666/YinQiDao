@@ -177,6 +177,12 @@ pub fn artwork(
     }))
 }
 
+pub fn validate_account(provider_id: &str, account_id: &str) -> Result<bool, String> {
+    ensure_provider(provider_id)?;
+    validate_account_id(account_id)?;
+    crate::auth::check_login_status(account_id)
+}
+
 pub fn stream(
     provider_id: &str,
     account_id: &str,
@@ -186,12 +192,14 @@ pub fn stream(
     validate_account_id(account_id)?;
     let id = numeric_source_id(&request.track.source_id)?;
     let preferred = quality_level(request.quality.as_deref());
-    // A default "exhigh" request may return a null URL even when the same
-    // authenticated account is allowed to play the standard-quality stream.
-    // Retry only through the official account API; do not silently downgrade
-    // explicitly requested lossless/spatial profiles.
-    let mut official_failure = "网易云官方接口未返回播放地址".to_string();
-    for level in stream_quality_candidates(preferred) {
+    // A premium/spatial level can return a null URL even when the same
+    // authenticated account is allowed to play a lower official level. Try the
+    // requested profile first, then degrade through the official account API
+    // before declaring the track unplayable.
+    let levels = stream_quality_candidates(preferred);
+    let mut last_code = None;
+    let mut official_failure = String::new();
+    for level in levels.iter().copied() {
         let mut data = json!({
             "ids": format!("[{id}]"),
             "level": level,
@@ -209,33 +217,31 @@ pub fn stream(
                 if let Some(item) = item {
                     let url = value_string(item, &["url"]).filter(|url| !url.is_empty());
                     if let Some(url) = url {
-                    return Ok(types::StreamDescriptor {
-                        url: force_https(url),
-                        headers: vec![types::KeyValue {
-                            key: "Referer".into(),
-                            value: "https://music.163.com/".into(),
-                        }],
-                        codec: value_string(item, &["type"])
-                            .map(|value| value.to_ascii_lowercase())
-                            .filter(|value| !value.is_empty()),
-                        bitrate: value_u64(item, &["br"]).and_then(|value| u32::try_from(value).ok()),
-                        sample_rate: value_u64(item, &["sr"]).and_then(|value| u32::try_from(value).ok()),
-                        channels: value_u64(item, &["channels"])
-                            .or_else(|| value_u64(item, &["channel"]))
-                            .and_then(|value| u16::try_from(value).ok()),
-                        expires_at_ms: None,
-                    });
+                        return Ok(types::StreamDescriptor {
+                            url: force_https(url),
+                            headers: vec![types::KeyValue {
+                                key: "Referer".into(),
+                                value: "https://music.163.com/".into(),
+                            }],
+                            codec: value_string(item, &["type"])
+                                .map(|value| value.to_ascii_lowercase())
+                                .filter(|value| !value.is_empty()),
+                            bitrate: value_u64(item, &["br"])
+                                .and_then(|value| u32::try_from(value).ok()),
+                            sample_rate: value_u64(item, &["sr"])
+                                .and_then(|value| u32::try_from(value).ok()),
+                            channels: value_u64(item, &["channels"])
+                                .or_else(|| value_u64(item, &["channel"]))
+                                .and_then(|value| u16::try_from(value).ok()),
+                            expires_at_ms: None,
+                        });
                     }
                 }
                 // Preserve numeric upstream status for diagnostics, without
                 // including a signed URL, account token or full response.
-                let response_code = item
+                last_code = item
                     .and_then(|entry| value_u64(entry, &["code"]))
                     .or_else(|| value_u64(&response, &["code"]));
-                official_failure = response_code.map_or_else(
-                    || format!("网易云官方 {level} 音质未返回播放地址"),
-                    |code| format!("网易云官方 {level} 音质无播放地址 (code={code})"),
-                );
             }
             Err(error) => {
                 official_failure = if error.contains("Cookie") || error.contains("登录") {
@@ -255,6 +261,26 @@ pub fn stream(
             }
         }
     }
+    if official_failure.is_empty() {
+        official_failure = format!(
+            "网易云官方音质 {} 均无播放地址{}",
+            levels.join("/"),
+            last_code.map_or_else(String::new, |code| format!(" (最后 code={code})"))
+        );
+    }
+
+    // Distinguish an expired session from genuine copyright/VIP denial. A code=200 response can
+    // still carry an empty URL for a stale anonymous-like session, which previously surfaced as a
+    // misleading copyright message.
+    match crate::auth::check_login_status(account_id) {
+        Ok(false) => {
+            return Err("网易云登录态已失效（Cookie 过期或账号被登出），请重新登录后再播放".into());
+        }
+        Err(error) if error.contains("Cookie") || error.contains("登录") => {
+            return Err("网易云登录凭证不可用，请重新登录后再播放".into());
+        }
+        _ => {}
+    }
 
     // 官方接口未返回可用播放地址（歌曲为灰色/版权受限/VIP限制），自动启动音源解灰
     let (title, artists, duration_ms) = {
@@ -265,7 +291,11 @@ pub fn stream(
                 .get("ar")
                 .or_else(|| song.get("artists"))
                 .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(|v| value_string(v, &["name"])).collect())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| value_string(v, &["name"]))
+                        .collect()
+                })
                 .unwrap_or_default();
             let dur = value_u64(song, &["dt"]).or_else(|| value_u64(song, &["duration"]));
             (name, arts, dur)
@@ -314,7 +344,11 @@ pub fn parse_remote_track(value: &Value) -> Result<types::RemoteTrack, String> {
         .ok_or_else(|| "歌曲缺少 name".to_string())?;
 
     let mut artists = Vec::new();
-    if let Some(arr) = value.get("ar").or_else(|| value.get("artists")).and_then(Value::as_array) {
+    if let Some(arr) = value
+        .get("ar")
+        .or_else(|| value.get("artists"))
+        .and_then(Value::as_array)
+    {
         for a in arr {
             if let Some(name) = a.get("name").and_then(Value::as_str) {
                 if !name.is_empty() {
@@ -486,6 +520,21 @@ fn parse_lrc_timestamp(value: &str) -> Option<u64> {
 
 fn stream_quality_candidates(preferred: &'static str) -> Vec<&'static str> {
     match preferred {
+        "vivid" => vec![
+            "vivid", "sky", "jymaster", "hires", "lossless", "exhigh", "higher", "standard",
+        ],
+        "sky" => vec![
+            "sky", "jymaster", "hires", "lossless", "exhigh", "higher", "standard",
+        ],
+        "dolby" => vec!["dolby", "lossless", "exhigh", "higher", "standard"],
+        "jyeffect" => vec![
+            "jyeffect", "jymaster", "hires", "lossless", "exhigh", "higher", "standard",
+        ],
+        "jymaster" => vec![
+            "jymaster", "hires", "lossless", "exhigh", "higher", "standard",
+        ],
+        "hires" => vec!["hires", "lossless", "exhigh", "higher", "standard"],
+        "lossless" => vec!["lossless", "exhigh", "higher", "standard"],
         "exhigh" => vec!["exhigh", "higher", "standard"],
         "higher" => vec!["higher", "standard"],
         _ => vec![preferred],
@@ -596,7 +645,7 @@ mod tests {
     }
 
     #[test]
-    fn official_stream_quality_fallback_keeps_explicit_lossless() {
+    fn official_stream_quality_fallback_degrades_before_failing() {
         assert_eq!(
             stream_quality_candidates(quality_level(None)),
             vec!["exhigh", "higher", "standard"]
@@ -607,12 +656,45 @@ mod tests {
         );
         assert_eq!(
             stream_quality_candidates(quality_level(Some("lossless"))),
-            vec!["lossless"]
+            vec!["lossless", "exhigh", "higher", "standard"]
         );
         assert_eq!(
-            stream_quality_candidates(quality_level(Some("sky"))),
-            vec!["sky"]
+            stream_quality_candidates(quality_level(Some("vivid"))).last(),
+            Some(&"standard")
         );
+        assert_eq!(
+            stream_quality_candidates(quality_level(Some("sky")))[..2],
+            ["sky", "jymaster"]
+        );
+    }
+
+    #[test]
+    fn every_premium_quality_chain_ends_at_standard_without_duplicates() {
+        for quality in [
+            "vivid",
+            "sky",
+            "dolby",
+            "jyeffect",
+            "jymaster",
+            "hires",
+            "lossless",
+            "exhigh",
+            "higher",
+            "standard",
+        ] {
+            let chain = stream_quality_candidates(quality);
+            assert_eq!(
+                chain.last(),
+                Some(&"standard"),
+                "{quality} must always reach standard"
+            );
+            for (index, level) in chain.iter().enumerate() {
+                assert!(
+                    !chain[index + 1..].contains(level),
+                    "{quality} contains duplicate level {level}"
+                );
+            }
+        }
     }
 
     #[test]

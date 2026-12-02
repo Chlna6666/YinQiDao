@@ -1,25 +1,14 @@
-use std::{collections::HashSet, rc::Rc};
+use std::collections::HashSet;
 
-use anyhow::Result;
 use gpui::{
     Context, EncodedImageBytes, ImageFormat, IntoElement, ObjectFit, SharedString, WeakEntity, div,
     img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
-use gpui_tokio::Tokio;
 use lucide_gpui::icon;
 
-use crate::{
-    model::Track,
-    plugin::{
-        abi::PluginRoute,
-        extensions::{self, PluginHomeSectionSummary},
-        management::{self, PluginFieldValue},
-    },
-    ui::image_cache,
-};
+use crate::{model::Track, plugin::abi::PluginRoute, ui::image_cache};
 
 use super::{
-    plugin_page_renderer::{self, PluginUiInteraction, PluginUiInteractionHandler},
     shell::{MusicApp, app_listener},
     theme::{
         self, ACCENT_RED, BORDER_CARD, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TEXT_WHITE,
@@ -94,8 +83,7 @@ pub(super) fn render<V: 'static>(
         home = home
             .child(discover_feature_cards(app, view, cx))
             .children(recommended_playlists_section(app, view, cx))
-            .children(daily_recommended_tracks_section(app, view, cx))
-            .children(plugin_home_sections(view));
+            .children(daily_recommended_tracks_section(app, view, cx));
 
         if !app.tracks.is_empty() {
             home = home.child(
@@ -232,172 +220,6 @@ fn login_invitation_card(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn plugin_home_sections(view: &WeakEntity<MusicApp>) -> Option<gpui::AnyElement> {
-    let sections = extensions::home_sections().ok()?;
-    if sections.is_empty() {
-        return None;
-    }
-    let interactive = management::ui_client_ready();
-    let mut list = div().w_full().flex().flex_col().gap_4();
-    for section in sections {
-        let body = match extensions::home_section_snapshot(&section.qualified_id) {
-            Ok(Some(snapshot)) => {
-                let handler = interactive.then(|| home_plugin_interaction_handler(&section, view));
-                plugin_page_renderer::render_plugin_page(
-                    &snapshot.plugin_id,
-                    &snapshot.page_id,
-                    snapshot.revision,
-                    snapshot.model.as_ref(),
-                    handler,
-                )
-            }
-            Ok(None) => plugin_home_placeholder("正在加载插件扩展内容…"),
-            Err(_) => plugin_home_placeholder("插件扩展暂不可用"),
-        };
-        list = list.child(
-            div()
-                .id(SharedString::from(format!(
-                    "plugin-home-section-{}",
-                    section.qualified_id
-                )))
-                .w_full()
-                .p_4()
-                .rounded_xl()
-                .bg(theme::BG_CARD)
-                .border_1()
-                .border_color(BORDER_CARD)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .text_lg()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(TEXT_PRIMARY)
-                                .child(section.title),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(TEXT_TERTIARY)
-                                .child(section.plugin_id),
-                        ),
-                )
-                .child(body),
-        );
-    }
-
-    Some(
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(TEXT_PRIMARY)
-                    .child("插件扩展"),
-            )
-            .child(list)
-            .into_any_element(),
-    )
-}
-
-fn plugin_home_placeholder(text: &'static str) -> gpui::AnyElement {
-    div()
-        .w_full()
-        .min_h(px(72.0))
-        .rounded_lg()
-        .bg(theme::BG_CANVAS)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_sm()
-        .text_color(TEXT_TERTIARY)
-        .child(text)
-        .into_any_element()
-}
-
-fn home_plugin_interaction_handler(
-    section: &PluginHomeSectionSummary,
-    view: &WeakEntity<MusicApp>,
-) -> PluginUiInteractionHandler {
-    let plugin_id = section.plugin_id.clone();
-    let page_id = section.page_id.clone();
-    let view = view.clone();
-    Rc::new(move |interaction, _window, cx| {
-        let plugin_id = plugin_id.clone();
-        let page_id = page_id.clone();
-        let _ = view.update(cx, |app, app_cx| {
-            let interaction = match interaction {
-                PluginUiInteraction::BeginInput { .. } => {
-                    app.status = "插件文本输入正在等待 Host 输入组件接入".into();
-                    return;
-                }
-                interaction => interaction,
-            };
-
-            app.status = format!("正在处理首页插件操作：{plugin_id}/{page_id}");
-            let task = Tokio::spawn_result(app_cx, async move {
-                match interaction {
-                    PluginUiInteraction::Action { action_id } => {
-                        management::dispatch_action(&plugin_id, &page_id, &action_id).await
-                    }
-                    PluginUiInteraction::SelectChanged { field_id, value } => {
-                        management::dispatch_field_changed(
-                            &plugin_id,
-                            &page_id,
-                            &field_id,
-                            PluginFieldValue::Text(value),
-                        )
-                        .await
-                    }
-                    PluginUiInteraction::ToggleChanged { field_id, value } => {
-                        management::dispatch_field_changed(
-                            &plugin_id,
-                            &page_id,
-                            &field_id,
-                            PluginFieldValue::Bool(value),
-                        )
-                        .await
-                    }
-                    PluginUiInteraction::BeginInput { .. } => {
-                        unreachable!("handled before dispatch")
-                    }
-                }
-            });
-            app_cx
-                .spawn(async move |this, cx| -> Result<()> {
-                    let result = task.await;
-                    this.update(cx, |this, cx| {
-                        this.status = match result {
-                            Ok(result) => result.toast.unwrap_or_else(|| {
-                                format!(
-                                    "首页插件内容已更新：{}/{} · rev {}",
-                                    result.snapshot.plugin_id,
-                                    result.snapshot.page_id,
-                                    result.snapshot.revision
-                                )
-                            }),
-                            Err(error) => format!("首页插件操作失败：{error:#}"),
-                        };
-                        this.notify_home_surface(cx);
-                    })?;
-                    Ok(())
-                })
-                .detach();
-        });
-    })
-}
-
 fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
     let greeting = current_time_greeting();
 
@@ -474,7 +296,6 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
             }),
         ))
 }
-
 fn format_play_count(score: Option<f32>) -> String {
     match score {
         Some(s) if s >= 100_000_000.0 => format!("{:.1}亿", s / 100_000_000.0),

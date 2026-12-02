@@ -29,7 +29,9 @@ use crate::{
 };
 
 use super::{
-    app_runtime_events, app_ui_events, home, library as library_page, mini_player_view, player,
+    app_runtime_events, app_ui_events,
+    components::toast::{ToastAction, ToastKind, ToastStack},
+    home, library as library_page, mini_player_view, player,
     player::NowPlaying,
     player_stage, queue_drawer,
     route::{self, AppRoute},
@@ -220,6 +222,10 @@ pub struct MusicApp {
     library_filter_generation: u64,
     library_filter_pending: bool,
     pub(crate) status: String,
+    /// Lazily created stack component for transient, non-blocking feedback.
+    /// Keeping it optional avoids constructing a UI entity for apps/tests that
+    /// never raise a toast.
+    toast_stack: Option<Entity<ToastStack>>,
     pub(crate) scan_in_progress: bool,
     pub(crate) last_scan: Option<ScanReport>,
     pub(crate) position_ms: u64,
@@ -367,6 +373,9 @@ pub struct MusicApp {
     online_audio_cache: Arc<super::online_audio_cache::OnlineAudioCache>,
     pending_quality_resume: Option<(u64, u64)>,
     liked_sync_pending: HashSet<crate::settings::SavedLikedSource>,
+    /// In-flight optimistic heart states. Kept separate from persisted config so
+    /// an unrelated `save_config` cannot persist an unconfirmed provider write.
+    online_like_optimistic: HashMap<crate::settings::SavedLikedSource, bool>,
     online_like_loaded_accounts: HashSet<super::favorite_sync::LikeScope>,
     online_like_loading_accounts: HashSet<super::favorite_sync::LikeScope>,
     online_like_session_generation: u64,
@@ -401,7 +410,6 @@ pub struct MusicApp {
 struct HomePageRenderKey {
     active: bool,
     content_revision: u64,
-    plugin_ui_revision: u64,
     scan_in_progress: bool,
     has_online_plugins: bool,
     online_authenticated: bool,
@@ -412,7 +420,6 @@ fn home_page_render_key(app: &MusicApp) -> HomePageRenderKey {
     HomePageRenderKey {
         active: app.page == AppPage::Home,
         content_revision: app.ui_content_revision,
-        plugin_ui_revision: crate::plugin::management::ui_observable_revision(),
         scan_in_progress: app.scan_in_progress,
         has_online_plugins: app.has_online_plugins,
         online_authenticated: app.online_authenticated,
@@ -439,6 +446,69 @@ fn stage_drawer_needs_surface(progress: f32, animating: bool) -> bool {
 #[inline]
 fn stale_track_snapshot(pending: Option<TrackId>, observed: Option<TrackId>) -> bool {
     pending.is_some_and(|expected| Some(expected) != observed)
+}
+
+/// Pure queue-index policy shared by both the online playlist queue and the
+/// local config.queue. `None` means "no target"; the transport must not turn
+/// that into an implicit Stop unless the track ended naturally.
+fn next_queue_index(current: Option<usize>, len: usize, repeat: RepeatMode) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let Some(position) = current.filter(|position| *position < len) else {
+        return Some(0);
+    };
+    match repeat {
+        RepeatMode::One => Some(position),
+        RepeatMode::All => Some((position + 1) % len),
+        RepeatMode::Off => (position + 1 < len).then_some(position + 1),
+    }
+}
+
+fn previous_queue_index(current: Option<usize>, len: usize, repeat: RepeatMode) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let Some(position) = current.filter(|position| *position < len) else {
+        return Some(0);
+    };
+    match repeat {
+        RepeatMode::One => Some(position),
+        RepeatMode::All => Some(if position > 0 { position - 1 } else { len - 1 }),
+        RepeatMode::Off => {
+            if position > 0 {
+                Some(position - 1)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Build a queue for a clicked search row only when the whole result list
+/// belongs to the same provider route. Mixed-provider results must fall back to
+/// single-track playback instead of putting foreign tracks behind one route.
+fn online_search_queue_tracks(
+    results: &[(
+        crate::plugin::abi::PluginRoute,
+        crate::plugin::abi::RemoteTrack,
+    )],
+    route: &crate::plugin::abi::PluginRoute,
+) -> Option<Arc<[crate::plugin::abi::RemoteTrack]>> {
+    if results.len() < 2
+        || !results
+            .iter()
+            .all(|(candidate, _)| same_online_route(candidate, route))
+    {
+        return None;
+    }
+    Some(
+        results
+            .iter()
+            .map(|(_, track)| track.clone())
+            .collect::<Vec<_>>()
+            .into(),
+    )
 }
 
 fn same_online_route(
@@ -488,8 +558,6 @@ struct HomePage {
     parent: WeakEntity<MusicApp>,
     last_key: HomePageRenderKey,
     refresh_pending: bool,
-    plugin_home_loading: HashMap<String, u64>,
-    plugin_home_failed: HashMap<String, u64>,
     /// Rebuild catalog aggregates only after a library content revision.
     /// GPUI layout invalidation of other widgets must not rescan all tracks.
     catalog_cache: Option<((u64, usize), home::HomeLibrarySummary)>,
@@ -534,80 +602,15 @@ impl HomePage {
             parent: parent.downgrade(),
             last_key: initial_key,
             refresh_pending: false,
-            plugin_home_loading: HashMap::new(),
-            plugin_home_failed: HashMap::new(),
             catalog_cache: None,
             _subscription: subscription,
             _ui_subscription: ui_subscription,
-        }
-    }
-
-    fn ensure_plugin_home_sections(&mut self, cx: &mut Context<Self>) {
-        if !self.last_key.active || !crate::plugin::management::ui_client_ready() {
-            return;
-        }
-        let Ok(sections) = crate::plugin::extensions::home_sections() else {
-            return;
-        };
-        let generation = self.last_key.plugin_ui_revision;
-        for section in sections {
-            let qualified_id = section.qualified_id;
-            match crate::plugin::extensions::home_section_snapshot(&qualified_id) {
-                Ok(Some(_)) => continue,
-                Ok(None) => {}
-                Err(error) => {
-                    self.plugin_home_failed
-                        .insert(qualified_id.clone(), generation);
-                    tracing::warn!(section = %qualified_id, %error, "读取插件 Home Section 快照失败");
-                    continue;
-                }
-            }
-            if self.plugin_home_loading.get(&qualified_id).copied() == Some(generation)
-                || self.plugin_home_failed.get(&qualified_id).copied() == Some(generation)
-            {
-                continue;
-            }
-
-            self.plugin_home_loading
-                .insert(qualified_id.clone(), generation);
-            let task_id = qualified_id.clone();
-            let parent = self.parent.clone();
-            let task = Tokio::spawn_result(cx, async move {
-                crate::plugin::extensions::load_home_section(&task_id).await
-            });
-            cx.spawn(async move |this, cx| -> Result<()> {
-                let result = task.await;
-                let succeeded = result.is_ok();
-                let status = match &result {
-                    Ok(snapshot) => format!(
-                        "首页插件内容已加载：{}/{} · rev {}",
-                        snapshot.plugin_id, snapshot.page_id, snapshot.revision
-                    ),
-                    Err(error) => format!("首页插件内容加载失败：{error:#}"),
-                };
-                this.update(cx, |this, cx| {
-                    if this.plugin_home_loading.get(&qualified_id).copied() == Some(generation) {
-                        this.plugin_home_loading.remove(&qualified_id);
-                    }
-                    if !succeeded && this.last_key.plugin_ui_revision == generation {
-                        this.plugin_home_failed
-                            .insert(qualified_id.clone(), generation);
-                    }
-                    cx.notify();
-                })?;
-                let _ = parent.update(cx, |app, _cx| {
-                    app.status = status;
-                });
-                Ok(())
-            })
-            .detach();
         }
     }
 }
 
 impl Render for HomePage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_plugin_home_sections(cx);
         let Some(parent) = self.parent.upgrade() else {
             return div().into_any_element();
         };
@@ -1097,9 +1100,11 @@ impl MusicApp {
             online_audio_cache: super::online_audio_cache::OnlineAudioCache::new(),
             pending_quality_resume: None,
             liked_sync_pending: HashSet::new(),
+            online_like_optimistic: HashMap::new(),
             online_like_loaded_accounts: HashSet::new(),
             online_like_loading_accounts: HashSet::new(),
             online_like_session_generation: 0,
+            toast_stack: None,
             online_playlist_cache: HashMap::new(),
             online_playlist_request_generation: 0,
             online_playlist_cache_order: VecDeque::new(),
@@ -1154,6 +1159,7 @@ impl MusicApp {
         self.online_like_session_generation = self.online_like_session_generation.wrapping_add(1);
         self.online_like_loaded_accounts.clear();
         self.online_like_loading_accounts.clear();
+        self.online_like_optimistic.clear();
         self.liked_sync_pending.clear();
         self.has_online_plugins = has_plugins;
         self.online_authenticated = is_auth;
@@ -1199,6 +1205,38 @@ impl MusicApp {
     #[inline]
     pub(crate) fn bump_ui_content_revision(&mut self) {
         self.ui_content_revision = self.ui_content_revision.wrapping_add(1);
+    }
+
+    /// Push one transient, non-blocking message into the reusable toast
+    /// stack. The stack owns stacking, hover expansion and dismissal timing.
+    pub(crate) fn show_toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<SharedString>,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_toast_with_action(kind, title, message, None, cx);
+    }
+
+    pub(crate) fn show_toast_with_action(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<SharedString>,
+        message: impl Into<SharedString>,
+        action: Option<ToastAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let stack = self.toast_stack.clone().unwrap_or_else(|| {
+            let stack = cx.new(|_| ToastStack::new());
+            self.toast_stack = Some(stack.clone());
+            stack
+        });
+        stack.update(cx, |stack, cx| stack.push(kind, title, message, action, cx));
+        // The first toast creates the stack entity, so the root must re-render
+        // to mount it. Later pushes can rely on the child notification alone,
+        // but one cheap root notify keeps the path uniform.
+        cx.notify();
     }
 
     fn ensure_home_page(&mut self, cx: &mut Context<Self>) -> Entity<HomePage> {
@@ -1582,14 +1620,47 @@ impl MusicApp {
         if !self.platform_likes_ready(route) {
             return false;
         }
-        self.config
+        let key = super::favorite_sync::key(route, &source.source_id);
+        if let Some(liked) = self.online_like_optimistic.get(&key) {
+            return *liked;
+        }
+        self.config.online_liked_sources.contains(&key)
+    }
+
+    /// Visible liked source ids for one account, including in-flight optimistic
+    /// writes. Callers rendering a list must use this instead of reading the
+    /// persisted cache directly.
+    pub(crate) fn online_liked_source_ids(
+        &self,
+        route: &crate::plugin::abi::PluginRoute,
+    ) -> HashSet<String> {
+        if !self.platform_likes_ready(route) {
+            return HashSet::new();
+        }
+        let mut ids: HashSet<String> = self
+            .config
             .online_liked_sources
-            .contains(&crate::settings::SavedLikedSource {
-                plugin_id: route.plugin_id.clone(),
-                provider_id: route.provider_id.clone(),
-                account_id: route.account_id.clone(),
-                source_id: source.source_id.clone(),
+            .iter()
+            .filter(|key| {
+                key.plugin_id == route.plugin_id
+                    && key.provider_id == route.provider_id
+                    && key.account_id == route.account_id
             })
+            .map(|key| key.source_id.clone())
+            .collect();
+        for (key, liked) in &self.online_like_optimistic {
+            if key.plugin_id == route.plugin_id
+                && key.provider_id == route.provider_id
+                && key.account_id == route.account_id
+            {
+                if *liked {
+                    ids.insert(key.source_id.clone());
+                } else {
+                    ids.remove(&key.source_id);
+                }
+            }
+        }
+        ids
     }
 
     pub(crate) fn track_liked_state(&self, track: &Track) -> Option<bool> {
@@ -1680,6 +1751,35 @@ impl MusicApp {
         cx.notify();
     }
 
+    /// Paint the requested heart state immediately. This only touches the
+    /// in-memory provider-account cache; nothing is persisted until the exact
+    /// account read-back confirms the write.
+    fn set_online_like_optimistic(
+        &mut self,
+        route: &crate::plugin::abi::PluginRoute,
+        source_id: &str,
+        liked: bool,
+    ) {
+        let key = super::favorite_sync::key(route, source_id);
+        self.online_like_optimistic.insert(key, liked);
+        self.note_online_like_visible_change();
+    }
+
+    fn clear_online_like_optimistic(
+        &mut self,
+        route: &crate::plugin::abi::PluginRoute,
+        source_id: &str,
+    ) {
+        let key = super::favorite_sync::key(route, source_id);
+        self.online_like_optimistic.remove(&key);
+        self.note_online_like_visible_change();
+    }
+
+    fn note_online_like_visible_change(&mut self) {
+        self.online_playlist_view_revision = self.online_playlist_view_revision.wrapping_add(1);
+        self.bump_ui_content_revision();
+    }
+
     /// Online hearts only write to the song's own provider account. The
     /// player's local-file favorites are never changed by this code path.
     pub(crate) fn toggle_online_track_liked(
@@ -1714,15 +1814,28 @@ impl MusicApp {
             return;
         }
         let source = remote.source.clone();
+        let retry_remote = remote.clone();
         let key = super::favorite_sync::key(&route, &source.source_id);
         if !self.liked_sync_pending.insert(key.clone()) {
             self.status = "这首歌的红心写入尚未完成".into();
             cx.notify();
             return;
         }
-        let wanted = !self.is_online_track_liked(&route, &source);
+        let previous_liked = self.is_online_track_liked(&route, &source);
+        let wanted = !previous_liked;
+        // Optimistic UI: fill the heart now. Persistence still waits for the
+        // provider's write and the authoritative account read.
+        self.set_online_like_optimistic(&route, &source.source_id, wanted);
+        self.notify_online_playlist_surface(cx);
+        cx.notify();
+        let rollback_route = route.clone();
+        let rollback_source_id = source.source_id.clone();
         let epoch = self.online_like_session_generation;
-        self.status = "正在向原音乐平台更新红心并核实结果".into();
+        self.status = if wanted {
+            "已标记喜欢，正在向原音乐平台同步…".into()
+        } else {
+            "已取消喜欢，正在向原音乐平台同步…".into()
+        };
         let task = Tokio::spawn_result(cx, async move {
             let frontend =
                 crate::plugin::frontend::global().ok_or_else(|| anyhow!("插件前端未初始化"))?;
@@ -1745,32 +1858,89 @@ impl MusicApp {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
+                app.liked_sync_pending.remove(&key);
                 if epoch != app.online_like_session_generation {
                     return;
                 }
-                app.liked_sync_pending.remove(&key);
                 match result {
-                    Ok((route, wanted, confirmed, Some(tracks))) => {
+                    Ok((route, wanted, true, Some(tracks))) => {
+                        app.clear_online_like_optimistic(&rollback_route, &rollback_source_id);
                         app.accept_verified_online_likes(&route, tracks, cx);
-                        app.status = if confirmed {
-                            if wanted {
-                                "已在原音乐平台收藏，并通过账号读取复查".into()
-                            } else {
-                                "已取消原音乐平台收藏，并通过账号读取复查".into()
-                            }
+                        app.status = if wanted {
+                            "已在原音乐平台收藏，并通过账号读取复查".into()
                         } else {
-                            "平台写入已接受，但再次读取的红心状态不一致；请检查其他设备".into()
+                            "已取消原音乐平台收藏，并通过账号读取复查".into()
                         };
                     }
+                    Ok((route, _, false, Some(tracks))) => {
+                        // The provider accepted the write but the account read
+                        // disagrees. The read is authoritative for the visible
+                        // state; keep the optimistic frame only until it lands.
+                        app.clear_online_like_optimistic(&rollback_route, &rollback_source_id);
+                        app.accept_verified_online_likes(&route, tracks, cx);
+                        app.show_toast(
+                            ToastKind::Info,
+                            "红心状态未确认",
+                            "已按账号读取结果同步",
+                            cx,
+                        );
+                        app.status =
+                            "平台写入已接受，但再次读取的红心状态不一致；已按读取结果同步".into();
+                    }
                     Ok((_, _, false, None)) => {
-                        app.status = "原音乐平台拒绝红心写入；收藏状态未更改".into();
+                        app.clear_online_like_optimistic(&rollback_route, &rollback_source_id);
+                        let parent = cx.entity().downgrade();
+                        let retry_route = rollback_route.clone();
+                        let retry_remote = retry_remote.clone();
+                        let action = ToastAction {
+                            label: "重试".into(),
+                            handler: std::rc::Rc::new(move |_, cx| {
+                                let _ = parent.update(cx, |app, cx| {
+                                    app.toggle_online_track_liked(
+                                        retry_route.clone(),
+                                        retry_remote.clone(),
+                                        cx,
+                                    );
+                                });
+                            }),
+                        };
+                        app.show_toast_with_action(
+                            ToastKind::Error,
+                            "平台未接受红心写入",
+                            "已恢复原状态",
+                            Some(action),
+                            cx,
+                        );
+                        app.status = "原音乐平台拒绝红心写入；已恢复原状态".into();
                     }
                     Err(error) => {
                         // The provider may have applied the write before a
-                        // timeout. Keep previous verified state and allow the
-                        // user to refresh instead of inventing a success.
-                        app.online_like_loaded_accounts.remove(&scope);
-                        app.status = format!("平台红心写入或复查失败，状态待确认：{error:#}");
+                        // timeout. Hide the uncertain result again instead of
+                        // inventing success; the next account read reconciles.
+                        app.clear_online_like_optimistic(&rollback_route, &rollback_source_id);
+                        let parent = cx.entity().downgrade();
+                        let retry_route = rollback_route.clone();
+                        let retry_remote = retry_remote.clone();
+                        let action = ToastAction {
+                            label: "重试".into(),
+                            handler: std::rc::Rc::new(move |_, cx| {
+                                let _ = parent.update(cx, |app, cx| {
+                                    app.toggle_online_track_liked(
+                                        retry_route.clone(),
+                                        retry_remote.clone(),
+                                        cx,
+                                    );
+                                });
+                            }),
+                        };
+                        app.show_toast_with_action(
+                            ToastKind::Error,
+                            "红心写入失败",
+                            "已恢复原状态",
+                            Some(action),
+                            cx,
+                        );
+                        app.status = format!("平台红心写入或复查失败：{error:#}");
                     }
                     _ => unreachable!(),
                 }
@@ -2503,7 +2673,37 @@ impl MusicApp {
             }
         }
 
+        if !self.can_next() {
+            self.stop(cx);
+            return;
+        }
         self.next(cx);
+    }
+
+    fn active_queue_position(&self) -> (Option<usize>, usize) {
+        if let Some(queue) = self.online_playlist_queue.as_ref()
+            && !queue.tracks.is_empty()
+        {
+            let current = (queue.current_index < queue.tracks.len()).then_some(queue.current_index);
+            return (current, queue.tracks.len());
+        }
+        let queue = &self.config.queue;
+        let current = self
+            .config
+            .current_track
+            .and_then(|track| queue.iter().position(|id| *id == track));
+        (current, queue.len())
+    }
+
+    pub(crate) fn can_next(&self) -> bool {
+        let (current, len) = self.active_queue_position();
+        next_queue_index(current, len, self.config.repeat).is_some()
+    }
+
+    pub(crate) fn can_previous(&self) -> bool {
+        let (current, len) = self.active_queue_position();
+        previous_queue_index(current, len, self.config.repeat).is_some()
+            || (self.snapshot.position_ms >= 3_000 && current.is_some())
     }
 
     pub(crate) fn next(&mut self, cx: &mut Context<Self>) {
@@ -2517,12 +2717,11 @@ impl MusicApp {
                     .online_playlist_queue
                     .as_mut()
                     .expect("online playlist queue checked above");
-                let next_idx = match self.config.repeat {
-                    RepeatMode::One => Some(queue.current_index),
-                    RepeatMode::All => Some((queue.current_index + 1) % queue.tracks.len()),
-                    RepeatMode::Off => (queue.current_index + 1 < queue.tracks.len())
-                        .then_some(queue.current_index + 1),
-                };
+                let next_idx = next_queue_index(
+                    Some(queue.current_index),
+                    queue.tracks.len(),
+                    self.config.repeat,
+                );
                 next_idx.map(|next_idx| {
                     queue.current_index = next_idx;
                     (queue.route.clone(), queue.tracks[next_idx].clone())
@@ -2531,9 +2730,9 @@ impl MusicApp {
 
             if let Some((route, next_track)) = next {
                 self.play_online_remote_track(route, next_track, cx);
-            } else {
-                self.stop(cx);
             }
+            // End of queue with repeat off: the user's Next command is a
+            // no-op (the button is disabled), not an implicit stop.
             return;
         }
 
@@ -2548,21 +2747,9 @@ impl MusicApp {
             .current_track
             .and_then(|curr| queue.iter().position(|id| *id == curr));
 
-        let next_idx = match (curr_idx, self.config.repeat) {
-            (Some(pos), RepeatMode::One) => Some(pos),
-            (Some(pos), RepeatMode::All) => Some((pos + 1) % queue.len()),
-            (Some(pos), RepeatMode::Off) => {
-                if pos + 1 < queue.len() {
-                    Some(pos + 1)
-                } else {
-                    None
-                }
-            }
-            (None, _) => Some(0),
-        };
+        let next_idx = next_queue_index(curr_idx, queue.len(), self.config.repeat);
 
         let Some(target_idx) = next_idx else {
-            self.stop(cx);
             return;
         };
 
@@ -2583,26 +2770,18 @@ impl MusicApp {
     pub(crate) fn previous(&mut self, cx: &mut Context<Self>) {
         if let Some(queue) = &mut self.online_playlist_queue {
             if !queue.tracks.is_empty() {
-                if self.snapshot.position_ms >= 3_000 {
-                    self.seek_to_ms(0, cx);
+                let prev_idx = previous_queue_index(
+                    Some(queue.current_index),
+                    queue.tracks.len(),
+                    self.config.repeat,
+                );
+                let Some(prev_idx) = prev_idx else {
+                    // No earlier queue entry: the first-track behaviour is a
+                    // restart only after the usual 3-second threshold.
+                    if self.snapshot.position_ms >= 3_000 {
+                        self.seek_to_ms(0, cx);
+                    }
                     return;
-                }
-                let prev_idx = match self.config.repeat {
-                    RepeatMode::One => queue.current_index,
-                    RepeatMode::All => {
-                        if queue.current_index > 0 {
-                            queue.current_index - 1
-                        } else {
-                            queue.tracks.len().saturating_sub(1)
-                        }
-                    }
-                    RepeatMode::Off => {
-                        if queue.current_index > 0 {
-                            queue.current_index - 1
-                        } else {
-                            0
-                        }
-                    }
                 };
                 queue.current_index = prev_idx;
                 let prev_track = queue.tracks[prev_idx].clone();
@@ -2615,11 +2794,9 @@ impl MusicApp {
         self.ensure_queue();
         let queue = self.config.queue.clone();
         if queue.is_empty() {
-            return;
-        }
-
-        if self.snapshot.position_ms >= 3_000 {
-            self.seek_to_ms(0, cx);
+            if self.snapshot.position_ms >= 3_000 && self.snapshot.current_track.is_some() {
+                self.seek_to_ms(0, cx);
+            }
             return;
         }
 
@@ -2628,26 +2805,12 @@ impl MusicApp {
             .current_track
             .and_then(|curr| queue.iter().position(|id| *id == curr));
 
-        let prev_idx = match (curr_idx, self.config.repeat) {
-            (Some(pos), RepeatMode::One) => Some(pos),
-            (Some(pos), RepeatMode::All) => {
-                if pos > 0 {
-                    Some(pos - 1)
-                } else {
-                    Some(queue.len().saturating_sub(1))
-                }
-            }
-            (Some(pos), RepeatMode::Off) => {
-                if pos > 0 {
-                    Some(pos - 1)
-                } else {
-                    Some(0)
-                }
-            }
-            (None, _) => Some(0),
-        };
+        let prev_idx = previous_queue_index(curr_idx, queue.len(), self.config.repeat);
 
         let Some(target_idx) = prev_idx else {
+            if self.snapshot.position_ms >= 3_000 {
+                self.seek_to_ms(0, cx);
+            }
             return;
         };
 
@@ -4339,6 +4502,24 @@ impl MusicApp {
         cx: &mut Context<Self>,
     ) {
         self.play_online_playlist_track_shared(route, playlist_title, tracks.into(), index, cx);
+    }
+
+    /// Play a row from the online search result list with the result list as
+    /// the playback queue. Without this, a search result started as a lone
+    /// track and Next/Previous had no surrounding context to advance into.
+    pub(crate) fn play_online_search_result(
+        &mut self,
+        index: usize,
+        route: crate::plugin::abi::PluginRoute,
+        track: crate::plugin::abi::RemoteTrack,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tracks) = online_search_queue_tracks(&self.online_search_results, &route) {
+            let index = index.min(tracks.len().saturating_sub(1));
+            self.play_online_playlist_track_shared(route, "在线搜索".into(), tracks, index, cx);
+        } else {
+            self.play_online_remote_track(route, track, cx);
+        }
     }
 
     pub(crate) fn play_online_playlist_track_shared(
@@ -6511,6 +6692,14 @@ impl Render for MusicApp {
             .child(base_shell)
             .children(stage_drawer)
             .children(global_modal)
+            .children(self.toast_stack.as_ref().map(|stack| {
+                div()
+                    .absolute()
+                    .right(px(24.0))
+                    .bottom(px(92.0))
+                    .child(AnyView::from(stack.clone()))
+                    .into_any_element()
+            }))
     }
 }
 
@@ -6520,21 +6709,6 @@ fn sidebar(
     cx: &mut Context<MusicApp>,
 ) -> impl IntoElement {
     let track_count = app.tracks.len();
-    let active_plugin_route = super::plugin_navigation::current(cx).ok().flatten();
-    let sidebar_routes = super::plugin_navigation::sidebar_routes().unwrap_or_default();
-    let has_sidebar_routes = !sidebar_routes.is_empty();
-    let mut plugin_section = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(sidebar_section_header("插件"));
-    for target in sidebar_routes {
-        let active = active_plugin_route
-            .as_ref()
-            .is_some_and(|current| current.pathname == target.pathname);
-        plugin_section =
-            plugin_section.child(super::plugin_navigation::sidebar_entry(target, active, cx));
-    }
 
     let (my_section, created_section, collected_section, music_library_section) = if app
         .has_online_plugins
@@ -6903,7 +7077,6 @@ fn sidebar(
                 .children(created_section)
                 .children(collected_section)
                 .children(music_library_section)
-                .children(has_sidebar_routes.then_some(plugin_section))
                 .child(
                     div()
                         .flex()
@@ -6913,8 +7086,7 @@ fn sidebar(
                         .child(sidebar_item(
                             "插件中心",
                             icon!(plug),
-                            active_plugin_route.is_none()
-                                && app.page == AppPage::Settings
+                            app.page == AppPage::Settings
                                 && settings_page::workspace()
                                     == settings_page::SettingsWorkspace::Plugins,
                             cx.listener(|this, _, _, cx| {
@@ -6929,8 +7101,7 @@ fn sidebar(
                             sidebar_item(
                                 "音乐服务",
                                 icon!(cloud),
-                                active_plugin_route.is_none()
-                                    && app.page == AppPage::Settings
+                                app.page == AppPage::Settings
                                     && (settings_page::workspace()
                                         == settings_page::SettingsWorkspace::Authentication
                                         || settings_page::workspace()
@@ -6947,8 +7118,7 @@ fn sidebar(
                         .child(sidebar_item(
                             "偏好设置",
                             icon!(settings),
-                            active_plugin_route.is_none()
-                                && app.page == AppPage::Settings
+                            app.page == AppPage::Settings
                                 && settings_page::workspace()
                                     == settings_page::SettingsWorkspace::Preferences,
                             cx.listener(|this, _, _, cx| {
@@ -7827,5 +7997,79 @@ mod artwork_memory_tests {
         assert!(!map.contains_key("k0"));
         assert!(map.contains_key("k7"));
         assert_eq!(order.len(), 4);
+    }
+}
+#[cfg(test)]
+mod transport_queue_tests {
+    use super::*;
+
+    fn test_route(plugin: &str, account: &str) -> crate::plugin::abi::PluginRoute {
+        crate::plugin::abi::PluginRoute {
+            plugin_id: plugin.into(),
+            provider_id: "netease".into(),
+            account_id: account.into(),
+            priority: 0,
+            is_default: true,
+        }
+    }
+
+    fn test_remote(id: &str) -> crate::plugin::abi::RemoteTrack {
+        crate::plugin::abi::RemoteTrack {
+            source: crate::plugin::abi::SourceTrackRef {
+                provider_id: "netease".into(),
+                source_id: id.into(),
+            },
+            title: format!("track-{id}"),
+            artists: vec!["artist".into()],
+            album: String::new(),
+            duration_ms: Some(180_000),
+            isrc: None,
+            cover_url: None,
+            playable: true,
+            explicit: false,
+        }
+    }
+
+    #[test]
+    fn next_queue_index_respects_repeat_and_queue_boundaries() {
+        assert_eq!(next_queue_index(Some(0), 1, RepeatMode::Off), None);
+        assert_eq!(next_queue_index(Some(0), 1, RepeatMode::All), Some(0));
+        assert_eq!(next_queue_index(Some(0), 1, RepeatMode::One), Some(0));
+        assert_eq!(next_queue_index(Some(2), 3, RepeatMode::Off), None);
+        assert_eq!(next_queue_index(Some(2), 3, RepeatMode::All), Some(0));
+        assert_eq!(next_queue_index(Some(1), 3, RepeatMode::Off), Some(2));
+        assert_eq!(next_queue_index(None, 3, RepeatMode::Off), Some(0));
+        assert_eq!(next_queue_index(None, 0, RepeatMode::All), None);
+    }
+
+    #[test]
+    fn previous_queue_index_switches_track_before_restarting() {
+        assert_eq!(previous_queue_index(Some(2), 3, RepeatMode::Off), Some(1));
+        assert_eq!(previous_queue_index(Some(0), 3, RepeatMode::Off), None);
+        assert_eq!(previous_queue_index(Some(0), 3, RepeatMode::All), Some(2));
+        assert_eq!(previous_queue_index(Some(0), 1, RepeatMode::All), Some(0));
+        assert_eq!(previous_queue_index(Some(0), 1, RepeatMode::Off), None);
+        assert_eq!(previous_queue_index(None, 2, RepeatMode::Off), Some(0));
+        assert_eq!(previous_queue_index(None, 0, RepeatMode::Off), None);
+    }
+
+    #[test]
+    fn search_results_form_a_queue_only_for_one_same_route() {
+        let route = test_route("io.yinqidao.netease", "account-a");
+        let multi = vec![
+            (route.clone(), test_remote("1")),
+            (route.clone(), test_remote("2")),
+            (route.clone(), test_remote("3")),
+        ];
+        let queue = online_search_queue_tracks(&multi, &route).expect("same-route queue");
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue[2].title, "track-3");
+
+        assert!(online_search_queue_tracks(&multi[..1], &route).is_none());
+
+        let mut mixed = multi;
+        mixed[1].0 = test_route("io.yinqidao.qqmusic", "account-b");
+        assert!(online_search_queue_tracks(&mixed, &route).is_none());
+        assert!(online_search_queue_tracks(&mixed, &mixed[1].0).is_none());
     }
 }

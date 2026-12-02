@@ -9,7 +9,6 @@
 //!   Wasmtime adapter. Generated Wasmtime binding types must not escape this module.
 //! - `accounts` exposes non-Secret Provider/account/session/permission snapshots for application UI.
 //! - `auth` extends the application frontend with bounded Host-owned authentication form submission.
-//! - `assets` owns Host-authorized static plugin image loading/normalization and its bounded cache.
 //! - `client` is the semantic port implemented by the Component runtime.
 //! - `frontend` is the only ordinary application-facing execution façade.
 //! - `logout` extends that façade with bounded whole-plugin account shutdown and Host Secret revocation.
@@ -31,13 +30,8 @@
 //!   mutations and user-profile validation without exposing provider-specific protocol details.
 //! - `management` is the narrow application/UI management façade; UI must not import Host or
 //!   Component internals directly.
-//! - `extensions` exposes validated command/home/theme DTOs without leaking UI registry internals or
-//!   plugin package paths into GPUI.
-//! - `commands` owns Host-authorized command invocation and context minimization.
-//! - `runtime_ports` coordinates Provider/UI adapter replacement so readers never observe a
+//! - `runtime_ports` coordinates Provider adapter replacement so readers never observe a
 //!   half-swapped Component runtime.
-//! - `ui` owns validated plugin-level route/page/command/theme contribution models and registries;
-//!   it must not depend on GPUI or Wasmtime.
 //! - `online` may consume `frontend` plus selected `abi` values, never Host/Component internals.
 //! - No path in this subsystem may be invoked from the realtime audio callback.
 //!
@@ -52,18 +46,12 @@ use anyhow::Result;
 pub(crate) mod abi;
 #[path = "application/accounts.rs"]
 pub(crate) mod accounts;
-#[path = "application/assets.rs"]
-pub(crate) mod assets;
 #[path = "application/auth.rs"]
 pub(crate) mod auth;
 #[path = "runtime/client.rs"]
 pub(crate) mod client;
 #[path = "application/cloud_library.rs"]
 pub(crate) mod cloud_library;
-#[path = "application/commands.rs"]
-pub(crate) mod commands;
-#[path = "application/extensions.rs"]
-pub(crate) mod extensions;
 #[path = "application/frontend.rs"]
 pub(crate) mod frontend;
 #[path = "application/logout.rs"]
@@ -90,7 +78,6 @@ pub(crate) mod streaming;
 pub(crate) mod component;
 pub(crate) mod host;
 pub(crate) mod routing;
-pub(crate) mod ui;
 
 /// Initialize the complete plugin control plane.
 pub(crate) fn initialize(base_dir: &Path) -> Result<()> {
@@ -132,27 +119,12 @@ pub(crate) fn initialize(base_dir: &Path) -> Result<()> {
     let gc = component::gc::initialize(components.cache_root().to_path_buf(), gc_policy.clone())?;
     let initial_gc = gc.sweep_once()?;
 
-    let ui_registry = ui::registry::initialize();
-
     let catalog = match plugin_host.read() {
         Ok(host) => Some(host.catalog().clone()),
         Err(error) => {
             tracing::error!(%error, "读取插件目录用于权限初始化失败");
             None
         }
-    };
-
-    let ui_sync = match (catalog.as_ref(), ui_registry.write()) {
-        (Some(catalog), Ok(mut registry)) => Some(ui::catalog::sync_from_catalog_filtered(
-            catalog,
-            &mut registry,
-            |plugin_id| package_manager.is_enabled(plugin_id),
-        )),
-        (Some(_), Err(error)) => {
-            tracing::error!(%error, "插件 UI contribution registry 锁已损坏");
-            None
-        }
-        (None, _) => None,
     };
 
     let permissions = catalog
@@ -167,7 +139,6 @@ pub(crate) fn initialize(base_dir: &Path) -> Result<()> {
         _ => None,
     };
     let clients = client::initialize();
-    let ui_clients = ui::client::initialize();
     let frontend = runtime.as_ref().map(|runtime| {
         frontend::initialize(
             plugin_host.clone(),
@@ -233,46 +204,12 @@ pub(crate) fn initialize(base_dir: &Path) -> Result<()> {
             installed_plugins = runtime.catalog().plugins().len(),
             provider_frontend_ready = frontend.is_some(),
             provider_client_ready = clients.is_ready().unwrap_or(false),
-            ui_client_ready = ui_clients.is_ready().unwrap_or(false),
             secret_backend,
             secret_persistent = secret_protection.is_persistent(),
             "插件 Host service runtime 已初始化"
         );
     } else {
         tracing::warn!("插件 Host service runtime 未初始化，Catalog 或权限状态不可用");
-    }
-
-    if let Some(report) = ui_sync.as_ref() {
-        tracing::info!(
-            registered_plugins = report.registered_plugins,
-            skipped_disabled_plugins = report.skipped_disabled_plugins,
-            routes = report.routes,
-            pages = report.pages,
-            commands = report.commands,
-            home_sections = report.home_sections,
-            themes = report.themes,
-            failures = report.failures.len(),
-            "插件静态 UI contributions 已从 plugin.toml 注册"
-        );
-        for failure in &report.failures {
-            tracing::warn!(
-                plugin_id = %failure.plugin_id,
-                error = %failure.error,
-                "插件 UI contribution 加载失败"
-            );
-        }
-    }
-
-    match ui_registry.read() {
-        Ok(registry) => tracing::info!(
-            routes = registry.routes().count(),
-            pages = registry.pages().count(),
-            commands = registry.commands().count(),
-            home_sections = registry.home_sections().count(),
-            themes = registry.themes().count(),
-            "插件 UI contribution registry 已初始化"
-        ),
-        Err(error) => tracing::error!(%error, "插件 UI contribution registry 锁已损坏"),
     }
 
     match plugin_host.read() {

@@ -13,17 +13,15 @@ use crate::{
     ui::image_cache,
 };
 
-#[path = "plugin/context_menu.rs"]
-mod plugin_context_menu;
 #[path = "plugin/provider_playlists.rs"]
 mod provider_playlists;
 
 use super::{
     queue_cover,
     shell::{MusicApp, app_listener},
-    theme::{dark, 
-        self, ACCENT_RED, BORDER_CARD, BORDER_HAIRLINE, TEXT_PRIMARY, TEXT_SECONDARY,
-        TEXT_TERTIARY, elegant_gradient_for, format_time, press_transition, themed_icon,
+    theme::{
+        self, ACCENT_RED, BORDER_CARD, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, dark,
+        elegant_gradient_for, format_time, press_transition, themed_icon,
     },
 };
 
@@ -82,7 +80,6 @@ pub(super) fn render<V: 'static>(
                     .overflow_hidden()
                     .child(content),
             )
-            .children(plugin_context_menu::render(view))
             .into_any_element()
     } else {
         div()
@@ -96,7 +93,6 @@ pub(super) fn render<V: 'static>(
             .gap_6()
             .child(header(app, view))
             .child(content)
-            .children(plugin_context_menu::render(view))
             .into_any_element()
     }
 }
@@ -431,8 +427,6 @@ fn track_table_header(title_label: &'static str, artist_label: &'static str) -> 
         .items_center()
         .px_4()
         .py_2()
-        .border_b_1()
-        .border_color(BORDER_HAIRLINE)
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(TEXT_TERTIARY)
@@ -566,15 +560,13 @@ fn online_search_row<V: 'static>(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(themed_icon(
-                    icon!(heart),
-                    14.0,
-                    if is_liked {
-                        ACCENT_RED.into()
-                    } else {
-                        TEXT_TERTIARY.into()
-                    },
-                ))
+                .child(if is_liked {
+                    lucide_gpui::filled_icon(icon!(heart), 14.0, ACCENT_RED.into())
+                        .into_any_element()
+                } else {
+                    themed_icon(icon!(heart), 14.0, TEXT_TERTIARY.into())
+                        .into_any_element()
+                })
                 .when(can_like, |element| {
                     element.cursor_pointer()
                         .hover(|style| style.bg(theme::bg_hover()))
@@ -610,7 +602,12 @@ fn online_search_row<V: 'static>(
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             app_listener(view, move |this, _, _, cx| {
-                                this.play_online_remote_track(route.clone(), remote_track.clone(), cx);
+                                this.play_online_search_result(
+                                    index.saturating_sub(1),
+                                    route.clone(),
+                                    remote_track.clone(),
+                                    cx,
+                                );
                             }),
                         ),
                 ),
@@ -618,7 +615,12 @@ fn online_search_row<V: 'static>(
         .on_mouse_down(
             gpui::MouseButton::Left,
             app_listener(view, move |this, _, _, cx| {
-                this.play_online_remote_track(route_clone.clone(), play_track.clone(), cx);
+                this.play_online_search_result(
+                    index.saturating_sub(1),
+                    route_clone.clone(),
+                    play_track.clone(),
+                    cx,
+                );
             }),
         )
 }
@@ -1136,8 +1138,6 @@ fn song_table_row(
     let view_add = view.clone();
     let view_like = view.clone();
     let view_play = view.clone();
-    let view_context = view.clone();
-    let track_context = track.clone();
 
     div()
         .id(SharedString::from(format!("library-track-{track_id}")))
@@ -1237,15 +1237,13 @@ fn song_table_row(
                         theme::transparent()
                     })
                     .hover(|style| style.bg(theme::bg_hover()))
-                    .child(themed_icon(
-                        icon!(heart),
-                        14.0,
-                        if is_liked {
-                            ACCENT_RED.into()
-                        } else {
-                            TEXT_TERTIARY.into()
-                        },
-                    ))
+                    .child(if is_liked {
+                        lucide_gpui::filled_icon(icon!(heart), 14.0, ACCENT_RED.into())
+                            .into_any_element()
+                    } else {
+                        themed_icon(icon!(heart), 14.0, TEXT_TERTIARY.into())
+                            .into_any_element()
+                    })
                     .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
                         cx.stop_propagation();
                         let _ = view_like.update(cx, |this, cx| {
@@ -1275,15 +1273,6 @@ fn song_table_row(
                     }),
             ),
         )
-        .on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
-            cx.stop_propagation();
-            let position = event.position;
-            let viewport = window.viewport_size();
-            let track = track_context.clone();
-            let _ = view_context.update(cx, |this, app_cx| {
-                plugin_context_menu::open_track(this, &track, position, viewport, app_cx);
-            });
-        })
         // Double-click plays, matching the queue/online rows and desktop music app conventions;
         // single-click no longer risks accidental playback while scrolling.
         .on_mouse_down(gpui::MouseButton::Left, move |event, _, cx| {
@@ -1676,7 +1665,7 @@ fn queue_view(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
         .flex_col()
         .gap_4()
         .overflow_hidden()
-        .child(local_playlists_section(playlists, view))
+        .child(local_playlists_section(playlists))
         .child(provider_playlists::render(view))
         .child(
             div()
@@ -1812,10 +1801,7 @@ pub(super) fn queue_drawer_items(
     }
 }
 
-fn local_playlists_section(
-    playlists: Arc<[LocalPlaylistSummary]>,
-    view: &WeakEntity<MusicApp>,
-) -> gpui::AnyElement {
+fn local_playlists_section(playlists: Arc<[LocalPlaylistSummary]>) -> gpui::AnyElement {
     if playlists.is_empty() {
         return div()
             .flex_none()
@@ -1849,7 +1835,7 @@ fn local_playlists_section(
                         div()
                             .text_xs()
                             .text_color(TEXT_TERTIARY)
-                            .child("当前数据库中没有播放列表；待播队列不会被当作 PlaylistContext"),
+                            .child("当前数据库中没有播放列表"),
                     ),
             )
             .into_any_element();
@@ -1859,7 +1845,6 @@ fn local_playlists_section(
     let visible_rows = playlists.len().min(3) as f32;
     let list_height = (visible_rows * row_height).max(row_height);
     let rows = playlists.clone();
-    let view_rows = view.clone();
 
     div()
         .flex_none()
@@ -1883,7 +1868,7 @@ fn local_playlists_section(
                     div()
                         .text_xs()
                         .text_color(TEXT_TERTIARY)
-                        .child("右键打开插件 PlaylistContext"),
+                        .child("本地数据库"),
                 ),
         )
         .child(
@@ -1898,7 +1883,7 @@ fn local_playlists_section(
                             let mut items = Vec::with_capacity(range.end - range.start);
                             for index in range {
                                 if let Some(playlist) = rows.get(index) {
-                                    items.push(local_playlist_row(playlist, &view_rows));
+                                    items.push(local_playlist_row(playlist));
                                 }
                             }
                             items
@@ -1910,13 +1895,9 @@ fn local_playlists_section(
         .into_any_element()
 }
 
-fn local_playlist_row(
-    playlist: &LocalPlaylistSummary,
-    view: &WeakEntity<MusicApp>,
-) -> gpui::AnyElement {
+fn local_playlist_row(playlist: &LocalPlaylistSummary) -> gpui::AnyElement {
     let playlist = playlist.clone();
     let playlist_id = playlist.id;
-    let view_context = view.clone();
 
     div()
         .id(SharedString::from(format!("local-playlist-{playlist_id}")))
@@ -1969,27 +1950,6 @@ fn local_playlist_row(
                         ),
                 ),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(TEXT_TERTIARY)
-                .child("PlaylistContext"),
-        )
-        .on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
-            cx.stop_propagation();
-            let position = event.position;
-            let viewport = window.viewport_size();
-            let playlist = playlist.clone();
-            let _ = view_context.update(cx, |this, app_cx| {
-                plugin_context_menu::open_playlist(
-                    this,
-                    &playlist,
-                    position,
-                    viewport,
-                    app_cx,
-                );
-            });
-        })
         .into_any_element()
 }
 

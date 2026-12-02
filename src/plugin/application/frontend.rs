@@ -1,6 +1,7 @@
 use std::{
     fmt::Write as _,
     sync::{Arc, OnceLock, RwLock},
+    time::Duration,
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -25,6 +26,8 @@ use super::{
     routing::gate::{GatedRoutePlan, plan_routes},
 };
 
+const STREAM_ROUTE_HEDGE_DELAY: Duration = Duration::from_millis(120);
+const MAX_STREAM_ROUTE_RACES: usize = 3;
 const MAX_PLUGIN_LYRIC_LINES: usize = 10_000;
 const MAX_PLUGIN_LYRIC_WORDS_PER_LINE: usize = 4_096;
 const MAX_PLUGIN_LYRIC_INPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -209,20 +212,19 @@ impl PluginServiceFrontend {
     pub async fn restore_pending_account(&self, key: &PluginAccountKey) -> Result<bool> {
         self.validate_auth_provider(&key.plugin_id, &key.provider_id)?;
         let client = self.require_client()?;
-        let accounts = self
-            .runtime
-            .execute_guest_call(
-                PluginCallKey::provider(&key.plugin_id, &key.provider_id),
-                client.accounts(&key.plugin_id, &key.provider_id),
-            )
+        // The persisted account index only proves that metadata exists. Ask the
+        // provider to validate the actual cookie/session before re-enabling
+        // routing; otherwise a stale NetEase cookie is restored as
+        // Authenticated and later surfaces as a copyright/VIP failure.
+        let valid = client
+            .validate_account(&key.plugin_id, &key.provider_id, &key.account_id)
             .await?;
-        validate_provider_accounts(&accounts, &key.provider_id)?;
 
-        if let Some(account) = accounts
-            .into_iter()
-            .find(|account| account.account_id == key.account_id)
-        {
-            self.accept_authenticated_account(&key.plugin_id, &key.provider_id, account)?;
+        if valid {
+            self.sessions
+                .write()
+                .map_err(|error| anyhow!("插件会话状态锁已损坏: {error}"))?
+                .mark_validated(&self.host, key)?;
             return Ok(true);
         }
 
@@ -308,12 +310,47 @@ impl PluginServiceFrontend {
             }
 
             for account in accounts {
-                if let Err(error) =
-                    self.accept_authenticated_account(plugin_id, &provider_id, account)
+                // Never revive a persisted account on metadata alone. A stale
+                // provider cookie must stay Expired so service routing does not
+                // send playback through an unauthenticated session.
+                match client
+                    .validate_account(plugin_id, &provider_id, &account.account_id)
+                    .await
                 {
-                    tracing::warn!(%error, plugin_id, provider_id = %provider_id, "自愈恢复插件账号失败");
-                } else {
-                    restored_count += 1;
+                    Ok(true) => {
+                        if let Err(error) =
+                            self.accept_authenticated_account(plugin_id, &provider_id, account)
+                        {
+                            tracing::warn!(%error, plugin_id, provider_id = %provider_id, "自愈恢复插件账号失败");
+                        } else {
+                            restored_count += 1;
+                        }
+                    }
+                    Ok(false) => {
+                        let key = PluginAccountKey::new(
+                            plugin_id,
+                            provider_id.clone(),
+                            account.account_id.clone(),
+                        );
+                        if let Ok(mut sessions) = self.sessions.write() {
+                            let _ = sessions.mark_validation_failed(&self.host, &key);
+                        }
+                        tracing::warn!(
+                            plugin_id,
+                            provider_id = %provider_id,
+                            account_id = %account.account_id,
+                            "插件已存账号会话校验失败，保持 Expired"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            plugin_id,
+                            provider_id = %provider_id,
+                            account_id = %account.account_id,
+                            "插件已存账号会话校验请求失败，账号保持待验证"
+                        );
+                    }
                 }
             }
         }
@@ -617,6 +654,62 @@ impl PluginServiceFrontend {
         })
     }
 
+    fn accept_stream_descriptor(
+        &self,
+        route: &PluginRoute,
+        result: Result<StreamDescriptor>,
+        failures: &mut Vec<PluginCallFailure>,
+    ) -> Option<StreamDescriptor> {
+        match result {
+            Ok(descriptor) => {
+                if let Err(error) = validate_stream_descriptor(&descriptor) {
+                    failures.push(PluginCallFailure {
+                        route: route.clone(),
+                        error: format!("Stream descriptor 非法: {error:#}"),
+                    });
+                    return None;
+                }
+                if descriptor
+                    .expires_at_ms
+                    .is_some_and(|expires_at_ms| expires_at_ms <= self.runtime.now_ms())
+                {
+                    failures.push(PluginCallFailure {
+                        route: route.clone(),
+                        error: "插件 stream descriptor 已过期".into(),
+                    });
+                    return None;
+                }
+                Some(descriptor)
+            }
+            Err(error) => {
+                failures.push(PluginCallFailure {
+                    route: route.clone(),
+                    error: format!("{error:#}"),
+                });
+                None
+            }
+        }
+    }
+
+    fn accepted_stream_race_joined(
+        &self,
+        joined: Option<
+            std::result::Result<(PluginRoute, Result<StreamDescriptor>), tokio::task::JoinError>,
+        >,
+        failures: &mut Vec<PluginCallFailure>,
+    ) -> Option<(PluginRoute, StreamDescriptor)> {
+        match joined {
+            Some(Ok((route, result))) => self
+                .accept_stream_descriptor(&route, result, failures)
+                .map(|descriptor| (route, descriptor)),
+            Some(Err(error)) => {
+                tracing::warn!(%error, "插件音频路由竞速任务异常退出");
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Resolve a remote playback descriptor on the ordinary async control path. The descriptor is
     /// only metadata; Host playback/download code remains responsible for network I/O, buffering,
     /// decoding, seeking and realtime delivery, so the audio callback never invokes plugin code.
@@ -633,33 +726,23 @@ impl PluginServiceFrontend {
         };
 
         let mut failures = Vec::new();
-        for route in &plan.eligible_routes {
-            let key = PluginCallKey::provider(&route.plugin_id, &route.provider_id);
-            let call = client.stream(
-                &route.plugin_id,
-                &route.provider_id,
-                &route.account_id,
-                request,
-            );
-            match self.runtime.execute_guest_call(key, call).await {
-                Ok(descriptor) => {
-                    if let Err(error) = validate_stream_descriptor(&descriptor) {
-                        failures.push(PluginCallFailure {
-                            route: route.clone(),
-                            error: format!("Stream descriptor 非法: {error:#}"),
-                        });
-                        continue;
-                    }
-                    if descriptor
-                        .expires_at_ms
-                        .is_some_and(|expires_at_ms| expires_at_ms <= self.runtime.now_ms())
-                    {
-                        failures.push(PluginCallFailure {
-                            route: route.clone(),
-                            error: "插件 stream descriptor 已过期".into(),
-                        });
-                        continue;
-                    }
+        let race_limit = stream_route_race_limit(
+            plan.eligible_routes.len(),
+            self.runtime.max_concurrent_calls_per_route(),
+        );
+        if race_limit <= 1 {
+            for route in &plan.eligible_routes {
+                let key = PluginCallKey::provider(&route.plugin_id, &route.provider_id);
+                let call = client.stream(
+                    &route.plugin_id,
+                    &route.provider_id,
+                    &route.account_id,
+                    request,
+                );
+                let result = self.runtime.execute_guest_call(key, call).await;
+                if let Some(descriptor) =
+                    self.accept_stream_descriptor(route, result, &mut failures)
+                {
                     return Ok(PluginSingleResult {
                         value: Some(descriptor),
                         route: Some(route.clone()),
@@ -668,10 +751,74 @@ impl PluginServiceFrontend {
                         client_ready: true,
                     });
                 }
-                Err(error) => failures.push(PluginCallFailure {
-                    route: route.clone(),
-                    error: format!("{error:#}"),
-                }),
+            }
+            return Ok(PluginSingleResult {
+                value: None,
+                route: None,
+                plan,
+                failures,
+                client_ready: true,
+            });
+        }
+
+        // Hedged route race. Start the preferred route immediately, then launch
+        // the next eligible route when the current wave has not produced a
+        // descriptor after a short delay. The first valid descriptor wins and
+        // dropping the JoinSet aborts every loser. When the runtime serializes
+        // route calls, the sequential branch above remains the entire policy.
+        let routes = plan.eligible_routes.clone();
+        let runtime = Arc::clone(&self.runtime);
+        let mut set: tokio::task::JoinSet<(PluginRoute, Result<StreamDescriptor>)> =
+            tokio::task::JoinSet::new();
+        let mut next_route = 0;
+        while !set.is_empty() || next_route < routes.len() {
+            if set.is_empty() {
+                if next_route >= routes.len() {
+                    break;
+                }
+                let route = routes[next_route].clone();
+                next_route += 1;
+                spawn_stream_route(
+                    &mut set,
+                    Arc::clone(&runtime),
+                    Arc::clone(&client),
+                    request.clone(),
+                    route,
+                );
+                continue;
+            }
+
+            let can_hedge = next_route < routes.len() && set.len() < race_limit;
+            let joined = if can_hedge {
+                match tokio::time::timeout(STREAM_ROUTE_HEDGE_DELAY, set.join_next()).await {
+                    Ok(joined) => joined,
+                    Err(_) => {
+                        let route = routes[next_route].clone();
+                        next_route += 1;
+                        spawn_stream_route(
+                            &mut set,
+                            Arc::clone(&runtime),
+                            Arc::clone(&client),
+                            request.clone(),
+                            route,
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                set.join_next().await
+            };
+
+            if let Some((route, descriptor)) =
+                self.accepted_stream_race_joined(joined, &mut failures)
+            {
+                return Ok(PluginSingleResult {
+                    value: Some(descriptor),
+                    route: Some(route),
+                    plan: plan.clone(),
+                    failures,
+                    client_ready: true,
+                });
             }
         }
 
@@ -1102,6 +1249,34 @@ fn validate_stream_request(request: &StreamRequest) -> Result<()> {
         bail!("Stream quality 为空、超过大小限制或包含控制字符");
     }
     Ok(())
+}
+
+/// Number of provider routes worth racing for one stream resolution. A route
+/// whose runtime concurrency limit is one must stay strictly sequential.
+fn stream_route_race_limit(route_count: usize, per_route_limit: usize) -> usize {
+    route_count
+        .min(per_route_limit.max(1))
+        .min(MAX_STREAM_ROUTE_RACES)
+}
+
+fn spawn_stream_route(
+    set: &mut tokio::task::JoinSet<(PluginRoute, Result<StreamDescriptor>)>,
+    runtime: Arc<PluginHostServices>,
+    client: Arc<dyn PluginProviderClient>,
+    request: StreamRequest,
+    route: PluginRoute,
+) {
+    set.spawn(async move {
+        let key = PluginCallKey::provider(&route.plugin_id, &route.provider_id);
+        let call = client.stream(
+            &route.plugin_id,
+            &route.provider_id,
+            &route.account_id,
+            &request,
+        );
+        let result = runtime.execute_guest_call(key, call).await;
+        (route, result)
+    });
 }
 
 fn validate_stream_descriptor(descriptor: &StreamDescriptor) -> Result<()> {
@@ -1548,5 +1723,13 @@ mod tests {
                 .expect("convert")
                 .is_none()
         );
+    }
+    #[test]
+    fn stream_route_race_respects_runtime_concurrency_and_route_count() {
+        assert_eq!(stream_route_race_limit(0, 4), 0);
+        assert_eq!(stream_route_race_limit(1, 4), 1);
+        assert_eq!(stream_route_race_limit(5, 1), 1);
+        assert_eq!(stream_route_race_limit(2, 2), 2);
+        assert_eq!(stream_route_race_limit(8, 4), MAX_STREAM_ROUTE_RACES);
     }
 }

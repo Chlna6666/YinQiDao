@@ -19,7 +19,7 @@ pub mod bindings {
     });
 }
 
-use bindings::exports::yinqidao::music_plugin::{provider, ui};
+use bindings::exports::yinqidao::music_plugin::provider;
 use bindings::yinqidao::music_plugin::types;
 
 #[cfg(target_arch = "wasm32")]
@@ -88,6 +88,10 @@ impl provider::Guest for NeteasePlugin {
             add_extended_capabilities(&mut account.capabilities);
         }
         Ok(accounts)
+    }
+
+    fn validate_account(provider_id: String, account_id: String) -> Result<bool, String> {
+        music::validate_account(&provider_id, &account_id)
     }
 
     fn auth_begin(
@@ -338,24 +342,6 @@ impl provider::Guest for NeteasePlugin {
         signal: types::PlaybackSignal,
     ) -> Result<bool, String> {
         features::report_playback(&provider_id, &account_id, &signal)
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl ui::Guest for NeteasePlugin {
-    fn load_page(_page_id: String) -> Result<ui::UiPage, String> {
-        Err("网易云插件没有声明自定义 UI page".into())
-    }
-
-    fn handle_event(_page_id: String, _event: ui::UiEvent) -> Result<ui::UiResponse, String> {
-        Err("网易云插件没有声明自定义 UI event".into())
-    }
-
-    fn invoke_command(
-        _command_id: String,
-        _context: ui::CommandContext,
-    ) -> Result<ui::CommandResponse, String> {
-        Err("网易云插件没有声明自定义 command".into())
     }
 }
 

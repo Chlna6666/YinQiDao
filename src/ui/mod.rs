@@ -24,20 +24,8 @@ mod queue_drawer;
 mod quick_audio_window;
 #[rustfmt::skip]
 mod player_stage;
-#[path = "plugin/command_palette.rs"]
-mod plugin_command_palette;
-#[path = "plugin/extensions.rs"]
-mod plugin_extensions;
-#[path = "plugin/input.rs"]
-mod plugin_input;
-#[path = "plugin/navigation.rs"]
-mod plugin_navigation;
-#[path = "plugin/page_renderer.rs"]
-mod plugin_page_renderer;
 #[path = "plugin/settings.rs"]
 pub(crate) mod plugin_settings;
-#[path = "plugin/theme.rs"]
-mod plugin_theme;
 mod stage_chrome;
 mod stage_controls;
 mod stage_lyrics;

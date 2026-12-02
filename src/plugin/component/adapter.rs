@@ -9,10 +9,7 @@ use super::{
     registry::PluginComponentRegistry,
     wasmtime::{
         PluginStoreData, PluginWasmtimeRuntime,
-        bindings::{
-            self, exports::yinqidao::music_plugin::ui as wit_ui,
-            yinqidao::music_plugin::types as wit_types,
-        },
+        bindings::{self, yinqidao::music_plugin::types as wit_types},
     },
 };
 use crate::plugin::{
@@ -29,14 +26,6 @@ use crate::plugin::{
     client::{PluginClientFuture, PluginProviderClient},
     host::catalog::PluginHostState,
     runtime_ports::PluginRuntimeHotSwap,
-    ui::{
-        client::{
-            PluginUiClient, PluginUiEvent, PluginUiFuture, PluginUiResponse, UiCommandContext,
-            UiCommandResponse, UiCommandSurface, UiFieldValue,
-        },
-        schema::{UiPageModel, UiSchemaLimits},
-        wire::{WireUiNode, WireUiPage, WireUiSelectOption, WireUiSpacerSize},
-    },
 };
 
 pub(crate) struct WasmtimeComponentAdapter {
@@ -44,7 +33,6 @@ pub(crate) struct WasmtimeComponentAdapter {
     components: Arc<PluginComponentRegistry>,
     host: Arc<RwLock<PluginHostState>>,
     compiled_cache: Arc<LazyCompiledComponentCache<wasmtime::component::Component>>,
-    ui_limits: UiSchemaLimits,
 }
 
 impl WasmtimeComponentAdapter {
@@ -70,7 +58,6 @@ impl WasmtimeComponentAdapter {
             components,
             host,
             compiled_cache,
-            ui_limits: UiSchemaLimits::default(),
         }
     }
 
@@ -150,6 +137,24 @@ impl PluginProviderClient for WasmtimeComponentAdapter {
                 .map_err(|e| anyhow!("调用插件 accounts 失败: {e}"))?
                 .map_err(|e| anyhow!("插件 accounts 错误: {e}"))?;
             Ok(accounts.into_iter().map(Into::into).collect())
+        })
+    }
+
+    fn validate_account<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        provider_id: &'a str,
+        account_id: &'a str,
+    ) -> PluginClientFuture<'a, bool> {
+        Box::pin(async move {
+            let (mut store, instance) = self.instantiate(plugin_id).await?;
+            let valid = instance
+                .yinqidao_music_plugin_provider()
+                .call_validate_account(&mut store, provider_id, account_id)
+                .await
+                .map_err(|e| anyhow!("调用插件 validate_account 失败: {e}"))?
+                .map_err(|e| anyhow!("插件 validate_account 错误: {e}"))?;
+            Ok(valid)
         })
     }
 
@@ -793,125 +798,6 @@ impl PluginProviderClient for WasmtimeComponentAdapter {
     }
 }
 
-impl PluginUiClient for WasmtimeComponentAdapter {
-    fn load_page<'a>(
-        &'a self,
-        plugin_id: &'a str,
-        page_id: &'a str,
-    ) -> PluginUiFuture<'a, UiPageModel> {
-        Box::pin(async move {
-            let (mut store, instance) = self.instantiate(plugin_id).await?;
-            let page = instance
-                .yinqidao_music_plugin_ui()
-                .call_load_page(&mut store, page_id)
-                .await
-                .map_err(|e| anyhow!("调用插件 load_page 失败: {e}"))?
-                .map_err(|e| anyhow!("插件 load_page 业务错误: {e}"))?;
-            let wire_page: WireUiPage = page.into();
-            wire_page.into_page_model(&self.ui_limits)
-        })
-    }
-
-    fn handle_event<'a>(
-        &'a self,
-        plugin_id: &'a str,
-        page_id: &'a str,
-        event: PluginUiEvent,
-    ) -> PluginUiFuture<'a, PluginUiResponse> {
-        Box::pin(async move {
-            let (mut store, instance) = self.instantiate(plugin_id).await?;
-            let wit_event = match event {
-                PluginUiEvent::Action { action_id, fields } => {
-                    wit_ui::UiEvent::Action(wit_ui::ActionEvent {
-                        action_id,
-                        fields: fields
-                            .into_iter()
-                            .map(|(k, v)| wit_ui::FieldEntry {
-                                field_id: k,
-                                value: match v {
-                                    UiFieldValue::Text(t) => wit_ui::FieldValue::Text(t),
-                                    UiFieldValue::Bool(b) => wit_ui::FieldValue::Boolean(b),
-                                },
-                            })
-                            .collect(),
-                    })
-                }
-                PluginUiEvent::FieldChanged { field_id, value } => {
-                    wit_ui::UiEvent::FieldChanged(wit_ui::FieldChangeEvent {
-                        field_id,
-                        value: match value {
-                            UiFieldValue::Text(t) => wit_ui::FieldValue::Text(t),
-                            UiFieldValue::Bool(b) => wit_ui::FieldValue::Boolean(b),
-                        },
-                    })
-                }
-            };
-            let resp = instance
-                .yinqidao_music_plugin_ui()
-                .call_handle_event(&mut store, page_id, &wit_event)
-                .await
-                .map_err(|e| anyhow!("调用插件 handle_event 失败: {e}"))?
-                .map_err(|e| anyhow!("插件 handle_event 业务错误: {e}"))?;
-            let page_model = match resp.page {
-                Some(p) => {
-                    let wire: WireUiPage = p.into();
-                    Some(wire.into_page_model(&self.ui_limits)?)
-                }
-                None => None,
-            };
-            Ok(PluginUiResponse {
-                page: page_model,
-                toast: resp.toast,
-                close: resp.close,
-            })
-        })
-    }
-
-    fn invoke_command<'a>(
-        &'a self,
-        plugin_id: &'a str,
-        command_id: &'a str,
-        context: UiCommandContext,
-    ) -> PluginUiFuture<'a, UiCommandResponse> {
-        Box::pin(async move {
-            let (mut store, instance) = self.instantiate(plugin_id).await?;
-            let wit_ctx = wit_ui::CommandContext {
-                surface: match context.surface {
-                    UiCommandSurface::CommandPalette => wit_ui::CommandSurface::CommandPalette,
-                    UiCommandSurface::TrackContext => wit_ui::CommandSurface::TrackContext,
-                    UiCommandSurface::PlaylistContext => wit_ui::CommandSurface::PlaylistContext,
-                    UiCommandSurface::PageLocal => wit_ui::CommandSurface::PageLocal,
-                },
-                page_id: context.page_id,
-                track: context.track.map(|t| wit_ui::CommandTrackContext {
-                    title: t.title,
-                    artists: t.artists,
-                    album: t.album,
-                    duration_ms: t.duration_ms,
-                    provider_id: t.provider_id,
-                    source_id: t.source_id,
-                }),
-                playlist: context.playlist.map(|p| wit_ui::CommandPlaylistContext {
-                    name: p.name,
-                    provider_id: p.provider_id,
-                    source_id: p.source_id,
-                }),
-            };
-            let resp = instance
-                .yinqidao_music_plugin_ui()
-                .call_invoke_command(&mut store, command_id, &wit_ctx)
-                .await
-                .map_err(|e| anyhow!("调用插件 invoke_command 失败: {e}"))?
-                .map_err(|e| anyhow!("插件 invoke_command 业务错误: {e}"))?;
-            Ok(UiCommandResponse {
-                toast: resp.toast,
-                open_page_id: resp.open_page_id,
-            })
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Type conversions: ABI <-> WIT
 // ---------------------------------------------------------------------------
 
@@ -1407,82 +1293,6 @@ impl From<wit_types::PluginManifest> for PluginManifest {
             homepage: m.homepage,
             providers: m.providers.into_iter().map(Into::into).collect(),
             network_domains: m.network_domains,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Type conversions: UI <-> WIT
-// ---------------------------------------------------------------------------
-
-impl From<wit_ui::UiPage> for WireUiPage {
-    fn from(p: wit_ui::UiPage) -> Self {
-        Self {
-            root: p.root,
-            nodes: p.nodes.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<wit_ui::UiNode> for WireUiNode {
-    fn from(node: wit_ui::UiNode) -> Self {
-        match node.kind {
-            wit_ui::NodeKind::Text(t) => WireUiNode::Text(t),
-            wit_ui::NodeKind::Heading(h) => WireUiNode::Heading {
-                level: h.level,
-                text: h.text,
-            },
-            wit_ui::NodeKind::Column(c) => WireUiNode::Column(c),
-            wit_ui::NodeKind::Row(r) => WireUiNode::Row(r),
-            wit_ui::NodeKind::Section(s) => WireUiNode::Section {
-                title: s.title,
-                children: s.children,
-            },
-            wit_ui::NodeKind::Card(c) => WireUiNode::Card(c),
-            wit_ui::NodeKind::List(l) => WireUiNode::List(l),
-            wit_ui::NodeKind::Image(i) => WireUiNode::Image {
-                asset: i.asset,
-                alt: i.alt,
-            },
-            wit_ui::NodeKind::Button(b) => WireUiNode::Button {
-                label: b.label,
-                action_id: b.action_id,
-                disabled: b.disabled,
-            },
-            wit_ui::NodeKind::Input(i) => WireUiNode::Input {
-                field_id: i.field_id,
-                value: i.value,
-                placeholder: i.placeholder,
-                secret: i.secret,
-            },
-            wit_ui::NodeKind::Select(s) => WireUiNode::Select {
-                field_id: s.field_id,
-                selected: s.selected,
-                options: s
-                    .options
-                    .into_iter()
-                    .map(|o| WireUiSelectOption {
-                        value: o.value,
-                        label: o.label,
-                    })
-                    .collect(),
-            },
-            wit_ui::NodeKind::Toggle(t) => WireUiNode::Toggle {
-                field_id: t.field_id,
-                label: t.label,
-                value: t.value,
-            },
-            wit_ui::NodeKind::Progress(p) => WireUiNode::Progress {
-                value_basis_points: p.value_basis_points,
-                label: p.label,
-            },
-            wit_ui::NodeKind::Badge(b) => WireUiNode::Badge(b),
-            wit_ui::NodeKind::Divider => WireUiNode::Divider,
-            wit_ui::NodeKind::Spacer(s) => WireUiNode::Spacer(match s {
-                wit_ui::SpacerSize::Small => WireUiSpacerSize::Small,
-                wit_ui::SpacerSize::Medium => WireUiSpacerSize::Medium,
-                wit_ui::SpacerSize::Large => WireUiSpacerSize::Large,
-            }),
         }
     }
 }

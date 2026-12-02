@@ -413,11 +413,11 @@ YinQiDao 自己的 canonical like 是 UI 真相来源。远端同步是附加状
 
 不提供“把整个应用切到网易云”的开关。
 
-### 13.2 Host-owned 登录 UI
+### 13.2 Host-owned UI
 
-插件只给 challenge/schema，Host 用统一 GPUI 组件显示。
+插件只提供数据：`AuthChallenge`、账号、曲目、歌单、推荐、用户资料等；所有插件相关界面——账号列表、登录流程、歌单、设置、错误与空状态——由 Host 用统一 GPUI 组件和 `src/ui/theme.rs` 设计 token 渲染。
 
-禁止插件直接拿 GPUI context 或 native HWND。后续若需要插件 UI，采用声明式 panel/action schema，仍由 Host render。
+禁止插件直接拿 GPUI context、native HWND、paint callback，也不接受插件声明页面、主题、静态图片或命令。插件包只需 `plugin.toml + provider.wasm`，不为每个插件维护一套平行 GUI/图片/主题栈。若未来确有第三方自定义界面需求，必须以独立可选 WIT world 重新引入，并继续由 Host 校验与渲染。
 
 ## 14. 性能约束
 

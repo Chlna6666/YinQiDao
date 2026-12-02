@@ -199,7 +199,6 @@ pub(crate) fn confirm_import(
     cx.spawn(async move |this, cx| -> Result<()> {
         let result = task.await;
         this.update(cx, |_this, cx| {
-            super::plugin_input::invalidate_all();
             complete_operation(result);
             cx.notify();
         })?;
@@ -248,7 +247,6 @@ fn set_plugin_enabled(plugin_id: String, enabled: bool, cx: &mut Context<MusicAp
             Err(e) => (Err(e), false, false),
         };
         this.update(cx, |this, cx| {
-            super::plugin_input::invalidate_all();
             complete_operation(complete_arg);
             if changed_val {
                 this.sync_online_service_state(cx);
@@ -307,7 +305,6 @@ fn request_uninstall(plugin_id: String, cx: &mut Context<MusicApp>) {
     cx.spawn(async move |this, cx| -> Result<()> {
         let result = task.await;
         this.update(cx, |_this, cx| {
-            super::plugin_input::invalidate_all();
             complete_operation(result);
             cx.notify();
         })?;
@@ -375,13 +372,13 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
                                         .text_2xl()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(theme::TEXT_PRIMARY)
-                                        .child("插件与扩展"),
+                                        .child("插件管理"),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
                                         .text_color(theme::TEXT_SECONDARY)
-                                        .child("管理已安装的音乐服务扩展与插件，支持导入、启用和管理账号认证。"),
+                                        .child("管理已安装的音乐服务插件，支持导入、启用、禁用、卸载与账号认证。"),
                                 ),
                         )
                         .child(
@@ -499,12 +496,8 @@ fn plugin_card(
                         .text_xs()
                         .text_color(theme::TEXT_TERTIARY)
                         .child(format!(
-                            "Provider {} · Route {} · Page {} · Theme {} · 网络域 {}",
-                            plugin.provider_count,
-                            plugin.route_count,
-                            plugin.page_count,
-                            plugin.theme_count,
-                            plugin.network_domain_count
+                            "Provider {} · 网络域 {}",
+                            plugin.provider_count, plugin.network_domain_count
                         )),
                 ),
         )

@@ -17,7 +17,7 @@ pub mod bindings {
 }
 
 #[cfg(target_arch = "wasm32")]
-use bindings::exports::yinqidao::music_plugin::{provider, ui};
+use bindings::exports::yinqidao::music_plugin::provider;
 #[cfg(target_arch = "wasm32")]
 use bindings::yinqidao::music_plugin::types;
 
@@ -32,6 +32,10 @@ impl provider::Guest for QqMusicPlugin {
 
     fn accounts(provider_id: String) -> Result<Vec<types::Account>, String> {
         api::accounts(&provider_id)
+    }
+
+    fn validate_account(provider_id: String, account_id: String) -> Result<bool, String> {
+        api::validate_account(&provider_id, &account_id)
     }
 
     fn auth_begin(
@@ -282,24 +286,6 @@ impl provider::Guest for QqMusicPlugin {
         signal: types::PlaybackSignal,
     ) -> Result<bool, String> {
         features::report_playback(&provider_id, &account_id, &signal)
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl ui::Guest for QqMusicPlugin {
-    fn load_page(_page_id: String) -> Result<ui::UiPage, String> {
-        Err("QQ音乐插件没有声明自定义 UI page".into())
-    }
-
-    fn handle_event(_page_id: String, _event: ui::UiEvent) -> Result<ui::UiResponse, String> {
-        Err("QQ音乐插件没有声明自定义 UI event".into())
-    }
-
-    fn invoke_command(
-        _command_id: String,
-        _context: ui::CommandContext,
-    ) -> Result<ui::CommandResponse, String> {
-        Err("QQ音乐插件没有声明自定义 command".into())
     }
 }
 

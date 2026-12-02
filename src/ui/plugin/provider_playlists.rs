@@ -10,13 +10,12 @@ use lucide_gpui::icon;
 use crate::{
     plugin::{
         abi::{PlaylistDescriptor, PluginRoute, RoutingPolicy},
-        extensions, frontend,
+        frontend,
         playlists::PluginPlaylistFanout,
+        runtime_ports,
     },
     ui::{MusicApp, theme},
 };
-
-use super::plugin_context_menu;
 
 const ROW_HEIGHT: f32 = 56.0;
 const MAX_VISIBLE_ROWS: usize = 2;
@@ -54,7 +53,7 @@ thread_local! {
 /// network/file I/O, or reads the plugin registry under a lock. The generation read is atomic and
 /// is used only to invalidate snapshots after update/disable/uninstall.
 pub(super) fn render(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
-    let generation = extensions::theme_registry_generation();
+    let generation = runtime_ports::package_mutation_generation();
     let (loading, snapshot, error) = STATE.with(|slot| {
         let mut state = slot.borrow_mut();
         let snapshot_stale = state
@@ -205,7 +204,6 @@ pub(super) fn render(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
     let visible_rows = row_count.min(MAX_VISIBLE_ROWS) as f32;
     let list_height = (visible_rows * ROW_HEIGHT).max(ROW_HEIGHT);
     let rows_for_list = rows.clone();
-    let view_rows = view.clone();
 
     div()
         .flex_none()
@@ -254,12 +252,7 @@ pub(super) fn render(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
                             let mut items = Vec::with_capacity(range.end - range.start);
                             for index in range {
                                 if let Some(row) = rows_for_list.get(index) {
-                                    items.push(provider_playlist_row(
-                                        index,
-                                        row,
-                                        &view_rows,
-                                        generation,
-                                    ));
+                                    items.push(provider_playlist_row(index, row));
                                 }
                             }
                             items
@@ -271,15 +264,9 @@ pub(super) fn render(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn provider_playlist_row(
-    index: usize,
-    row: &ProviderPlaylistRow,
-    view: &WeakEntity<MusicApp>,
-    generation: u64,
-) -> gpui::AnyElement {
+fn provider_playlist_row(index: usize, row: &ProviderPlaylistRow) -> gpui::AnyElement {
     let playlist = row.playlist.clone();
     let plugin_id = row.route.plugin_id.clone();
-    let view_context = view.clone();
     let count = playlist
         .track_count
         .map(|count| format!("{count} 首"))
@@ -344,41 +331,11 @@ fn provider_playlist_row(
                         ),
                 ),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::TEXT_TERTIARY)
-                .child("PlaylistContext"),
-        )
-        .on_mouse_down(gpui::MouseButton::Right, move |event, window, cx| {
-            cx.stop_propagation();
-            if extensions::theme_registry_generation() != generation {
-                let _ = view_context.update(cx, |app, app_cx| {
-                    app.status = "Provider 播放列表已失效：插件运行代际已变化，请重新同步".into();
-                    app_cx.notify();
-                });
-                return;
-            }
-            let position = event.position;
-            let viewport = window.viewport_size();
-            let playlist = playlist.clone();
-            let _ = view_context.update(cx, |app, app_cx| {
-                plugin_context_menu::open_provider_playlist(
-                    app,
-                    &playlist.name,
-                    &playlist.provider_id,
-                    &playlist.source_id,
-                    position,
-                    viewport,
-                    app_cx,
-                );
-            });
-        })
         .into_any_element()
 }
 
 fn request_sync(app: &mut MusicApp, cx: &mut Context<MusicApp>) {
-    let generation = extensions::theme_registry_generation();
+    let generation = runtime_ports::package_mutation_generation();
     let request_id = STATE.with(|slot| {
         let mut state = slot.borrow_mut();
         if state.loading {
@@ -431,7 +388,7 @@ fn complete_sync(
     expected_generation: u64,
     result: Result<PluginPlaylistFanout>,
 ) {
-    let current_generation = extensions::theme_registry_generation();
+    let current_generation = runtime_ports::package_mutation_generation();
     let status = STATE.with(|slot| {
         let mut state = slot.borrow_mut();
         if state.request_id != request_id {

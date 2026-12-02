@@ -9,10 +9,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::plugin::{
-    component::{gc, registry as component_registry},
-    ui::{catalog as ui_catalog, registry as ui_registry},
-};
+use crate::plugin::component::{gc, registry as component_registry};
 
 use super::{
     catalog::{
@@ -45,9 +42,6 @@ pub struct InstalledPluginSummary {
     pub version: String,
     pub enabled: bool,
     pub provider_count: usize,
-    pub route_count: usize,
-    pub page_count: usize,
-    pub theme_count: usize,
     pub network_domain_count: usize,
 }
 
@@ -57,7 +51,6 @@ pub struct PluginImportResult {
     pub version: String,
     pub updated_existing: bool,
     pub enabled: bool,
-    pub ui_registered: bool,
     /// The Host security/runtime catalog is refreshed immediately. This remains true until the
     /// private Provider Component adapter itself supports a coordinated hot swap without restart.
     pub provider_runtime_refresh_pending: bool,
@@ -114,16 +107,12 @@ impl PluginPackageManager {
             .clone();
         let mut summaries = Vec::with_capacity(catalog.plugins().len());
         for plugin in catalog.plugins() {
-            let ui = ui_catalog::load_plugin_contributions(plugin).unwrap_or_default();
             summaries.push(InstalledPluginSummary {
                 plugin_id: plugin.manifest.id.clone(),
                 name: plugin.manifest.name.clone(),
                 version: plugin.manifest.version.clone(),
                 enabled: !disabled.contains(&plugin.manifest.id),
                 provider_count: plugin.manifest.providers.len(),
-                route_count: ui.routes.len(),
-                page_count: ui.pages.len(),
-                theme_count: ui.themes.len(),
                 network_domain_count: plugin.manifest.network_domains.len(),
             });
         }
@@ -202,10 +191,6 @@ impl PluginPackageManager {
                 bail!("插件导入目录必须且只能包含一个有效插件包");
             }
             let staged_plugin = &staged_catalog.plugins()[0];
-            let staged_ui = ui_catalog::load_plugin_contributions(staged_plugin)
-                .context("插件 UI contributions 校验失败")?;
-            let registry =
-                ui_registry::global().ok_or_else(|| anyhow!("插件 UI registry 尚未初始化"))?;
 
             let plugin_id = staged_plugin.manifest.id.clone();
             let version = staged_plugin.manifest.version.clone();
@@ -243,26 +228,16 @@ impl PluginPackageManager {
                 });
             }
 
-            let post_commit = (|| -> Result<(PluginCatalog, bool, bool)> {
+            let post_commit = (|| -> Result<(PluginCatalog, bool)> {
                 let installed_catalog = PluginCatalog::discover(self.plugin_root.clone());
                 if installed_catalog.plugin(&plugin_id).is_none() {
                     bail!("插件提交后重新发现失败: {plugin_id}");
                 }
                 let enabled = self.is_enabled(&plugin_id);
-                let mut registry = registry
-                    .write()
-                    .map_err(|error| anyhow!("插件 UI registry 锁已损坏: {error}"))?;
-                let ui_registered = if enabled {
-                    registry.replace_plugin(&plugin_id, staged_ui)?;
-                    true
-                } else {
-                    registry.remove_plugin(&plugin_id);
-                    false
-                };
-                Ok((installed_catalog, enabled, ui_registered))
+                Ok((installed_catalog, enabled))
             })();
 
-            let (installed_catalog, enabled, ui_registered) = match post_commit {
+            let (installed_catalog, enabled) = match post_commit {
                 Ok(committed) => committed,
                 Err(error) => {
                     let rollback = (|| -> Result<()> {
@@ -319,7 +294,6 @@ impl PluginPackageManager {
                 version,
                 updated_existing,
                 enabled,
-                ui_registered,
                 provider_runtime_refresh_pending: true,
             })
         })();
@@ -334,26 +308,10 @@ impl PluginPackageManager {
             .lock()
             .map_err(|error| anyhow!("插件包管理锁已损坏: {error}"))?;
         let catalog = PluginCatalog::discover(self.plugin_root.clone());
-        let plugin = catalog
+        catalog
             .plugin(plugin_id)
             .ok_or_else(|| anyhow!("未安装插件: {plugin_id}"))?;
-        let contributions = if enabled {
-            Some(
-                ui_catalog::load_plugin_contributions(plugin)
-                    .context("插件 UI contributions 校验失败")?,
-            )
-        } else {
-            None
-        };
 
-        // Keep the established lock order used by startup synchronization: UI registry first,
-        // then the package enabled-state mutex. Holding both makes the registry + persisted state
-        // transition observable as one Host transaction to all in-process readers.
-        let registry =
-            ui_registry::global().ok_or_else(|| anyhow!("插件 UI registry 尚未初始化"))?;
-        let mut registry = registry
-            .write()
-            .map_err(|error| anyhow!("插件 UI registry 锁已损坏: {error}"))?;
         let mut disabled = self
             .disabled_plugins
             .lock()
@@ -362,26 +320,9 @@ impl PluginPackageManager {
             return Ok(false);
         };
 
-        // UI contribution replacement is validated before mutation, and PluginUiRegistry is Clone.
-        // Keep a snapshot so a state-file write failure can restore the exact previous registry.
-        // The monotonic UI generation may still advance on a rolled-back attempt, which only causes
-        // conservative cache invalidation and never publishes broader authority.
-        let registry_snapshot = registry.clone();
-        if enabled {
-            let contributions = contributions
-                .ok_or_else(|| anyhow!("启用插件缺少已验证 UI contributions: {plugin_id}"))?;
-            registry.replace_plugin(plugin_id, contributions)?;
-        } else {
-            registry.remove_plugin(plugin_id);
-        }
-
-        if let Err(error) = save_disabled_plugins(&self.state_path, &next_disabled) {
-            *registry = registry_snapshot;
-            return Err(error);
-        }
+        save_disabled_plugins(&self.state_path, &next_disabled)?;
         *disabled = next_disabled;
         drop(disabled);
-        drop(registry);
 
         if !enabled {
             if let Some(components) = component_registry::global() {
@@ -403,8 +344,6 @@ impl PluginPackageManager {
         let Some(plugin) = catalog.plugin(plugin_id) else {
             return Ok(false);
         };
-        let registry =
-            ui_registry::global().ok_or_else(|| anyhow!("插件 UI registry 尚未初始化"))?;
 
         let nonce = unique_nonce();
         let trash_parent = self
@@ -425,9 +364,6 @@ impl PluginPackageManager {
         // state-file write fails, the package directory is moved back and callers observe a genuine
         // failed uninstall rather than a half-removed plugin with already-destroyed credentials.
         let metadata_commit = (|| -> Result<()> {
-            let mut registry = registry
-                .write()
-                .map_err(|error| anyhow!("插件 UI registry 锁已损坏: {error}"))?;
             let mut disabled = self
                 .disabled_plugins
                 .lock()
@@ -436,7 +372,6 @@ impl PluginPackageManager {
                 save_disabled_plugins(&self.state_path, &next_disabled)?;
                 *disabled = next_disabled;
             }
-            registry.remove_plugin(plugin_id);
             Ok(())
         })();
         if let Err(error) = metadata_commit {
@@ -872,7 +807,7 @@ component = "provider.wasm"
 id = "io.yinqidao.netease"
 name = "网易云音乐"
 version = "0.1.0"
-abi_version = 1
+abi_version = 2
 description = "网易云测试插件"
 network_domains = ["music.163.com"]
 
@@ -887,7 +822,6 @@ auth_methods = ["qr_code"]
 
         let app_base = root.join("app_base");
         fs::create_dir_all(&app_base).expect("create app base");
-        let _ = ui_registry::initialize();
 
         let manager = PluginPackageManager::load(&app_base);
         let result = manager
@@ -924,7 +858,7 @@ component = "provider.wasm"
 id = "io.yinqidao.netease"
 name = "网易云音乐"
 version = "0.1.0"
-abi_version = 1
+abi_version = 2
 description = "网易云测试插件"
 network_domains = ["music.163.com"]
 
@@ -947,7 +881,6 @@ auth_methods = ["qr_code"]
 
         let app_base = root.join("app_base");
         fs::create_dir_all(&app_base).expect("create app base");
-        let _ = ui_registry::initialize();
 
         let manager = PluginPackageManager::load(&app_base);
         let result = manager
@@ -970,7 +903,6 @@ auth_methods = ["qr_code"]
         fs::create_dir_all(&root).expect("create root");
         let app_base = root.join("app_base");
         fs::create_dir_all(&app_base).expect("create app base");
-        let _ = ui_registry::initialize();
 
         let real_netease = Path::new("plugins/netease");
         // A source checkout does not ship the compiled provider.wasm. Only
