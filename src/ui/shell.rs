@@ -285,6 +285,12 @@ pub struct MusicApp {
     pub(crate) queue_drawer_online_scroll: gpui::UniformListScrollHandle,
     pub(crate) queue_drawer_local_scroll: gpui::UniformListScrollHandle,
     pub(crate) online_playlist_scroll: gpui::UniformListScrollHandle,
+    /// Sidebar navigation scroll position; the hover rail reads this handle
+    /// for thumb geometry and writes it while dragging.
+    pub(crate) sidebar_scroll: gpui::ScrollHandle,
+    /// Pointer offset inside the scrollbar thumb captured on press, so
+    /// grabbing the thumb does not snap it under the pointer center.
+    sidebar_scroll_grab: Option<f32>,
     online_playlist_view_revision: u64,
     pub(crate) stage_open: bool,
     pub(crate) stage_progress: f32,
@@ -1044,6 +1050,8 @@ impl MusicApp {
             queue_drawer_online_scroll: gpui::UniformListScrollHandle::new(),
             queue_drawer_local_scroll: gpui::UniformListScrollHandle::new(),
             online_playlist_scroll: gpui::UniformListScrollHandle::new(),
+            sidebar_scroll: gpui::ScrollHandle::new(),
+            sidebar_scroll_grab: None,
             online_playlist_view_revision: 0,
             stage_open: false,
             stage_progress: 0.0,
@@ -6783,6 +6791,209 @@ impl Render for MusicApp {
     }
 }
 
+const SIDEBAR_HOVER_GROUP: &str = "music-app-sidebar-hover";
+const SIDEBAR_SCROLLBAR_TRACK_INSET: f32 = 6.0;
+const SIDEBAR_SCROLLBAR_TRACK_WIDTH: f32 = 10.0;
+const SIDEBAR_SCROLLBAR_THUMB_WIDTH: f32 = 6.0;
+const SIDEBAR_SCROLLBAR_RIGHT_INSET: f32 = 3.0;
+const SIDEBAR_SCROLLBAR_MIN_THUMB: f32 = 36.0;
+
+/// Drag payload for the custom sidebar rail. The unit struct only exists so
+/// `on_drag_move` can filter to this rail; geometry comes from the shared
+/// `ScrollHandle` at drag time.
+#[derive(Clone)]
+struct SidebarScrollDrag;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SidebarScrollbarGeometry {
+    thumb_top: f32,
+    thumb_height: f32,
+}
+
+/// Map the sidebar viewport onto a proportional thumb. The rail is inset from
+/// the viewport so it does not collide with the top/bottom rounded corners.
+fn sidebar_scrollbar_geometry(
+    viewport_height: f32,
+    max_offset: f32,
+    offset: f32,
+    track_inset: f32,
+) -> Option<SidebarScrollbarGeometry> {
+    let track_height = viewport_height - track_inset * 2.0;
+    if !viewport_height.is_finite()
+        || !max_offset.is_finite()
+        || !offset.is_finite()
+        || max_offset <= 0.5
+        || track_height <= 0.0
+    {
+        return None;
+    }
+    let min_thumb = SIDEBAR_SCROLLBAR_MIN_THUMB.min(track_height);
+    let thumb_height = (track_height * viewport_height / (viewport_height + max_offset))
+        .clamp(min_thumb, track_height);
+    let progress = (-offset).clamp(0.0, max_offset) / max_offset;
+    Some(SidebarScrollbarGeometry {
+        thumb_top: progress * (track_height - thumb_height),
+        thumb_height,
+    })
+}
+
+/// Convert a pointer position inside the rail (local Y, track at 0) into a
+/// scroll offset. `thumb_grab_offset` is the pointer position inside the
+/// thumb captured on press; track clicks use half the thumb (center). Returns
+/// `None` when the thumb fills the whole track.
+fn sidebar_scroll_offset_for_pointer(
+    pointer_local_y: f32,
+    track_height: f32,
+    thumb_height: f32,
+    thumb_grab_offset: f32,
+    max_offset: f32,
+) -> Option<f32> {
+    let travel = track_height - thumb_height;
+    if !pointer_local_y.is_finite() || !travel.is_finite() || travel <= 0.0 || max_offset <= 0.0 {
+        return None;
+    }
+    let thumb_top = (pointer_local_y - thumb_grab_offset).clamp(0.0, travel);
+    Some(-(thumb_top / travel) * max_offset)
+}
+
+/// A real-width scroll rail revealed only while the pointer is inside the
+/// sidebar. Hidden rails still occupy the right padding but never cover list
+/// content, so hover reveal does not shift layout.
+fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyElement {
+    let viewport = app.sidebar_scroll.bounds();
+    let viewport_height = f32::from(viewport.size.height);
+    let max_offset = f32::from(app.sidebar_scroll.max_offset().height);
+    let offset = f32::from(app.sidebar_scroll.offset().y);
+    let Some(geometry) = sidebar_scrollbar_geometry(
+        viewport_height,
+        max_offset,
+        offset,
+        SIDEBAR_SCROLLBAR_TRACK_INSET,
+    ) else {
+        return div().into_any_element();
+    };
+
+    let thumb = div()
+        .absolute()
+        .top(px(geometry.thumb_top))
+        .right(px((SIDEBAR_SCROLLBAR_TRACK_WIDTH
+            - SIDEBAR_SCROLLBAR_THUMB_WIDTH)
+            / 2.0))
+        .w(px(SIDEBAR_SCROLLBAR_THUMB_WIDTH))
+        .h(px(geometry.thumb_height))
+        .rounded_full()
+        .bg(theme::TEXT_TERTIARY)
+        .hover(|s| s.bg(theme::TEXT_SECONDARY));
+
+    div()
+        .id("sidebar-scrollbar")
+        .absolute()
+        .top(px(SIDEBAR_SCROLLBAR_TRACK_INSET))
+        .bottom(px(SIDEBAR_SCROLLBAR_TRACK_INSET))
+        .right(px(SIDEBAR_SCROLLBAR_RIGHT_INSET))
+        .w(px(SIDEBAR_SCROLLBAR_TRACK_WIDTH))
+        .rounded_full()
+        .bg(theme::dark::scrim(0.06))
+        .opacity(0.0)
+        .group_hover(SIDEBAR_HOVER_GROUP, |style| style.opacity(1.0))
+        .transition(theme::hover_transition())
+        .cursor_pointer()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
+                let viewport = this.sidebar_scroll.bounds();
+                let viewport_height = f32::from(viewport.size.height);
+                let max_offset = f32::from(this.sidebar_scroll.max_offset().height);
+                let offset = f32::from(this.sidebar_scroll.offset().y);
+                let Some(geometry) = sidebar_scrollbar_geometry(
+                    viewport_height,
+                    max_offset,
+                    offset,
+                    SIDEBAR_SCROLLBAR_TRACK_INSET,
+                ) else {
+                    return;
+                };
+                let track_height = viewport_height - SIDEBAR_SCROLLBAR_TRACK_INSET * 2.0;
+                let local_y = f32::from(event.position.y)
+                    - f32::from(viewport.top())
+                    - SIDEBAR_SCROLLBAR_TRACK_INSET;
+                // Grabbing the thumb must not jump its center to the pointer.
+                let on_thumb = local_y >= geometry.thumb_top
+                    && local_y <= geometry.thumb_top + geometry.thumb_height;
+                let grab_offset = if on_thumb {
+                    local_y - geometry.thumb_top
+                } else {
+                    geometry.thumb_height / 2.0
+                };
+                this.sidebar_scroll_grab = Some(grab_offset);
+                if on_thumb {
+                    return;
+                }
+                let Some(target) = sidebar_scroll_offset_for_pointer(
+                    local_y,
+                    track_height,
+                    geometry.thumb_height,
+                    grab_offset,
+                    max_offset,
+                ) else {
+                    return;
+                };
+                this.sidebar_scroll.set_offset(point(px(0.0), px(target)));
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+        .on_mouse_up(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, _| {
+                this.sidebar_scroll_grab = None;
+            }),
+        )
+        .on_mouse_up_out(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, _, _| {
+                this.sidebar_scroll_grab = None;
+            }),
+        )
+        .on_drag(SidebarScrollDrag, |_, _, _, cx| cx.new(|_| gpui::Empty))
+        .on_drag_move::<SidebarScrollDrag>(cx.listener(
+            |this, event: &gpui::DragMoveEvent<SidebarScrollDrag>, _window, cx| {
+                let track_height = f32::from(event.bounds.size.height);
+                let viewport_height = f32::from(this.sidebar_scroll.bounds().size.height);
+                let max_offset = f32::from(this.sidebar_scroll.max_offset().height);
+                let offset = f32::from(this.sidebar_scroll.offset().y);
+                let Some(geometry) = sidebar_scrollbar_geometry(
+                    viewport_height,
+                    max_offset,
+                    offset,
+                    SIDEBAR_SCROLLBAR_TRACK_INSET,
+                ) else {
+                    return;
+                };
+                let local_y = f32::from(event.event.position.y) - f32::from(event.bounds.top());
+                let grab_offset = this
+                    .sidebar_scroll_grab
+                    .unwrap_or(geometry.thumb_height / 2.0);
+                let Some(target) = sidebar_scroll_offset_for_pointer(
+                    local_y,
+                    track_height,
+                    geometry.thumb_height,
+                    grab_offset,
+                    max_offset,
+                ) else {
+                    return;
+                };
+                if (offset - target).abs() < 0.5 {
+                    return;
+                }
+                this.sidebar_scroll.set_offset(point(px(0.0), px(target)));
+                cx.notify();
+            },
+        ))
+        .child(thumb)
+        .into_any_element()
+}
+
 fn sidebar(
     app: &MusicApp,
     search_input: Entity<crate::ui::components::input::HostTextInput>,
@@ -7033,6 +7244,7 @@ fn sidebar(
 
     div()
         .id("music-app-sidebar")
+        .group(SIDEBAR_HOVER_GROUP)
         .w(px(236.0))
         .h_full()
         .flex_none()
@@ -7131,113 +7343,117 @@ fn sidebar(
         )
         .child(
             div()
-                .id("sidebar-nav-scroll")
+                .relative()
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_y_scroll()
-                .px_4()
-                .py_2()
-                .flex()
-                .flex_col()
-                .gap_4()
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(sidebar_section_header("探索"))
-                        .child(sidebar_item(
-                            "发现",
-                            icon!(compass),
-                            app.page == AppPage::Home,
-                            cx.listener(|this, _, _, cx| this.show_page(AppPage::Home, cx)),
-                        )),
-                )
-                .children(my_section)
-                .children(created_section)
-                .children(collected_section)
-                .children(music_library_section)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(sidebar_section_header("服务与系统"))
-                        .child(sidebar_item(
-                            "插件中心",
-                            icon!(plug),
-                            app.page == AppPage::Settings
-                                && settings_page::workspace()
-                                    == settings_page::SettingsWorkspace::Plugins,
-                            cx.listener(|this, _, _, cx| {
-                                settings_page::select_workspace(
-                                    settings_page::SettingsWorkspace::Plugins,
-                                    cx,
-                                );
-                                this.show_page(AppPage::Settings, cx);
-                            }),
-                        ))
-                        .children(app.has_online_plugins.then(|| {
-                            sidebar_item(
-                                "音乐服务",
-                                icon!(cloud),
-                                app.page == AppPage::Settings
-                                    && (settings_page::workspace()
-                                        == settings_page::SettingsWorkspace::Authentication
-                                        || settings_page::workspace()
-                                            == settings_page::SettingsWorkspace::Services),
-                                cx.listener(|this, _, _, cx| {
-                                    settings_page::select_workspace(
-                                        settings_page::SettingsWorkspace::Authentication,
-                                        cx,
-                                    );
-                                    this.show_page(AppPage::Settings, cx);
-                                }),
-                            )
-                        }))
-                        .child(sidebar_item(
-                            "偏好设置",
-                            icon!(settings),
-                            app.page == AppPage::Settings
-                                && settings_page::workspace()
-                                    == settings_page::SettingsWorkspace::Preferences,
-                            cx.listener(|this, _, _, cx| {
-                                settings_page::select_workspace(
-                                    settings_page::SettingsWorkspace::Preferences,
-                                    cx,
-                                );
-                                this.show_page(AppPage::Settings, cx);
-                            }),
-                        )),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
+                        .id("sidebar-nav-scroll")
+                        .size_full()
+                        .track_scroll(&app.sidebar_scroll)
+                        .overflow_y_scroll()
+                        .px_4()
                         .py_2()
-                        .rounded_md()
-                        .bg(theme::dark::scrim(0.02))
+                        .flex()
+                        .flex_col()
+                        .gap_4()
                         .child(
                             div()
-                                .size(px(7.0))
-                                .rounded_full()
-                                .bg(if app.scan_in_progress {
-                                    theme::WARNING_AMBER
-                                } else {
-                                    theme::SUCCESS_GREEN
-                                }),
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(sidebar_section_header("探索"))
+                                .child(sidebar_item(
+                                    "发现",
+                                    icon!(compass),
+                                    app.page == AppPage::Home,
+                                    cx.listener(|this, _, _, cx| this.show_page(AppPage::Home, cx)),
+                                )),
                         )
-                        .child(div().text_xs().text_color(theme::TEXT_TERTIARY).child(
-                            if app.scan_in_progress {
-                                "正在扫描同步...".to_string()
-                            } else {
-                                format!("已收录 {track_count} 首音乐")
-                            },
-                        )),
-                ),
+                        .children(my_section)
+                        .children(created_section)
+                        .children(collected_section)
+                        .children(music_library_section)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(sidebar_section_header("服务与系统"))
+                                .child(sidebar_item(
+                                    "插件中心",
+                                    icon!(plug),
+                                    app.page == AppPage::Settings
+                                        && settings_page::workspace()
+                                            == settings_page::SettingsWorkspace::Plugins,
+                                    cx.listener(|this, _, _, cx| {
+                                        settings_page::select_workspace(
+                                            settings_page::SettingsWorkspace::Plugins,
+                                            cx,
+                                        );
+                                        this.show_page(AppPage::Settings, cx);
+                                    }),
+                                ))
+                                .children(app.has_online_plugins.then(|| {
+                                    sidebar_item(
+                                        "音乐服务",
+                                        icon!(cloud),
+                                        app.page == AppPage::Settings
+                                            && (settings_page::workspace()
+                                                == settings_page::SettingsWorkspace::Authentication
+                                                || settings_page::workspace()
+                                                    == settings_page::SettingsWorkspace::Services),
+                                        cx.listener(|this, _, _, cx| {
+                                            settings_page::select_workspace(
+                                                settings_page::SettingsWorkspace::Authentication,
+                                                cx,
+                                            );
+                                            this.show_page(AppPage::Settings, cx);
+                                        }),
+                                    )
+                                }))
+                                .child(sidebar_item(
+                                    "偏好设置",
+                                    icon!(settings),
+                                    app.page == AppPage::Settings
+                                        && settings_page::workspace()
+                                            == settings_page::SettingsWorkspace::Preferences,
+                                    cx.listener(|this, _, _, cx| {
+                                        settings_page::select_workspace(
+                                            settings_page::SettingsWorkspace::Preferences,
+                                            cx,
+                                        );
+                                        this.show_page(AppPage::Settings, cx);
+                                    }),
+                                )),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_2()
+                                .rounded_md()
+                                .bg(theme::dark::scrim(0.02))
+                                .child(div().size(px(7.0)).rounded_full().bg(
+                                    if app.scan_in_progress {
+                                        theme::WARNING_AMBER
+                                    } else {
+                                        theme::SUCCESS_GREEN
+                                    },
+                                ))
+                                .child(div().text_xs().text_color(theme::TEXT_TERTIARY).child(
+                                    if app.scan_in_progress {
+                                        "正在扫描同步...".to_string()
+                                    } else {
+                                        format!("已收录 {track_count} 首音乐")
+                                    },
+                                )),
+                        ),
+                )
+                .child(sidebar_scrollbar(app, cx)),
         )
 }
 
@@ -8151,5 +8367,83 @@ mod transport_queue_tests {
         mixed[1].0 = test_route("io.yinqidao.qqmusic", "account-b");
         assert!(online_search_queue_tracks(&mixed, &route).is_none());
         assert!(online_search_queue_tracks(&mixed, &mixed[1].0).is_none());
+    }
+
+    #[test]
+    fn sidebar_scrollbar_geometry_requires_overflow() {
+        assert!(sidebar_scrollbar_geometry(400.0, 0.0, 0.0, 6.0).is_none());
+        assert!(sidebar_scrollbar_geometry(400.0, 0.5, 0.0, 6.0).is_none());
+        assert!(sidebar_scrollbar_geometry(0.0, 800.0, 0.0, 6.0).is_none());
+        assert!(sidebar_scrollbar_geometry(400.0, 800.0, 0.0, 6.0).is_some());
+    }
+
+    #[test]
+    fn sidebar_scrollbar_thumb_tracks_scroll_edges() {
+        let viewport = 400.0;
+        let max = 800.0;
+        let track = viewport - SIDEBAR_SCROLLBAR_TRACK_INSET * 2.0;
+        let top = sidebar_scrollbar_geometry(viewport, max, 0.0, SIDEBAR_SCROLLBAR_TRACK_INSET)
+            .expect("overflowing sidebar");
+        let middle =
+            sidebar_scrollbar_geometry(viewport, max, -max / 2.0, SIDEBAR_SCROLLBAR_TRACK_INSET)
+                .expect("overflowing sidebar");
+        let bottom = sidebar_scrollbar_geometry(viewport, max, -max, SIDEBAR_SCROLLBAR_TRACK_INSET)
+            .expect("overflowing sidebar");
+
+        assert!((top.thumb_top - 0.0).abs() < 0.01);
+        assert!(middle.thumb_top > 0.0 && middle.thumb_top < track - top.thumb_height);
+        assert!((bottom.thumb_top - (track - bottom.thumb_height)).abs() < 0.01);
+        assert_eq!(top.thumb_height, bottom.thumb_height);
+        assert!((top.thumb_height - track * viewport / (viewport + max)).abs() < 0.01);
+    }
+
+    #[test]
+    fn sidebar_scrollbar_thumb_clamps_overscroll_and_minimum() {
+        let track = 400.0 - SIDEBAR_SCROLLBAR_TRACK_INSET * 2.0;
+        let huge = sidebar_scrollbar_geometry(400.0, 100_000.0, 0.0, SIDEBAR_SCROLLBAR_TRACK_INSET)
+            .expect("overflowing sidebar");
+        assert_eq!(huge.thumb_height, SIDEBAR_SCROLLBAR_MIN_THUMB);
+
+        let overscrolled =
+            sidebar_scrollbar_geometry(400.0, 800.0, -10_000.0, SIDEBAR_SCROLLBAR_TRACK_INSET)
+                .expect("overflowing sidebar");
+        assert!((overscrolled.thumb_top - (track - overscrolled.thumb_height)).abs() < 0.01);
+    }
+
+    #[test]
+    fn sidebar_scrollbar_pointer_maps_thumb_travel() {
+        let track = 380.0;
+        let thumb = 100.0;
+        let center = thumb / 2.0;
+        assert_eq!(
+            sidebar_scroll_offset_for_pointer(0.0, track, thumb, center, 600.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            sidebar_scroll_offset_for_pointer(track, track, thumb, center, 600.0),
+            Some(-600.0)
+        );
+        assert_eq!(
+            sidebar_scroll_offset_for_pointer(track / 2.0, track, thumb, center, 600.0),
+            Some(-300.0)
+        );
+        assert_eq!(
+            sidebar_scroll_offset_for_pointer(100.0, track, track, center, 600.0),
+            None
+        );
+        assert_eq!(
+            sidebar_scroll_offset_for_pointer(f32::NAN, track, thumb, center, 600.0),
+            None
+        );
+    }
+
+    #[test]
+    fn sidebar_scrollbar_drag_preserves_grab_offset() {
+        // Grabbing 80px into a 100px thumb and moving to y=150 keeps that
+        // grab point under the cursor: thumb_top = 70, progress = 0.25.
+        assert_eq!(
+            sidebar_scroll_offset_for_pointer(150.0, 380.0, 100.0, 80.0, 600.0),
+            Some(-150.0)
+        );
     }
 }
