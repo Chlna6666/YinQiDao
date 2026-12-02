@@ -23,7 +23,7 @@ use super::{
     player_stage::{PlaybackProgress, PlaybackTime},
     shell::MusicApp,
     theme::{
-        self, ACCENT_RED, TEXT_PRIMARY, TEXT_SECONDARY, dark, elegant_gradient_for,
+        self, ACCENT_RED, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, dark, elegant_gradient_for,
         press_transition, themed_icon,
     },
 };
@@ -56,6 +56,8 @@ struct MiniPlayerRenderKey {
     can_next: bool,
     can_previous: bool,
     liked: bool,
+    engagement_like: Option<u64>,
+    engagement_comment: Option<u64>,
     can_toggle_liked: bool,
     slider_volume_bits: u32,
     icon_volume_bits: u32,
@@ -139,6 +141,8 @@ pub(super) fn view(
                     can_next: false,
                     can_previous: false,
                     liked: false,
+                    engagement_like: None,
+                    engagement_comment: None,
                     can_toggle_liked: false,
                     slider_volume_bits: 1.0_f32.to_bits(),
                     icon_volume_bits: 1.0_f32.to_bits(),
@@ -180,6 +184,7 @@ pub(super) fn view(
     let artwork = track_id.and_then(|id| app.artworks.get(&id).cloned());
     let slider_volume = app.displayed_volume_ratio();
     let icon_volume = app.config.volume;
+    let engagement = app.current_engagement().unwrap_or_default();
     let key = MiniPlayerRenderKey {
         track_id,
         artwork_ptr: artwork.as_ref().map_or(0, |bytes| bytes.as_ptr() as usize),
@@ -193,6 +198,8 @@ pub(super) fn view(
         can_previous: app.can_previous(),
         liked: app.current_liked_state().unwrap_or(false),
         can_toggle_liked: app.can_toggle_current_liked(),
+        engagement_like: engagement.like_count,
+        engagement_comment: engagement.comment_count,
         slider_volume_bits: slider_volume.to_bits(),
         icon_volume_bits: icon_volume.to_bits(),
     };
@@ -335,6 +342,8 @@ impl Render for MiniPlayerView {
         let quality_profiles = self.quality_profiles.clone();
         let selected_quality = self.selected_quality.clone();
         let liked = self.key.liked;
+        let engagement_like = self.key.engagement_like.filter(|count| *count > 0);
+        let engagement_comment = self.key.engagement_comment.filter(|count| *count > 0);
         let liked_epoch = self.liked_epoch;
         let filled_heart = lucide_gpui::filled_icon(icon!(heart), 20.0, ACCENT_RED.into());
         let filled_heart = if liked && liked_epoch > 0 {
@@ -372,7 +381,7 @@ impl Render for MiniPlayerView {
                     .h(px(72.0))
                     .child(
                         div()
-                            .w(px(280.0))
+                            .w(px(340.0))
                             .flex_none()
                             .flex()
                             .items_center()
@@ -473,6 +482,41 @@ impl Render for MiniPlayerView {
                                             },
                                         )
                                     }),
+                            )
+                            .children(
+                                (engagement_like.is_some() || engagement_comment.is_some()).then(
+                                    || {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .flex_none()
+                                            .children(engagement_like.map(|count| {
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(TEXT_TERTIARY)
+                                                    .child(format_engagement_count(count))
+                                            }))
+                                            .children(engagement_comment.map(|count| {
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_0p5()
+                                                    .child(themed_icon(
+                                                        icon!(message_circle),
+                                                        13.0,
+                                                        TEXT_TERTIARY.into(),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(TEXT_TERTIARY)
+                                                            .child(format_engagement_count(count)),
+                                                    )
+                                            }))
+                                    },
+                                ),
                             ),
                     )
                     .child(
@@ -1077,4 +1121,29 @@ fn mini_cover_element(track_id: Option<TrackId>, artwork: Option<Arc<[u8]>>) -> 
         .justify_center()
         .child(themed_icon(icon!(disc_3), 22.0, dark::white(0.85)))
         .into_any_element()
+}
+
+fn format_engagement_count(count: u64) -> String {
+    if count >= 100_000_000 {
+        format!("{}亿+", count / 100_000_000)
+    } else if count >= 10_000 {
+        format!("{}w+", count / 10_000)
+    } else {
+        count.to_string()
+    }
+}
+
+#[cfg(test)]
+mod engagement_tests {
+    use super::format_engagement_count;
+
+    #[test]
+    fn engagement_counts_match_netease_style_suffixes() {
+        assert_eq!(format_engagement_count(0), "0");
+        assert_eq!(format_engagement_count(9_999), "9999");
+        assert_eq!(format_engagement_count(10_000), "1w+");
+        assert_eq!(format_engagement_count(70_530), "7w+");
+        assert_eq!(format_engagement_count(1_000_000), "100w+");
+        assert_eq!(format_engagement_count(100_000_000), "1亿+");
+    }
 }

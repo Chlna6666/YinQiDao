@@ -251,6 +251,12 @@ interface types {
         listen-count: option<u64>,
     }
 
+    record track-engagement {
+        like-count: option<u64>,
+        comment-count: option<u64>,
+    }
+
+
     enum playback-signal-kind {
         started,
         completed,
@@ -340,6 +346,7 @@ interface provider {
         source-track-ref,
         stream-descriptor,
         stream-request,
+        track-engagement,
         track-query,
         user-profile,
     };
@@ -381,6 +388,10 @@ interface provider {
     set-media-saved: func(provider-id: string, account-id: string, collection: media-collection-ref, saved: bool) -> result<bool, string>;
     collection-recommendations: func(provider-id: string, account-id: string, request: collection-recommendation-request) -> result<list<collection-recommendation-item>, string>;
     get-user-profile: func(provider-id: string, account-id: string) -> result<user-profile, string>;
+
+    /// Optional provider-owned engagement counters for one track. Providers
+    /// that cannot expose a counter return null for that field.
+    get-track-engagement: func(provider-id: string, account-id: option<string>, track: source-track-ref) -> result<track-engagement, string>;
 
     cloud-library: func(provider-id: string, account-id: string, offset: u32, limit: u16) -> result<list<remote-track>, string>;
     liked-tracks: func(provider-id: string, account-id: string, offset: u32, limit: u16) -> result<list<remote-track>, string>;

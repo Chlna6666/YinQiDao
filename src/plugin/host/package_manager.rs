@@ -807,7 +807,7 @@ component = "provider.wasm"
 id = "io.yinqidao.netease"
 name = "网易云音乐"
 version = "0.1.0"
-abi_version = 2
+abi_version = 1
 description = "网易云测试插件"
 network_domains = ["music.163.com"]
 
@@ -858,7 +858,7 @@ component = "provider.wasm"
 id = "io.yinqidao.netease"
 name = "网易云音乐"
 version = "0.1.0"
-abi_version = 2
+abi_version = 1
 description = "网易云测试插件"
 network_domains = ["music.163.com"]
 

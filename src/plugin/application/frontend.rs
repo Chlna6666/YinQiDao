@@ -13,7 +13,7 @@ use super::{
         AccountState, ArtworkDescriptor, AuthChallenge, AuthMethod, AuthPollResult, KeyValue,
         LyricLine as PluginLyricLine, PluginAccount, PluginAccountPreference, PluginCapability,
         PluginLyricDocument, PluginRoute, ProviderAccount, RemoteTrack, RoutingPolicy, ServiceKind,
-        SourceTrackRef, StreamDescriptor, StreamRequest, TrackQuery,
+        SourceTrackRef, StreamDescriptor, StreamRequest, TrackEngagement, TrackQuery,
     },
     client::{PluginClientRegistry, PluginProviderClient},
     host::{
@@ -708,6 +708,26 @@ impl PluginServiceFrontend {
             }
             None => None,
         }
+    }
+
+    pub async fn track_engagement_for_route(
+        &self,
+        route: &PluginRoute,
+        source: &SourceTrackRef,
+    ) -> Result<TrackEngagement> {
+        self.validate_source_route(route, source, "读取互动数据")?;
+        let client = self.require_client()?;
+        self.runtime
+            .execute_guest_call(
+                PluginCallKey::provider(&route.plugin_id, &route.provider_id),
+                client.track_engagement(
+                    &route.plugin_id,
+                    &route.provider_id,
+                    Some(route.account_id.as_str()),
+                    source,
+                ),
+            )
+            .await
     }
 
     /// Resolve a remote playback descriptor on the ordinary async control path. The descriptor is

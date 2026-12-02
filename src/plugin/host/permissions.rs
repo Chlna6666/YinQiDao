@@ -484,7 +484,7 @@ component = "provider.wasm"
 id = "plugin.test"
 name = "Test"
 version = "0.1.0"
-abi_version = 2
+abi_version = 1
 description = "Test plugin"
 network_domains = ["api.example.com", "*.music.126.net"]
 

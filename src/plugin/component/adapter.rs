@@ -21,7 +21,7 @@ use crate::plugin::{
         PluginCapability, PluginLyricDocument, PluginManifest, ProviderAccount, ProviderDescriptor,
         RecognitionRequest, RecognitionResult, RecommendationItem, RecommendationRequest,
         RecommendationSurface, RemoteTrack, SourceTrackRef, StreamDescriptor, StreamRequest,
-        TrackQuery, UserProfile,
+        TrackEngagement, TrackQuery, UserProfile,
     },
     client::{PluginClientFuture, PluginProviderClient},
     host::catalog::PluginHostState,
@@ -676,6 +676,26 @@ impl PluginProviderClient for WasmtimeComponentAdapter {
         })
     }
 
+    fn track_engagement<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        provider_id: &'a str,
+        account_id: Option<&'a str>,
+        track: &'a SourceTrackRef,
+    ) -> PluginClientFuture<'a, TrackEngagement> {
+        Box::pin(async move {
+            let (mut store, instance) = self.instantiate(plugin_id).await?;
+            let wit_track: wit_types::SourceTrackRef = track.clone().into();
+            let stats = instance
+                .yinqidao_music_plugin_provider()
+                .call_get_track_engagement(&mut store, provider_id, account_id, &wit_track)
+                .await
+                .map_err(|e| anyhow!("调用插件 get_track_engagement 失败: {e}"))?
+                .map_err(|e| anyhow!("插件 get_track_engagement 业务错误: {e}"))?;
+            Ok(stats.into())
+        })
+    }
+
     fn cloud_library<'a>(
         &'a self,
         plugin_id: &'a str,
@@ -1184,6 +1204,15 @@ impl From<wit_types::UserProfile> for UserProfile {
             following_count: p.following_count,
             playlist_count: p.playlist_count,
             listen_count: p.listen_count,
+        }
+    }
+}
+
+impl From<wit_types::TrackEngagement> for TrackEngagement {
+    fn from(stats: wit_types::TrackEngagement) -> Self {
+        TrackEngagement {
+            like_count: stats.like_count,
+            comment_count: stats.comment_count,
         }
     }
 }

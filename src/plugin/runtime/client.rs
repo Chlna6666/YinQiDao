@@ -12,7 +12,7 @@ use super::abi::{
     MediaCollectionRef, PlaybackSignal, PlaylistDescriptor, PluginLyricDocument, PluginManifest,
     ProviderAccount, RecognitionRequest, RecognitionResult, RecommendationItem,
     RecommendationRequest, RemoteTrack, SourceTrackRef, StreamDescriptor, StreamRequest,
-    TrackQuery, UserProfile,
+    TrackEngagement, TrackQuery, UserProfile,
 };
 
 /// Future returned by the runtime-neutral provider client boundary.
@@ -244,6 +244,14 @@ pub trait PluginProviderClient: Send + Sync {
         provider_id: &'a str,
         account_id: &'a str,
     ) -> PluginClientFuture<'a, UserProfile>;
+
+    fn track_engagement<'a>(
+        &'a self,
+        plugin_id: &'a str,
+        provider_id: &'a str,
+        account_id: Option<&'a str>,
+        track: &'a SourceTrackRef,
+    ) -> PluginClientFuture<'a, TrackEngagement>;
 
     fn cloud_library<'a>(
         &'a self,

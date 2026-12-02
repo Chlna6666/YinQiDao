@@ -183,6 +183,38 @@ pub fn validate_account(provider_id: &str, account_id: &str) -> Result<bool, Str
     crate::auth::check_login_status(account_id)
 }
 
+pub fn track_engagement(
+    provider_id: &str,
+    account_id: Option<&str>,
+    track: &types::SourceTrackRef,
+) -> Result<types::TrackEngagement, String> {
+    ensure_source(provider_id, track)?;
+    let account_id =
+        account_id.ok_or_else(|| "网易云互动数据需要登录账号".to_string())?;
+    validate_account_id(account_id)?;
+    let id = numeric_source_id(&track.source_id)?;
+
+    // Comment total is public and authoritative for the song thread.
+    let comment_count = protocol::get(
+        account_id,
+        &format!("/api/v1/resource/comments/R_SO_4_{id}?limit=1&offset=0"),
+    )
+    .ok()
+    .and_then(|response| value_u64(&response, &["total"]));
+
+    // The per-song like count is not part of every public detail response;
+    // keep it optional instead of fabricating a value.
+    let like_count = song_detail(Some(account_id), &[id])
+        .ok()
+        .and_then(|songs| songs.first().cloned())
+        .and_then(|song| value_u64(&song, &["likedCount"]));
+
+    Ok(types::TrackEngagement {
+        like_count,
+        comment_count,
+    })
+}
+
 pub fn stream(
     provider_id: &str,
     account_id: &str,

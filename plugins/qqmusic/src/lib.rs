@@ -98,6 +98,14 @@ impl provider::Guest for QqMusicPlugin {
         music::artwork(&provider_id, account_id.as_deref(), &track)
     }
 
+    fn get_track_engagement(
+        provider_id: String,
+        account_id: Option<String>,
+        track: types::SourceTrackRef,
+    ) -> Result<types::TrackEngagement, String> {
+        api::track_engagement(&provider_id, account_id.as_deref(), &track)
+    }
+
     fn stream(
         provider_id: String,
         account_id: String,

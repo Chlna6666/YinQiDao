@@ -376,6 +376,12 @@ pub struct MusicApp {
     /// In-flight optimistic heart states. Kept separate from persisted config so
     /// an unrelated `save_config` cannot persist an unconfirmed provider write.
     online_like_optimistic: HashMap<crate::settings::SavedLikedSource, bool>,
+    /// Provider-owned like/comment counters for online tracks. Keyed by the
+    /// exact account/source so an old async result cannot overwrite another track.
+    online_engagement:
+        HashMap<crate::settings::SavedLikedSource, crate::plugin::abi::TrackEngagement>,
+    online_engagement_loading: HashSet<crate::settings::SavedLikedSource>,
+    online_engagement_generation: u64,
     online_like_loaded_accounts: HashSet<super::favorite_sync::LikeScope>,
     online_like_loading_accounts: HashSet<super::favorite_sync::LikeScope>,
     online_like_session_generation: u64,
@@ -1101,6 +1107,9 @@ impl MusicApp {
             pending_quality_resume: None,
             liked_sync_pending: HashSet::new(),
             online_like_optimistic: HashMap::new(),
+            online_engagement: HashMap::new(),
+            online_engagement_loading: HashSet::new(),
+            online_engagement_generation: 0,
             online_like_loaded_accounts: HashSet::new(),
             online_like_loading_accounts: HashSet::new(),
             online_like_session_generation: 0,
@@ -1160,6 +1169,9 @@ impl MusicApp {
         self.online_like_loaded_accounts.clear();
         self.online_like_loading_accounts.clear();
         self.online_like_optimistic.clear();
+        self.online_engagement.clear();
+        self.online_engagement_loading.clear();
+        self.online_engagement_generation = self.online_engagement_generation.wrapping_add(1);
         self.liked_sync_pending.clear();
         self.has_online_plugins = has_plugins;
         self.online_authenticated = is_auth;
@@ -1675,6 +1687,73 @@ impl MusicApp {
                 .then(|| self.is_online_track_liked(route, &remote.source));
         }
         (track.id >= 0).then(|| self.is_local_track_liked(track))
+    }
+
+    fn current_online_route_source(
+        &self,
+    ) -> Option<(
+        &crate::plugin::abi::PluginRoute,
+        &crate::plugin::abi::SourceTrackRef,
+    )> {
+        let track = self.snapshot.current_track.as_ref()?;
+        if let Some((route, source, _)) = self.online_playback_meta.get(&track.id) {
+            return Some((route, source));
+        }
+        self.online_remote_tracks
+            .get(&track.id)
+            .map(|(route, remote)| (route, &remote.source))
+    }
+
+    pub(crate) fn current_engagement(&self) -> Option<crate::plugin::abi::TrackEngagement> {
+        let (route, source) = self.current_online_route_source()?;
+        let key = super::favorite_sync::key(route, &source.source_id);
+        self.online_engagement.get(&key).copied()
+    }
+
+    /// Fetch optional like/comment counters off the UI thread. Results are
+    /// keyed by provider/account/source, so a late response for a previous
+    /// track can never replace the current track's counters.
+    fn refresh_current_engagement(&mut self, cx: &mut Context<Self>) {
+        let Some((route, source)) = self.current_online_route_source() else {
+            return;
+        };
+        let route = route.clone();
+        let source = source.clone();
+        let key = super::favorite_sync::key(&route, &source.source_id);
+        if self.online_engagement.contains_key(&key)
+            || !self.online_engagement_loading.insert(key.clone())
+        {
+            return;
+        }
+        let epoch = self.online_engagement_generation;
+        let task = Tokio::spawn_result(cx, async move {
+            let frontend = crate::plugin::frontend::global()
+                .ok_or_else(|| anyhow::anyhow!("插件前端尚未初始化"))?;
+            frontend.track_engagement_for_route(&route, &source).await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                if epoch != app.online_engagement_generation {
+                    return;
+                }
+                app.online_engagement_loading.remove(&key);
+                match result {
+                    Ok(stats) => {
+                        if app.online_engagement.len() >= 128 {
+                            app.online_engagement.clear();
+                        }
+                        app.online_engagement.insert(key, stats);
+                        app.sync_transport_control_surfaces(cx);
+                        app.notify_current_content_surface(cx);
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "读取在线歌曲互动数据失败");
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn current_liked_state(&self) -> Option<bool> {
@@ -5593,6 +5672,7 @@ impl MusicApp {
             self.last_polled_track_id = curr_track_id;
             self.request_current_artwork(cx);
             self.request_current_enrichment(cx);
+            self.refresh_current_engagement(cx);
         }
 
         self.update_system_media_async(cx);

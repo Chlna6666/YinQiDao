@@ -275,6 +275,59 @@ pub fn validate_account(provider_id: &str, account_id: &str) -> ApiResult<bool> 
     Ok(homepage.get("code").and_then(Value::as_i64) == Some(0))
 }
 
+pub fn track_engagement(
+    provider_id: &str,
+    account_id: Option<&str>,
+    track: &types::SourceTrackRef,
+) -> ApiResult<types::TrackEngagement> {
+    ensure_provider(provider_id)?;
+    ensure_source(provider_id, track)?;
+    let session = session_for(account_id, host::now_ms())?;
+    let g_tk = crypto::g_tk(session.qm_keyst.as_deref());
+    let mid = &track.source_id;
+
+    let comment_url = format!(
+        "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?g_tk={g_tk}&format=json&cid=205360772&reqtype=2&biztype=1&topid={mid}&cmd=8&needmusiccrit=0&pagenum=0&pagesize=1"
+    );
+    let comment_count = protocol::fcgi_get(&session, account_id, &comment_url)
+        .ok()
+        .and_then(|response| value_u64(&response, &["comment", "commenttotal"]));
+
+    // Like counters are not present in every QQ Music detail payload; parse
+    // known aliases and leave the field empty when the provider omits it.
+    let mut param = Map::new();
+    param.insert("song_mid".into(), Value::from(mid.clone()));
+    let detail = protocol::musicu(
+        &session,
+        account_id,
+        &[(
+            "detail",
+            "music.pf_song_detail_svr",
+            "get_song_detail_yqq",
+            Value::Object(param),
+        )],
+        false,
+    )
+    .ok();
+    let like_count = detail.as_ref().and_then(|value| {
+        for path in [
+            "/detail/data/track_info/favorite_count",
+            "/detail/data/track_info/like_count",
+            "/detail/data/track_info/liked_count",
+        ] {
+            if let Some(count) = value.pointer(path).and_then(Value::as_u64) {
+                return Some(count);
+            }
+        }
+        None
+    });
+
+    Ok(types::TrackEngagement {
+        like_count,
+        comment_count,
+    })
+}
+
 pub fn logout(provider_id: &str, account_id: &str) -> ApiResult<bool> {
     ensure_provider(provider_id)?;
     validate_account_id(account_id)?;

@@ -256,7 +256,7 @@ component = "provider.wasm"
 id = "plugin.test"
 name = "Test Provider"
 version = "0.1.0"
-abi_version = 2
+abi_version = 1
 network_domains = ["api.example.com"]
 
 [[providers]]

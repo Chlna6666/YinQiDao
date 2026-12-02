@@ -589,7 +589,7 @@ component = "provider.wasm"
 id = "test-plugin"
 name = "测试插件"
 version = "1.0.0"
-abi_version = 2
+abi_version = 1
 description = "这是一个测试插件"
 network_domains = ["api.example.com"]
 
