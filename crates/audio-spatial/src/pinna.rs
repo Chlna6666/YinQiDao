@@ -422,29 +422,29 @@ fn cue_shape(azimuth_radians: f32, elevation_radians: f32, spread: f32) -> Pinna
         // filter stage or changing the authored speaker geometry.
         center_hz: (9_800.0 + elevation_sin * 3_400.0 - rear * 2_700.0).clamp(4_800.0, 13_200.0),
         q: (1.12 + rear * 0.68 + elevation_abs * 0.52).clamp(0.90, 2.45),
-        depth_db: ((0.50 + rear * 3.85 + elevation_abs * 2.90 + elevation_down * 0.60)
+        depth_db: ((0.35 + rear * 2.80 + elevation_abs * 2.10 + elevation_down * 0.35)
             * sagittal_weight
             * spread_weight)
-            .clamp(0.0, 6.0),
+            .clamp(0.0, 4.8),
         // The middle landmark is deliberately signed: above gains presence while below becomes a
         // broad dip. This is more discriminative than the old always-positive shoulder, which made
         // upper/lower directions differ mostly by centre frequency and therefore sound too similar.
         shoulder_center_hz: (5_150.0 + elevation_sin * 2_200.0 - rear * 950.0)
             .clamp(2_500.0, 7_800.0),
         shoulder_q: (0.68 + rear * 0.22 + elevation_abs * 0.32).clamp(0.60, 1.38),
-        shoulder_gain_db: ((0.10 + rear * 0.72 + elevation_up * 2.75 - elevation_down * 1.35)
+        shoulder_gain_db: ((0.10 + rear * 0.55 + elevation_up * 2.40 - elevation_down * 0.95)
             * sagittal_weight
             * spread_weight)
-            .clamp(-1.8, 3.0),
+            .clamp(-1.3, 2.8),
         // The lower ridge supplies an independent signed landmark so a listener does not need to
         // infer elevation from treble brightness alone. It remains modest enough to avoid becoming
         // an obvious EQ sweep on music programme.
         ridge_center_hz: (2_800.0 + elevation_sin * 1_150.0 - rear * 500.0).clamp(1_300.0, 4_200.0),
         ridge_q: (0.62 + rear * 0.18 + elevation_abs * 0.24).clamp(0.55, 1.20),
-        ridge_gain_db: ((elevation_up * 2.20 - elevation_down * 1.85 - rear * 1.35)
+        ridge_gain_db: ((elevation_up * 1.90 - elevation_down * 1.25 - rear * 0.95)
             * sagittal_weight
             * spread_weight)
-            .clamp(-2.5, 2.3),
+            .clamp(-1.9, 2.1),
         ear_lateral: lateral_signed * (1.0 - spread * 0.70),
     }
 }
@@ -516,23 +516,15 @@ fn flush_denormal(value: f32) -> f32 {
 mod tests {
     use super::*;
 
-    fn coefficient_distance_from_identity(coefficients: BiquadCoefficients) -> f32 {
-        (coefficients.b0 - 1.0).abs()
-            + coefficients.b1.abs()
-            + coefficients.b2.abs()
-            + coefficients.a1.abs()
-            + coefficients.a2.abs()
-    }
-
     #[test]
     fn rear_cue_is_deeper_and_lower_than_front() {
         let front = cue_shape(0.0, 0.0, 0.0);
         let rear = cue_shape(PI, 0.0, 0.0);
-        assert!(rear.depth_db > front.depth_db + 3.0);
+        assert!(rear.depth_db > front.depth_db + 2.5);
         assert!(rear.center_hz < front.center_hz - 2_000.0);
-        assert!(rear.shoulder_gain_db > front.shoulder_gain_db + 0.6);
+        assert!(rear.shoulder_gain_db > front.shoulder_gain_db + 0.45);
         assert!(rear.ridge_center_hz < front.ridge_center_hz - 400.0);
-        assert!(rear.ridge_gain_db < front.ridge_gain_db - 1.0);
+        assert!(rear.ridge_gain_db < front.ridge_gain_db - 0.8);
     }
 
     #[test]
@@ -543,7 +535,7 @@ mod tests {
         assert!(above.shoulder_center_hz > below.shoulder_center_hz + 3_000.0);
         assert!(above.shoulder_gain_db > below.shoulder_gain_db + 2.5);
         assert!(above.ridge_center_hz > below.ridge_center_hz + 1_700.0);
-        assert!(above.ridge_gain_db > below.ridge_gain_db + 3.2);
+        assert!(above.ridge_gain_db > below.ridge_gain_db + 2.8);
         assert!(above.depth_db > 1.5);
         assert!(below.depth_db > 1.5);
     }
@@ -555,7 +547,7 @@ mod tests {
         assert!(above.shoulder_gain_db > 1.0);
         assert!(below.shoulder_gain_db < -0.5);
         assert!(above.ridge_gain_db > 1.3);
-        assert!(below.ridge_gain_db < -1.0);
+        assert!(below.ridge_gain_db < -0.8);
     }
 
     #[test]
@@ -585,14 +577,13 @@ mod tests {
         assert_eq!(reflection.right_shoulder, BiquadCoefficients::IDENTITY);
         assert_eq!(reflection.left_ridge, BiquadCoefficients::IDENTITY);
         assert_eq!(reflection.right_ridge, BiquadCoefficients::IDENTITY);
+        // A peaking notch at its centre is approximately `b0`; comparing distance from unity is a
+        // monotonic proxy for depth, unlike summing all coefficients (which grows with Q/shape).
         assert!(
-            coefficient_distance_from_identity(reflection.left)
-                < coefficient_distance_from_identity(direct.left)
+            (reflection.left.b0 - 1.0).abs() < (direct.left.b0 - 1.0).abs(),
+            "reflection notch must be shallower than the direct notch"
         );
-        assert!(
-            coefficient_distance_from_identity(reflection.right)
-                < coefficient_distance_from_identity(direct.right)
-        );
+        assert!((reflection.right.b0 - 1.0).abs() < (direct.right.b0 - 1.0).abs());
     }
 
     #[test]

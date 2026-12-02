@@ -497,7 +497,7 @@ pub(super) fn spatial_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl 
     let mut virtual_beds = div().flex().flex_wrap().items_center().gap_2();
     for (mode, label) in [
         (VirtualBedMode::Auto, "Auto 自动"),
-        (VirtualBedMode::Off, "Off 双声源"),
+        (VirtualBedMode::Off, "Off 直通"),
         (VirtualBedMode::Surround5_1, "5.1"),
         (VirtualBedMode::Surround7_1, "7.1"),
         (VirtualBedMode::Surround5_1_2, "5.1.2"),
@@ -681,7 +681,7 @@ pub(super) fn spatial_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl 
                     .gap_2()
                     .child(label_block(
                         "Stereo Virtual Speaker Bed",
-                        "仅用于 Mono/Stereo。Auto 按当前空间参数选择内部虚拟声床；Off 保留原始 L/R 双声源。这里不会声明现有多声道 PCM 的 speaker layout。",
+                        "仅用于 Mono/Stereo。Auto 按当前空间参数选择内部虚拟声床；Off 使用双耳直通，保留 L/R 差异并以相位安全的 M/S 侧场扩展空间，不合成虚拟音箱。这里不会声明现有多声道 PCM 的 speaker layout。",
                     ))
                     .child(virtual_beds),
             )

@@ -13,7 +13,9 @@ use crate::{
 
 const SPEED_OF_SOUND_M_S: f32 = 343.0;
 const HEAD_RADIUS_M: f32 = 0.0875;
-const COMMON_CAUSAL_DELAY_SAMPLES: f32 = 2.0;
+/// Fixed causal delay applied to every rendered source so fractional ITD reads always have
+/// enough history. Dry/wet mixers must delay the dry path by the same amount.
+pub const COMMON_CAUSAL_DELAY_SAMPLES: usize = 2;
 const MAX_DISTANCE_METERS: f32 = 32.0;
 const NEAR_FIELD_FULL_METERS: f32 = 0.25;
 const NEAR_FIELD_FADE_METERS: f32 = 1.20;
@@ -540,7 +542,7 @@ impl CpuRenderer {
                     let sample = sanitize_sample(input[input_index]);
                     input_index += input_stride;
                     state.delay.push(sample);
-                    let delayed = state.delay.read(COMMON_CAUSAL_DELAY_SAMPLES);
+                    let delayed = state.delay.read(COMMON_CAUSAL_DELAY_SAMPLES as f32);
                     state.lfe_state += lfe_alpha * (delayed - state.lfe_state);
                     let value = state.lfe_state * gain;
                     state.scratch_left[frame] = value;
@@ -698,13 +700,13 @@ fn parameters_for_pose(
         far_itd_samples + (geometric_itd_samples - far_itd_samples) * (near_field_amount * 0.35);
     let (left_delay, right_delay) = if azimuth >= 0.0 {
         (
-            COMMON_CAUSAL_DELAY_SAMPLES + itd_samples,
-            COMMON_CAUSAL_DELAY_SAMPLES,
+            COMMON_CAUSAL_DELAY_SAMPLES as f32 + itd_samples,
+            COMMON_CAUSAL_DELAY_SAMPLES as f32,
         )
     } else {
         (
-            COMMON_CAUSAL_DELAY_SAMPLES,
-            COMMON_CAUSAL_DELAY_SAMPLES + itd_samples,
+            COMMON_CAUSAL_DELAY_SAMPLES as f32,
+            COMMON_CAUSAL_DELAY_SAMPLES as f32 + itd_samples,
         )
     };
 
@@ -736,12 +738,12 @@ fn parameters_for_pose(
         finite_or_zero(pose.gain).clamp(0.0, 4.0) * distance_gain * rear_gain * elevation_gain;
 
     let near_cutoff = (20_000.0
-        - rear * 4_200.0
-        - elevation_up * 900.0
-        - elevation_down * 1_700.0
-        - air_amount * 6_500.0)
+        - rear * 3_000.0
+        - elevation_up * 800.0
+        - elevation_down * 1_000.0
+        - air_amount * 5_000.0)
         .clamp(4_500.0, 20_000.0);
-    let far_cutoff = (near_cutoff - lateral * 9_500.0).clamp(3_200.0, 20_000.0);
+    let far_cutoff = (near_cutoff - lateral * 8_500.0).clamp(3_200.0, 20_000.0);
     let near_alpha = one_pole_alpha(sample_rate, near_cutoff);
     let far_alpha = one_pole_alpha(sample_rate, far_cutoff);
 

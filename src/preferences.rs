@@ -156,7 +156,9 @@ impl MusicApp {
         self.send(PlayerCommand::SetSpatial(self.config.spatial.clone()));
         self.persist_audio_preferences();
         self.status = match mode {
-            VirtualBedMode::Off => "Stereo Virtual Bed 已关闭；Mono/Stereo 保留双声源".into(),
+            VirtualBedMode::Off => {
+                "Stereo Virtual Bed 已关闭；Mono/Stereo 使用双耳直通与 M/S 侧场".into()
+            }
             VirtualBedMode::Auto => "Stereo Virtual Bed 已切换为自动".into(),
             _ => format!("Stereo Virtual Bed 已切换为 {mode:?}"),
         };

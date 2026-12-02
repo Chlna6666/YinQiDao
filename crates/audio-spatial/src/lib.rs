@@ -38,4 +38,5 @@ pub use layout::{ChannelLayout, ChannelRole, SourceKind, Speaker, SpeakerLayout}
 pub use listener_control::{reset_runtime_listener_pose, set_runtime_listener_pose};
 pub use pinna::{PinnaCueTelemetry, pinna_cue_telemetry};
 pub use pose::{DEFAULT_HEAD_RADIUS_M, ListenerPose, RoomPose, SourcePose, Vec3};
+pub use renderer::COMMON_CAUSAL_DELAY_SAMPLES;
 pub use trajectory::{Trajectory, TrajectoryKind};

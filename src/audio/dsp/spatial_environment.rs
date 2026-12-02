@@ -1,14 +1,14 @@
 use crate::model::SpatialSettings;
 use yinqidao_audio_spatial::EnvironmentSettings;
 
-const MAX_ENVIRONMENT_MIX: f32 = 0.16;
+const MAX_ENVIRONMENT_MIX: f32 = 0.34;
 
 /// Convert user-facing spatial controls into the acoustic environment shared by stereo virtualization
 /// and authored native multichannel rendering. The listener-centric spherical direct field is the
 /// primary localization layer; rectangular early reflections and the late field are deliberately
-/// kept as a lower-level room-acoustics layer so six room planes cannot dominate the perceived 3D
-/// geometry. Disabling spatial effects keeps the mandatory native binaural renderer alive, but
-/// removes synthetic early/late room energy.
+/// kept below it so six room planes cannot dominate the perceived 3D geometry. Disabling spatial
+/// effects keeps the mandatory native binaural renderer alive, but removes synthetic early/late
+/// room energy.
 pub(crate) fn spatial_environment_settings(settings: &SpatialSettings) -> EnvironmentSettings {
     let room_size = settings.room_size.clamp(0.0, 1.0);
     // Large rooms used to drive the FDN and wall filters too dark: the 0.34 base plus a 0.28
@@ -17,10 +17,15 @@ pub(crate) fn spatial_environment_settings(settings: &SpatialSettings) -> Enviro
     // loss while preserving enough upper-mid/high-frequency energy for binaural externalization.
     let damping =
         (0.20 + room_size * 0.18 + settings.distance.clamp(0.0, 1.0) * 0.10).clamp(0.0, 1.0);
+    // The old 0.16 ceiling made every spacious preset share nearly the same early field: depth and
+    // room controls moved the value by a few hundredths, below audibility behind a 0.6 wet mix.
+    // Raise the room layer until ConcertHall/LiveConcert/Immersive are clearly enveloping while
+    // Studio remains intimate. These gains stay below the direct binaural field, so localization is
+    // not washed out.
     let mix = if settings.enabled {
-        (settings.depth.clamp(0.0, 1.0) * 0.085
-            + room_size * 0.072
-            + settings.immersive_3d.clamp(0.0, 1.0) * 0.024)
+        (settings.depth.clamp(0.0, 1.0) * 0.16
+            + room_size * 0.14
+            + settings.immersive_3d.clamp(0.0, 1.0) * 0.05)
             .clamp(0.0, MAX_ENVIRONMENT_MIX)
     } else {
         0.0
@@ -54,7 +59,8 @@ mod tests {
         let environment = spatial_environment_settings(&settings);
         assert!(environment.mix > 0.0);
         assert!(environment.mix <= MAX_ENVIRONMENT_MIX);
-        assert!(environment.mix < settings.mix * 0.30);
+        assert!(environment.mix < settings.mix * 0.45);
+        assert!(environment.mix > settings.mix * 0.20);
         assert!((0.0..=1.0).contains(&environment.room_size));
         assert!((0.0..=1.0).contains(&environment.damping));
     }

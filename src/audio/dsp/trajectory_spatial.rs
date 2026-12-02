@@ -10,21 +10,13 @@ mod stereo_virtual_bed;
 use crate::model::{SpatialMotionMode, SpatialSettings, VirtualBedMode};
 use stereo_virtual_bed::StereoVirtualBed;
 use yinqidao_audio_spatial::{
-    ChannelLayout, EngineConfig, EnvironmentSettings, MAX_DEBUG_SOURCES, SourceActivity,
-    SourcePose, SpatialDebugSnapshot, SpatialEngine, SpeakerBedGeometry, SpeakerLayout, Trajectory,
-    TrajectoryKind, Vec3,
+    COMMON_CAUSAL_DELAY_SAMPLES, ChannelLayout, EngineConfig, EnvironmentSettings,
+    MAX_DEBUG_SOURCES, SourceActivity, SourcePose, SpatialDebugSnapshot, SpatialEngine,
+    SpeakerBedGeometry, SpeakerLayout, Trajectory, TrajectoryKind, Vec3,
 };
 
 const MIN_TRAJECTORY_RADIUS_METERS: f32 = 0.45;
-const TRAJECTORY_RADIUS_RANGE_METERS: f32 = 0.85;
-const MIN_STEREO_HALF_ANGLE_DEGREES: f32 = 16.0;
-const STEREO_HALF_ANGLE_RANGE_DEGREES: f32 = 44.0;
-const STEREO_DEPTH_AZIMUTH_RANGE_DEGREES: f32 = 16.0;
-const STEREO_IMMERSIVE_AZIMUTH_RANGE_DEGREES: f32 = 44.0;
-const MAX_STEREO_HALF_ANGLE_DEGREES: f32 = 120.0;
-const STEREO_DEPTH_ELEVATION_RANGE_DEGREES: f32 = 10.0;
-const STEREO_IMMERSIVE_ELEVATION_RANGE_DEGREES: f32 = 34.0;
-const MAX_STEREO_ELEVATION_DEGREES: f32 = 42.0;
+const TRAJECTORY_RADIUS_RANGE_METERS: f32 = 0.55;
 const STATIC_VIRTUAL_FRONT_ELEVATION_DEGREES: f32 = 8.0;
 const STATIC_VIRTUAL_SURROUND_ELEVATION_DEGREES: f32 = -22.0;
 const STATIC_VIRTUAL_REAR_ELEVATION_DEGREES: f32 = -32.0;
@@ -32,16 +24,15 @@ const STATIC_VIRTUAL_TOP_ELEVATION_DEGREES: f32 = 14.0;
 const MIN_STEREO_DISTANCE_METERS: f32 = 0.72;
 const STEREO_DISTANCE_RANGE_METERS: f32 = 2.00;
 const MAX_TRAJECTORY_SEGMENT_DEGREES: f32 = 1.0;
-const STEREO_SOURCE_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
 const MAX_VIRTUAL_BED_CHANNELS: usize = 12;
 const TONAL_INFRA_HZ: f32 = 24.0;
 const TONAL_SUB_HZ: f32 = 105.0;
 const TONAL_PUNCH_HZ: f32 = 240.0;
 const TONAL_AIR_HZ: f32 = 5_600.0;
 const TONAL_CONTROL_SMOOTH_SECONDS: f32 = 0.015;
-const MAX_SUB_FOUNDATION_DB: f32 = 9.0;
-const MAX_BASS_PUNCH_DB: f32 = 4.5;
-const MAX_AIR_PRESENCE_DB: f32 = 3.0;
+const MAX_SUB_FOUNDATION_DB: f32 = 3.5;
+const MAX_BASS_PUNCH_DB: f32 = 2.0;
+const MAX_AIR_PRESENCE_DB: f32 = 1.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TrajectorySignature {
@@ -100,7 +91,6 @@ pub(crate) fn apply_scene_motion_settings(engine: &mut SpatialEngine, settings: 
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FieldSignature {
-    width: f32,
     crossfeed: f32,
     distance: f32,
     depth: f32,
@@ -110,7 +100,6 @@ struct FieldSignature {
 impl FieldSignature {
     fn from_settings(settings: &SpatialSettings) -> Self {
         Self {
-            width: settings.width,
             crossfeed: settings.crossfeed,
             distance: settings.distance,
             depth: settings.depth,
@@ -121,41 +110,14 @@ impl FieldSignature {
 
 #[derive(Clone, Copy, Debug)]
 struct StereoField {
-    half_angle_sin: f32,
-    half_angle_cos: f32,
-    elevation_sin: f32,
-    elevation_cos: f32,
     distance_meters: f32,
-    gain: f32,
     spread: f32,
 }
 
 impl StereoField {
     fn from_settings(settings: &SpatialSettings) -> Self {
-        let width = settings.width.clamp(0.0, 1.0);
         let depth = settings.depth.clamp(0.0, 1.0);
         let immersive = settings.immersive_3d.clamp(0.0, 1.0);
-        let effective_width = width * (1.0 - settings.crossfeed.clamp(0.0, 1.0) * 0.24);
-
-        // The authored stereo pair lives on a listener-centric spherical shell rather than a
-        // horizontal ring. Strong Immersive settings are allowed well into the rear hemisphere so
-        // a static scene can feel panoramic without requiring a rotating 8D trajectory.
-        let half_angle_degrees = (MIN_STEREO_HALF_ANGLE_DEGREES
-            + effective_width * STEREO_HALF_ANGLE_RANGE_DEGREES
-            + depth * STEREO_DEPTH_AZIMUTH_RANGE_DEGREES
-            + immersive * STEREO_IMMERSIVE_AZIMUTH_RANGE_DEGREES)
-            .clamp(MIN_STEREO_HALF_ANGLE_DEGREES, MAX_STEREO_HALF_ANGLE_DEGREES);
-        let (half_angle_sin, half_angle_cos) = half_angle_degrees.to_radians().sin_cos();
-
-        // Opposite elevations keep the authored stereo centroid stable while strong immersive
-        // scenes now reach a substantially larger vertical aperture. The direct renderer's pinna
-        // cues still provide the actual above/below discrimination; this only supplies real 3D
-        // geometry instead of trying to fake height with EQ alone.
-        let elevation_degrees = (depth * STEREO_DEPTH_ELEVATION_RANGE_DEGREES
-            + immersive * STEREO_IMMERSIVE_ELEVATION_RANGE_DEGREES)
-            .clamp(0.0, MAX_STEREO_ELEVATION_DEGREES);
-        let (elevation_sin, elevation_cos) = elevation_degrees.to_radians().sin_cos();
-
         let distance_meters = MIN_STEREO_DISTANCE_METERS
             + settings.distance.clamp(0.0, 1.0) * STEREO_DISTANCE_RANGE_METERS
             + depth * 0.24;
@@ -164,12 +126,7 @@ impl StereoField {
         let spread =
             (0.035 + immersive * 0.14 + settings.crossfeed.clamp(0.0, 1.0) * 0.07).clamp(0.0, 0.25);
         Self {
-            half_angle_sin,
-            half_angle_cos,
-            elevation_sin,
-            elevation_cos,
             distance_meters,
-            gain: STEREO_SOURCE_GAIN,
             spread,
         }
     }
@@ -215,23 +172,6 @@ fn static_virtual_bed_geometry(settings: &SpatialSettings, dynamic: bool) -> Spe
         surround_elevation_offset_degrees: STATIC_VIRTUAL_SURROUND_ELEVATION_DEGREES * vertical,
         rear_elevation_offset_degrees: STATIC_VIRTUAL_REAR_ELEVATION_DEGREES * vertical,
         top_elevation_offset_degrees: STATIC_VIRTUAL_TOP_ELEVATION_DEGREES * vertical,
-    }
-}
-
-/// Strip only the static stereo elevation when a two-source fallback is following a moving
-/// trajectory. Azimuth, distance, gain and spread remain untouched; the trajectory's own signed Y
-/// excursion becomes the sole vertical motion source. Static Stereo keeps the full calibrated
-/// opposite-elevation aperture.
-#[inline]
-fn stereo_field_for_render(field: StereoField, dynamic: bool) -> StereoField {
-    if dynamic {
-        StereoField {
-            elevation_sin: 0.0,
-            elevation_cos: 1.0,
-            ..field
-        }
-    } else {
-        field
     }
 }
 
@@ -384,6 +324,173 @@ impl StereoTonalAnchor {
 }
 
 #[derive(Clone, Debug)]
+struct Decorrelator {
+    buffer: Vec<f32>,
+    cursor: usize,
+    feedback: f32,
+}
+
+impl Decorrelator {
+    fn new(sample_rate: u32, delay_seconds: f32, feedback: f32) -> Self {
+        let capacity = ((sample_rate.max(1) as f32 * delay_seconds).round() as usize + 2).max(8);
+        Self {
+            buffer: vec![0.0; capacity],
+            cursor: 0,
+            feedback: feedback.clamp(-0.95, 0.95),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.buffer.fill(0.0);
+        self.cursor = 0;
+    }
+
+    /// First-order allpass: flat magnitude, frequency-dependent phase. Two different allpass
+    /// lengths decorrelate the mono/centre component without adding an audible Haas echo.
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        let delayed = self.buffer[self.cursor];
+        let output = delayed - self.feedback * input;
+        self.buffer[self.cursor] = input + self.feedback * output;
+        self.cursor += 1;
+        if self.cursor == self.buffer.len() {
+            self.cursor = 0;
+        }
+        output
+    }
+}
+
+/// Restores the envelopment the binaural wet path loses when symmetric sources are summed.
+/// Side energy is expanded from the authored difference, and a decorrelated high-mid ambience is
+/// synthesized from the centre so mono/centre-heavy programme still fills the sphere.
+#[derive(Clone, Debug)]
+struct StereoEnvelopment {
+    allpass_a: Decorrelator,
+    allpass_b: Decorrelator,
+    highpass_state: f32,
+    highpass_alpha: f32,
+    control_alpha: f32,
+    side_boost: f32,
+    ambience_gain: f32,
+}
+
+impl StereoEnvelopment {
+    fn new(sample_rate: u32) -> Self {
+        let sample_rate = sample_rate.max(1);
+        let sample_rate_f32 = sample_rate as f32;
+        Self {
+            allpass_a: Decorrelator::new(sample_rate, 0.0071, 0.58),
+            allpass_b: Decorrelator::new(sample_rate, 0.0113, -0.62),
+            highpass_state: 0.0,
+            highpass_alpha: one_pole_alpha(sample_rate_f32, 260.0),
+            control_alpha: 1.0 - (-1.0 / (sample_rate_f32 * 0.015).max(1.0)).exp(),
+            side_boost: 0.0,
+            ambience_gain: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.allpass_a.reset();
+        self.allpass_b.reset();
+        self.highpass_state = 0.0;
+        self.side_boost = 0.0;
+        self.ambience_gain = 0.0;
+    }
+
+    #[inline]
+    fn enhance(
+        &mut self,
+        dry_left: f32,
+        dry_right: f32,
+        wet_left: f32,
+        wet_right: f32,
+        settings: &SpatialSettings,
+        wet_mix: f32,
+    ) -> (f32, f32) {
+        let width = settings.width.clamp(0.0, 1.0);
+        let depth = settings.depth.clamp(0.0, 1.0);
+        let immersive = settings.immersive_3d.clamp(0.0, 1.0);
+        let room = settings.room_size.clamp(0.0, 1.0);
+        let wet_mix = wet_mix.clamp(0.0, 1.0);
+
+        // Side restoration is deliberately stronger than a plain M/S widen: the binaural path
+        // loses several dB of difference when L/R sources are summed at the ears.
+        // Static M/S restoration gives spaciousness, but during scene motion it becomes a
+        // stationary image that masks the moving wet field. Fade the authored/diffuse side as
+        // motion intensity rises so the rotating HRTF scene stays dominant.
+        let motion = if settings.motion_mode == SpatialMotionMode::Static {
+            0.0
+        } else {
+            settings.motion_intensity.clamp(0.0, 1.0)
+        };
+        let static_side_scale = 1.0 - motion * 0.65;
+        let target_side =
+            (wet_mix * (1.0 + width * 0.55 + immersive * 0.45 + depth * 0.15) * static_side_scale)
+                .clamp(0.0, 1.65);
+        let target_ambience = (wet_mix
+            * (0.06 + width * 0.18 + immersive * 0.34 + depth * 0.14 + room * 0.16)
+            * static_side_scale)
+            .clamp(0.0, 0.52);
+        self.side_boost += self.control_alpha * (target_side - self.side_boost);
+        self.ambience_gain += self.control_alpha * (target_ambience - self.ambience_gain);
+
+        let mid = (dry_left + dry_right) * 0.5;
+        self.highpass_state += self.highpass_alpha * (mid - self.highpass_state);
+        let high_mid = mid - self.highpass_state;
+        let decor_left = self.allpass_a.process(high_mid);
+        let decor_right = self.allpass_b.process(high_mid);
+        let authored_side = (dry_left - dry_right) * 0.5 * self.side_boost;
+        // Inject the diffuse field as pure side. Summing two differently phased copies into L and R
+        // also adds a common mid term, which comb-filters the direct sound at 2–8 kHz. Taking the
+        // difference keeps the mid magnitude untouched and survives mono fold-down.
+        let diffuse_side = (decor_left - decor_right) * 0.5 * self.ambience_gain;
+
+        (
+            wet_left + authored_side + diffuse_side,
+            wet_right - authored_side - diffuse_side,
+        )
+    }
+}
+
+/// Delays the dry programme by the spatial engine's fixed causal latency so the dry/wet sum is
+/// phase-aligned. Without this, the two-sample wet delay turns into a 180 degree phase inversion
+/// at 12 kHz and a broad 2–5 kHz comb once dry and wet are mixed.
+#[derive(Clone, Debug)]
+struct DryAligner {
+    left: Vec<f32>,
+    right: Vec<f32>,
+    cursor: usize,
+}
+
+impl DryAligner {
+    fn new() -> Self {
+        Self {
+            left: vec![0.0; COMMON_CAUSAL_DELAY_SAMPLES.max(1)],
+            right: vec![0.0; COMMON_CAUSAL_DELAY_SAMPLES.max(1)],
+            cursor: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+        self.cursor = 0;
+    }
+
+    #[inline]
+    fn align(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let delayed = (self.left[self.cursor], self.right[self.cursor]);
+        self.left[self.cursor] = left;
+        self.right[self.cursor] = right;
+        self.cursor += 1;
+        if self.cursor == self.left.len() {
+            self.cursor = 0;
+        }
+        delayed
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct StereoSpatializer {
     sample_rate: u32,
     block_frames: usize,
@@ -397,7 +504,10 @@ pub(crate) struct StereoSpatializer {
     virtual_bed_layout: Option<ChannelLayout>,
     virtual_bed_scratch: Vec<f32>,
     wet_scratch: Vec<f32>,
+    mid_scratch: Vec<f32>,
     tonal_anchor: StereoTonalAnchor,
+    envelopment: StereoEnvelopment,
+    dry_alignment: DryAligner,
 }
 
 impl StereoSpatializer {
@@ -414,12 +524,7 @@ impl StereoSpatializer {
             trajectory_signature: None,
             field_signature: None,
             field: StereoField {
-                half_angle_sin: 0.5,
-                half_angle_cos: 0.866_025_4,
-                elevation_sin: 0.0,
-                elevation_cos: 1.0,
                 distance_meters: 1.0,
-                gain: STEREO_SOURCE_GAIN,
                 spread: 0.1,
             },
             environment_signature: None,
@@ -427,7 +532,10 @@ impl StereoSpatializer {
             virtual_bed_layout: None,
             virtual_bed_scratch: vec![0.0; block_frames.saturating_mul(MAX_VIRTUAL_BED_CHANNELS)],
             wet_scratch: vec![0.0; block_frames.saturating_mul(2)],
+            mid_scratch: vec![0.0; block_frames.saturating_mul(2)],
             tonal_anchor: StereoTonalAnchor::new(sample_rate),
+            envelopment: StereoEnvelopment::new(sample_rate),
+            dry_alignment: DryAligner::new(),
         })
     }
 
@@ -435,6 +543,8 @@ impl StereoSpatializer {
         self.engine.reset();
         self.virtual_bed.reset();
         self.tonal_anchor.reset();
+        self.envelopment.reset();
+        self.dry_alignment.reset();
         if let Some(trajectory) = self.trajectory.as_mut() {
             trajectory.reset();
         }
@@ -459,6 +569,8 @@ impl StereoSpatializer {
     ) -> bool {
         if !settings.enabled || samples.is_empty() {
             self.tonal_anchor.reset();
+            self.envelopment.reset();
+            self.dry_alignment.reset();
             return true;
         }
         if samples.len() % 2 != 0 {
@@ -474,6 +586,8 @@ impl StereoSpatializer {
         let wet_mix = stereo_wet_mix(settings, dynamic);
         if wet_mix <= 1.0e-5 {
             self.tonal_anchor.reset();
+            self.envelopment.reset();
+            self.dry_alignment.reset();
             return true;
         }
         let tonal_target = StereoTonalTarget::from_settings(settings, wet_mix);
@@ -485,12 +599,13 @@ impl StereoSpatializer {
         }
 
         if let Some(layout) = virtual_layout {
-            // The native engine owns motion for a speaker bed. Clear the legacy two-source
-            // trajectory so there is exactly one sample clock and exactly one spatialization pass.
+            // The native engine owns motion for a speaker bed. Clear the direct-path trajectory
+            // so there is exactly one sample clock and exactly one spatialization pass.
             self.ensure_trajectory(None);
             apply_scene_motion_settings(&mut self.engine, settings);
             return self.process_virtual_bed(
                 samples,
+                settings,
                 layout,
                 virtual_geometry,
                 wet_mix,
@@ -502,31 +617,45 @@ impl StereoSpatializer {
         self.ensure_trajectory(trajectory_signature);
         let segment_frames =
             trajectory_segment_frames(self.sample_rate, self.block_frames, trajectory_signature);
-        let pair_field = stereo_field_for_render(self.field, dynamic);
-
+        let pair_field = self.field;
         let dry_mix = 1.0 - wet_mix;
+        let trim = spatial_output_trim(wet_mix);
         let total_frames = samples.len() / 2;
         let mut frame_offset = 0usize;
 
         while frame_offset < total_frames {
             let frames = (total_frames - frame_offset).min(segment_frames);
             let sample_start = frame_offset * 2;
-            let sample_end = sample_start + frames * 2;
             let (center_start, center_end) = if let Some(trajectory) = self.trajectory.as_mut() {
                 trajectory.next_segment(frames)
             } else {
                 let center = SourcePose::new(Vec3::new(0.0, 0.0, pair_field.distance_meters));
                 (center, center)
             };
-            let (left_start, right_start) = stereo_pair(center_start, pair_field);
-            let (left_end, right_end) = stereo_pair(center_end, pair_field);
-
+            // A correlated L/R pair rendered through two HRTFs and summed at each ear creates a
+            // deep mid-high comb (measured -6..-12 dB around 2–5 kHz) and a narrower image. Render
+            // the centre image once, then restore the authored difference as a phase-flat M/S
+            // side field. This keeps the spatial colour while preserving programme timbre.
+            for frame in 0..frames {
+                let index = sample_start + frame * 2;
+                let mid = (samples[index] + samples[index + 1]) * 0.25;
+                self.mid_scratch[frame * 2] = mid;
+                self.mid_scratch[frame * 2 + 1] = mid;
+            }
+            let left_pose = SourcePose {
+                spread: pair_field.spread,
+                ..center_start
+            };
+            let left_end = SourcePose {
+                spread: pair_field.spread,
+                ..center_end
+            };
             let rendered = self.engine.render_interleaved_stereo_pair(
-                &samples[sample_start..sample_end],
-                left_start,
+                &self.mid_scratch[..frames * 2],
+                left_pose,
                 left_end,
-                right_start,
-                right_end,
+                left_pose,
+                left_end,
                 &mut self.wet_scratch[..frames * 2],
             );
             if rendered.is_err() {
@@ -535,17 +664,23 @@ impl StereoSpatializer {
             for frame in 0..frames {
                 let output_index = sample_start + frame * 2;
                 let wet_index = frame * 2;
+                let dry_left = samples[output_index];
+                let dry_right = samples[output_index + 1];
+                let (dry_left, dry_right) = self.dry_alignment.align(dry_left, dry_right);
                 let (left, right) = self.tonal_anchor.mix_pair(
-                    samples[output_index],
-                    samples[output_index + 1],
+                    dry_left,
+                    dry_right,
                     self.wet_scratch[wet_index],
                     self.wet_scratch[wet_index + 1],
                     dry_mix,
                     wet_mix,
                     tonal_target,
                 );
-                samples[output_index] = left;
-                samples[output_index + 1] = right;
+                let (left, right) = self
+                    .envelopment
+                    .enhance(dry_left, dry_right, left, right, settings, wet_mix);
+                samples[output_index] = left * trim;
+                samples[output_index + 1] = right * trim;
             }
             frame_offset += frames;
         }
@@ -555,6 +690,7 @@ impl StereoSpatializer {
     fn process_virtual_bed(
         &mut self,
         samples: &mut [f32],
+        settings: &SpatialSettings,
         layout: ChannelLayout,
         geometry: SpeakerBedGeometry,
         wet_mix: f32,
@@ -565,6 +701,7 @@ impl StereoSpatializer {
             return false;
         }
         let dry_mix = 1.0 - wet_mix;
+        let trim = spatial_output_trim(wet_mix);
         let total_frames = samples.len() / 2;
         let mut frame_offset = 0usize;
 
@@ -586,7 +723,7 @@ impl StereoSpatializer {
             }
             if self
                 .engine
-                .render_interleaved_layout_with_geometry(
+                .render_interleaved_virtual_bed_with_geometry(
                     &self.virtual_bed_scratch[..virtual_samples],
                     layout,
                     geometry,
@@ -599,17 +736,23 @@ impl StereoSpatializer {
             for frame in 0..frames {
                 let output_index = sample_start + frame * 2;
                 let wet_index = frame * 2;
+                let dry_left = samples[output_index];
+                let dry_right = samples[output_index + 1];
+                let (dry_left, dry_right) = self.dry_alignment.align(dry_left, dry_right);
                 let (left, right) = self.tonal_anchor.mix_pair(
-                    samples[output_index],
-                    samples[output_index + 1],
+                    dry_left,
+                    dry_right,
                     self.wet_scratch[wet_index],
                     self.wet_scratch[wet_index + 1],
                     dry_mix,
                     wet_mix,
                     tonal_target,
                 );
-                samples[output_index] = left;
-                samples[output_index + 1] = right;
+                let (left, right) = self
+                    .envelopment
+                    .enhance(dry_left, dry_right, left, right, settings, wet_mix);
+                samples[output_index] = left * trim;
+                samples[output_index + 1] = right * trim;
             }
             frame_offset += frames;
         }
@@ -706,10 +849,20 @@ fn stereo_wet_mix(settings: &SpatialSettings, dynamic: bool) -> f32 {
     if !dynamic {
         return mix;
     }
-    // Motion intensity should shape the trajectory contribution, not multiply the complete spatial
-    // path nearly out of existence. Keep a strong direct binaural bed and let intensity provide the
-    // final 18% of dynamic wet strength.
-    mix * (0.82 + settings.motion_intensity.clamp(0.0, 1.0) * 0.18)
+    // A moving scene must not leave a large stationary dry image behind: that anchors the sound at
+    // the front and makes 8D/360 read as a subtle effect. Raise the wet floor as motion intensity
+    // rises, while keeping a small dry anchor for punch and centre stability.
+    let motion = settings.motion_intensity.clamp(0.0, 1.0);
+    mix + (1.0 - mix) * motion * 0.75
+}
+
+/// The wet path adds binaurally correlated energy plus tonal foundation on top of the dry
+/// programme. At a 0.6 wet mix a full-scale master can peak around +2 dB and make the downstream
+/// safety limiter audibly compress transients. Trim proportionally to wet mix so spatial playback
+/// keeps the same perceived loudness as direct playback without flattening dynamics.
+#[inline]
+fn spatial_output_trim(wet_mix: f32) -> f32 {
+    1.0 - 0.22 * wet_mix.clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -732,63 +885,6 @@ fn trajectory_segment_frames(
         .floor()
         .max(1.0) as usize;
     block_frames.min(frames_for_limit.max(1))
-}
-
-#[inline]
-fn stereo_pair(center: SourcePose, field: StereoField) -> (SourcePose, SourcePose) {
-    let left_azimuth = rotate_y(center.position, -field.half_angle_sin, field.half_angle_cos);
-    let right_azimuth = rotate_y(center.position, field.half_angle_sin, field.half_angle_cos);
-    let left_velocity_azimuth =
-        rotate_y(center.velocity, -field.half_angle_sin, field.half_angle_cos);
-    let right_velocity_azimuth =
-        rotate_y(center.velocity, field.half_angle_sin, field.half_angle_cos);
-
-    // Opposite signed elevations preserve a centred stereo image while giving both hemispheres real
-    // source geometry. The positions remain on exactly the same radius as the authored centre.
-    let left_position = rotate_x(left_azimuth, field.elevation_sin, field.elevation_cos);
-    let right_position = rotate_x(right_azimuth, -field.elevation_sin, field.elevation_cos);
-    let left_velocity = rotate_x(
-        left_velocity_azimuth,
-        field.elevation_sin,
-        field.elevation_cos,
-    );
-    let right_velocity = rotate_x(
-        right_velocity_azimuth,
-        -field.elevation_sin,
-        field.elevation_cos,
-    );
-    (
-        SourcePose {
-            position: left_position,
-            velocity: left_velocity,
-            gain: field.gain,
-            spread: field.spread,
-        },
-        SourcePose {
-            position: right_position,
-            velocity: right_velocity,
-            gain: field.gain,
-            spread: field.spread,
-        },
-    )
-}
-
-#[inline]
-fn rotate_y(position: Vec3, sin: f32, cos: f32) -> Vec3 {
-    Vec3::new(
-        position.x * cos + position.z * sin,
-        position.y,
-        -position.x * sin + position.z * cos,
-    )
-}
-
-#[inline]
-fn rotate_x(position: Vec3, sin: f32, cos: f32) -> Vec3 {
-    Vec3::new(
-        position.x,
-        position.y * cos + position.z * sin,
-        -position.y * sin + position.z * cos,
-    )
 }
 
 #[inline]
@@ -830,11 +926,19 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_mix_no_longer_collapses_the_binaural_bed() {
+    fn dynamic_mix_prioritizes_the_moving_wet_field() {
         let settings = SpatialPreset::Orbit8d.settings();
         let wet = stereo_wet_mix(&settings, true);
-        assert!(wet > settings.mix * settings.motion_intensity);
-        assert!(wet <= settings.mix);
+        let expected = settings.mix + (1.0 - settings.mix) * settings.motion_intensity * 0.75;
+        assert!((wet - expected).abs() < 1.0e-6);
+        assert!(
+            wet > settings.mix,
+            "motion must not leave a dominant static image"
+        );
+        assert!(
+            wet < 1.0,
+            "keep a small dry anchor for punch and centre stability"
+        );
     }
 
     #[test]
@@ -933,48 +1037,6 @@ mod tests {
     }
 
     #[test]
-    fn stereo_pair_keeps_left_and_right_as_distinct_sources() {
-        let field = StereoField::from_settings(&SpatialPreset::Immersive3d.settings());
-        let center = SourcePose::new(Vec3::new(0.0, 0.0, field.distance_meters));
-        let (left, right) = stereo_pair(center, field);
-        assert!(left.position.x < 0.0);
-        assert!(right.position.x > 0.0);
-        assert!(left.position.y < 0.0);
-        assert!(right.position.y > 0.0);
-        assert!((left.position.length() - right.position.length()).abs() < 1.0e-5);
-        assert!((left.position.length() - field.distance_meters).abs() < 1.0e-5);
-    }
-
-    #[test]
-    fn immersive_static_field_reaches_the_rear_hemisphere() {
-        let field = StereoField::from_settings(&SpatialPreset::Immersive3d.settings());
-        let center = SourcePose::new(Vec3::new(0.0, 0.0, field.distance_meters));
-        let (left, right) = stereo_pair(center, field);
-        assert!(left.position.z < 0.0);
-        assert!(right.position.z < 0.0);
-    }
-
-    #[test]
-    fn immersive_static_field_has_a_large_vertical_aperture() {
-        let field = StereoField::from_settings(&SpatialPreset::Immersive3d.settings());
-        let elevation = field.elevation_sin.asin().to_degrees();
-        assert!(elevation > 30.0);
-        assert!(elevation <= MAX_STEREO_ELEVATION_DEGREES);
-    }
-
-    #[test]
-    fn dynamic_two_source_fallback_uses_trajectory_as_its_only_vertical_motion() {
-        let field = StereoField::from_settings(&SpatialPreset::Orbit8d.settings());
-        assert!(field.elevation_sin.abs() > 0.1);
-        let moving = stereo_field_for_render(field, true);
-        assert_eq!(moving.elevation_sin, 0.0);
-        assert_eq!(moving.elevation_cos, 1.0);
-        let static_field = stereo_field_for_render(field, false);
-        assert_eq!(static_field.elevation_sin, field.elevation_sin);
-        assert_eq!(static_field.elevation_cos, field.elevation_cos);
-    }
-
-    #[test]
     fn static_virtual_bed_uses_both_hemispheres_without_redefining_dynamic_scene_motion() {
         let static_geometry =
             static_virtual_bed_geometry(&SpatialPreset::Immersive3d.settings(), false);
@@ -1044,24 +1106,8 @@ mod tests {
             assert!(left.is_finite());
             assert!(right.is_finite());
         }
-        assert!(anchor.sub_gain > 0.5);
-        assert!(anchor.punch_gain > 0.2);
-    }
-
-    #[test]
-    fn stereo_pair_rotates_velocity_with_each_virtual_source() {
-        let field = StereoField::from_settings(&SpatialPreset::Immersive3d.settings());
-        let center = SourcePose {
-            position: Vec3::FORWARD,
-            velocity: Vec3::RIGHT,
-            gain: 1.0,
-            spread: 0.0,
-        };
-        let (left, right) = stereo_pair(center, field);
-        assert!(left.velocity.z > 0.0);
-        assert!(right.velocity.z < 0.0);
-        assert!((left.velocity.length() - 1.0).abs() < 1.0e-5);
-        assert!((right.velocity.length() - 1.0).abs() < 1.0e-5);
+        assert!(anchor.sub_gain > 0.4);
+        assert!(anchor.punch_gain > 0.15);
     }
 
     #[test]
@@ -1146,7 +1192,14 @@ mod tests {
         assert_eq!(snapshot.layout, Some(ChannelLayout::Surround7_1_4));
         assert_eq!(snapshot.source_count, 12);
         assert_eq!(snapshot.rendered_frames, 64);
-        assert!((activity[0].peak - (0.096 * (0.62 / 0.42))).abs() < 1.0e-4);
+        // DC input has no side component, so the side-only front pair is silent and all mono
+        // energy is anchored in the single centre speaker instead of a combing symmetric pair.
+        assert_eq!(activity[0].peak, 0.0);
+        let expected_center = 0.10
+            * stereo_virtual_bed::VIRTUAL_BED_HEADROOM
+            * stereo_virtual_bed::CENTER_FULL_GAIN
+            * (0.62 / 0.42);
+        assert!((activity[2].peak - expected_center).abs() < 2.0e-3);
         assert_eq!(activity[3].peak, 0.0);
     }
 
@@ -1164,5 +1217,408 @@ mod tests {
         assert_eq!(spatializer.wet_scratch.capacity(), wet_capacity);
         assert_eq!(spatializer.virtual_bed_scratch.as_ptr(), virtual_ptr);
         assert_eq!(spatializer.virtual_bed_scratch.capacity(), virtual_capacity);
+    }
+
+    fn test_rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len().max(1) as f32)
+            .sqrt()
+    }
+
+    fn test_peak(samples: &[f32]) -> f32 {
+        samples
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()))
+    }
+
+    fn test_side_rms(samples: &[f32]) -> f32 {
+        (samples
+            .chunks_exact(2)
+            .map(|frame| ((frame[0] - frame[1]) * 0.5).powi(2))
+            .sum::<f32>()
+            / (samples.len() / 2).max(1) as f32)
+            .sqrt()
+    }
+
+    fn test_mid_rms(samples: &[f32]) -> f32 {
+        (samples
+            .chunks_exact(2)
+            .map(|frame| ((frame[0] + frame[1]) * 0.5).powi(2))
+            .sum::<f32>()
+            / (samples.len() / 2).max(1) as f32)
+            .sqrt()
+    }
+
+    fn test_correlation(samples: &[f32]) -> f32 {
+        let mut left = 0.0;
+        let mut right = 0.0;
+        let mut cross = 0.0;
+        for frame in samples.chunks_exact(2) {
+            left += frame[0] * frame[0];
+            right += frame[1] * frame[1];
+            cross += frame[0] * frame[1];
+        }
+        if left <= 1.0e-12 || right <= 1.0e-12 {
+            return 0.0;
+        }
+        (cross / (left * right).sqrt()).clamp(-1.0, 1.0)
+    }
+
+    fn sine_input(freq: f32, mono: bool, frames: usize) -> Vec<f32> {
+        let mut input = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let phase = frame as f32 * 2.0 * PI * freq / 48_000.0;
+            let left = phase.sin() * 0.2;
+            input.push(left);
+            input.push(if mono {
+                left
+            } else {
+                (phase + 0.8).sin() * 0.2
+            });
+        }
+        input
+    }
+
+    fn multitone_input(mono: bool) -> Vec<f32> {
+        const FREQS: [f32; 12] = [
+            55.0, 110.0, 220.0, 330.0, 440.0, 660.0, 880.0, 1_320.0, 2_640.0, 5_280.0, 8_000.0,
+            11_000.0,
+        ];
+        let frames = 48_000 * 2;
+        let mut input = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let t = frame as f32 / 48_000.0;
+            let mut left = 0.0;
+            let mut right = 0.0;
+            for (index, freq) in FREQS.iter().copied().enumerate() {
+                let weight = 0.32 / (1.0 + index as f32 * 0.18);
+                let phase = 2.0 * PI * freq * t;
+                let pan = ((index as f32 * 0.7).sin() * 0.55).clamp(-0.55, 0.55);
+                left += phase.sin() * weight * (1.0 - pan.max(0.0));
+                right += phase.sin() * weight * (1.0 + pan.min(0.0));
+            }
+            let left = left.clamp(-1.0, 1.0);
+            input.push(left);
+            input.push(if mono { left } else { right.clamp(-1.0, 1.0) });
+        }
+        input
+    }
+
+    fn process_preset(
+        input: &[f32],
+        preset: SpatialPreset,
+        virtual_bed: VirtualBedMode,
+    ) -> Vec<f32> {
+        let mut settings = preset.settings();
+        settings.virtual_bed = virtual_bed;
+        let mut samples = input.to_vec();
+        let mut spatializer = StereoSpatializer::new(48_000).expect("engine");
+        assert!(spatializer.process_in_place(&mut samples, &settings));
+        samples
+    }
+
+    #[test]
+    fn dry_alignment_matches_the_engine_causal_delay() {
+        assert!(COMMON_CAUSAL_DELAY_SAMPLES >= 1);
+        let mut aligner = DryAligner::new();
+        let mut output = Vec::new();
+        for index in 0..(COMMON_CAUSAL_DELAY_SAMPLES + 2) {
+            let input = if index == 0 { 1.0 } else { 0.0 };
+            output.push(aligner.align(input, input));
+        }
+        assert!(
+            output[..COMMON_CAUSAL_DELAY_SAMPLES]
+                .iter()
+                .all(|&(left, right)| left == 0.0 && right == 0.0)
+        );
+        assert_eq!(
+            output[COMMON_CAUSAL_DELAY_SAMPLES],
+            (1.0, 1.0),
+            "dry must arrive exactly when the wet path's fixed causal delay releases it"
+        );
+    }
+
+    #[test]
+    fn static_binaural_paths_preserve_full_band_energy_without_dry_wet_comb() {
+        for mono in [true, false] {
+            for bed in [VirtualBedMode::Off, VirtualBedMode::Auto] {
+                let mut ratios = Vec::new();
+                for freq in [
+                    60.0, 120.0, 250.0, 500.0, 1_000.0, 2_000.0, 5_000.0, 8_000.0, 12_000.0,
+                ] {
+                    let input = sine_input(freq, mono, 24_000);
+                    let output = process_preset(&input, SpatialPreset::ConcertHall, bed);
+                    let ratio = test_rms(&output) / test_rms(&input);
+                    assert!(
+                        (0.72..=1.22).contains(&ratio),
+                        "{bed:?} mono={mono} {freq} Hz level ratio {ratio:.3} indicates dry/wet cancellation"
+                    );
+                    ratios.push(ratio);
+                }
+                let max = ratios.iter().copied().fold(0.0_f32, f32::max);
+                let min = ratios.iter().copied().fold(f32::INFINITY, f32::min);
+                assert!(
+                    max / min < 1.45,
+                    "{bed:?} mono={mono} full-band tilt {:.2} dB is too large",
+                    20.0 * (max / min).log10()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spacious_presets_add_side_energy_without_shifting_the_mid() {
+        for mono in [true, false] {
+            let input = multitone_input(mono);
+            let studio = process_preset(&input, SpatialPreset::Studio, VirtualBedMode::Off);
+            let studio_side = test_side_rms(&studio);
+            for bed in [VirtualBedMode::Off, VirtualBedMode::Auto] {
+                let concert = process_preset(&input, SpatialPreset::ConcertHall, bed);
+                let concert_side = test_side_rms(&concert);
+                if mono {
+                    assert!(
+                        concert_side > studio_side * 2.0,
+                        "{bed:?} hall side {concert_side:.4} must clearly exceed studio {studio_side:.4}"
+                    );
+                    assert!(
+                        test_correlation(&concert) < 0.96,
+                        "{bed:?} mono hall correlation {:.3} is still too close to mono",
+                        test_correlation(&concert)
+                    );
+                } else {
+                    assert!(
+                        concert_side > test_side_rms(&input) * 1.2,
+                        "{bed:?} hall side {concert_side:.4} did not widen the authored image"
+                    );
+                    assert!(test_correlation(&concert) < 0.87);
+                }
+                let mid_ratio = test_mid_rms(&concert) / test_mid_rms(&input);
+                assert!(
+                    (0.80..=1.08).contains(&mid_ratio),
+                    "{bed:?} mono={mono} mid ratio {mid_ratio:.3} means width processing changed the centre"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_output_keeps_master_limiter_headroom() {
+        for mono in [true, false] {
+            let input = multitone_input(mono);
+            let input_rms = test_rms(&input);
+            for preset in [
+                SpatialPreset::Wide,
+                SpatialPreset::ConcertHall,
+                SpatialPreset::LiveConcert,
+                SpatialPreset::Immersive3d,
+                SpatialPreset::Orbit8d,
+                SpatialPreset::Orbit360,
+            ] {
+                for bed in [VirtualBedMode::Off, VirtualBedMode::Auto] {
+                    let output = process_preset(&input, preset, bed);
+                    let level_ratio = test_rms(&output) / input_rms;
+                    assert!(
+                        (0.80..=1.20).contains(&level_ratio),
+                        "{preset:?} {bed:?} mono={mono} level {level_ratio:.3}"
+                    );
+                    let peak = test_peak(&output);
+                    assert!(
+                        peak <= 1.25,
+                        "{preset:?} {bed:?} mono={mono} peak {peak:.3} drives the limiter"
+                    );
+                    let overs = output.iter().filter(|sample| sample.abs() > 1.0).count();
+                    let overs = overs as f32 / output.len() as f32;
+                    assert!(
+                        overs <= 0.02,
+                        "{preset:?} {bed:?} mono={mono} overs {overs:.3}"
+                    );
+                    assert!(output.iter().all(|sample| sample.is_finite()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn roomy_presets_add_a_longer_tail_than_studio() {
+        let decay = |preset: SpatialPreset, bed: VirtualBedMode| {
+            let mut samples = vec![0.0_f32; 48_000 * 2];
+            samples[0] = 0.5;
+            samples[1] = 0.5;
+            let mut settings = preset.settings();
+            settings.virtual_bed = bed;
+            let mut spatializer = StereoSpatializer::new(48_000).expect("engine");
+            assert!(spatializer.process_in_place(&mut samples, &settings));
+            let early_tail = test_rms(&samples[4_848 * 2..14_448 * 2]);
+            let late_tail = test_rms(&samples[14_448 * 2..38_448 * 2]);
+            (early_tail, late_tail)
+        };
+        for bed in [VirtualBedMode::Off, VirtualBedMode::Auto] {
+            let studio = decay(SpatialPreset::Studio, bed);
+            let concert = decay(SpatialPreset::ConcertHall, bed);
+            let immersive = decay(SpatialPreset::Immersive3d, bed);
+            assert!(
+                concert.0 > studio.0 * 8.0 + 1.0e-7,
+                "{bed:?} 100-300 ms concert tail {:.6} vs studio {:.6}",
+                concert.0,
+                studio.0
+            );
+            assert!(concert.1 > studio.1 * 4.0 + 1.0e-7);
+            assert!(immersive.0 > studio.0 * 8.0 + 1.0e-7);
+            assert!(
+                concert.0 < 0.004,
+                "{bed:?} late field must stay below the direct anchor"
+            );
+        }
+    }
+
+    #[test]
+    fn orbit_motion_moves_the_lateral_balance() {
+        let input = sine_input(3_000.0, true, 48_000 * 8);
+        for preset in [SpatialPreset::Orbit8d, SpatialPreset::Orbit360] {
+            for bed in [VirtualBedMode::Off, VirtualBedMode::Auto] {
+                let output = process_preset(&input, preset, bed);
+                let mut ratios = Vec::new();
+                for window in 0..16 {
+                    let start = window * 48_000 / 2 * 2;
+                    let end = start + 48_000 / 2 * 2;
+                    let left = test_rms(
+                        &output[start..end]
+                            .iter()
+                            .copied()
+                            .step_by(2)
+                            .collect::<Vec<_>>(),
+                    );
+                    let right = test_rms(
+                        &output[start + 1..end]
+                            .iter()
+                            .copied()
+                            .step_by(2)
+                            .collect::<Vec<_>>(),
+                    );
+                    ratios.push(left / (right + 1.0e-9));
+                }
+                let max = ratios.iter().copied().fold(0.0_f32, f32::max);
+                let min = ratios.iter().copied().fold(f32::INFINITY, f32::min);
+                assert!(
+                    max > min * 1.8,
+                    "{preset:?} {bed:?} orbit only changes lateral balance by {:.2} dB",
+                    20.0 * (max / min).log10()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rear_and_lower_sources_keep_high_frequency_energy() {
+        let frames = 24_000usize;
+        let mut engine = SpatialEngine::new({
+            let mut config = EngineConfig::new(48_000);
+            config.environment =
+                spatial_environment_settings(&SpatialPreset::ConcertHall.settings());
+            config
+        })
+        .expect("engine");
+        let front = pose_for_test(0.0, 0.0);
+        let down = pose_for_test(0.0, -45.0);
+        let rear = pose_for_test(180.0, 0.0);
+        for freq in [8_000.0, 12_000.0] {
+            let mut front_energy = 0.0;
+            let mut down_energy = 0.0;
+            let mut rear_energy = 0.0;
+            for (pose, energy) in [
+                (front, &mut front_energy),
+                (down, &mut down_energy),
+                (rear, &mut rear_energy),
+            ] {
+                let input = sine_input(freq, true, frames);
+                let mut output = vec![0.0_f32; frames * 2];
+                engine
+                    .render_interleaved_stereo_pair(&input, pose, pose, pose, pose, &mut output)
+                    .expect("render");
+                *energy = test_rms(&output[4_800 * 2..]);
+            }
+            assert!(
+                down_energy > front_energy * 0.68,
+                "{freq} Hz lower source is too dark: {:.3} vs front {:.3}",
+                down_energy / front_energy,
+                1.0
+            );
+            assert!(
+                rear_energy > front_energy * 0.68,
+                "{freq} Hz rear source is too dark: {:.3} vs front {:.3}",
+                rear_energy / front_energy,
+                1.0
+            );
+        }
+    }
+
+    fn pose_for_test(azimuth_degrees: f32, elevation_degrees: f32) -> SourcePose {
+        let azimuth = azimuth_degrees.to_radians();
+        let elevation = elevation_degrees.to_radians();
+        SourcePose::new(Vec3::new(
+            1.1 * elevation.cos() * azimuth.sin(),
+            1.1 * elevation.sin(),
+            1.1 * elevation.cos() * azimuth.cos(),
+        ))
+    }
+
+    #[test]
+    fn spatial_stage_adds_no_algorithmic_lookahead() {
+        let mut settings = SpatialPreset::Studio.settings();
+        settings.virtual_bed = VirtualBedMode::Off;
+        let mut samples = vec![0.0_f32; 64 * 2];
+        samples[0] = 0.5;
+        samples[1] = 0.5;
+        let mut spatializer = StereoSpatializer::new(48_000).expect("engine");
+        assert!(spatializer.process_in_place(&mut samples, &settings));
+        let first = samples
+            .chunks_exact(2)
+            .position(|frame| frame[0].abs() > 1.0e-6 || frame[1].abs() > 1.0e-6)
+            .expect("impulse response");
+        assert!(
+            first <= COMMON_CAUSAL_DELAY_SAMPLES.max(1),
+            "spatial stage introduced {first} frames of lookahead"
+        );
+    }
+
+    #[test]
+    fn spatial_stage_stays_well_under_realtime() {
+        for preset in [SpatialPreset::ConcertHall, SpatialPreset::Orbit360] {
+            let seconds = 5;
+            let frames = 48_000 * seconds;
+            let mut input = Vec::with_capacity(frames * 2);
+            for frame in 0..frames {
+                let t = frame as f32 / 48_000.0;
+                input.push((2.0 * PI * 440.0 * t).sin() * 0.1);
+                input.push((2.0 * PI * 660.0 * t).sin() * 0.1);
+            }
+            let settings = preset.settings();
+            let mut spatializer = StereoSpatializer::new(48_000).expect("engine");
+            let start = std::time::Instant::now();
+            assert!(spatializer.process_in_place(&mut input, &settings));
+            let elapsed = start.elapsed().as_secs_f64();
+            assert!(
+                elapsed < 0.60,
+                "{preset:?} spatial stage took {elapsed:.3}s for {seconds}s of audio"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_virtual_bed_matches_direct_binaural_loudness() {
+        let input = multitone_input(true);
+        for preset in [
+            SpatialPreset::ConcertHall,
+            SpatialPreset::LiveConcert,
+            SpatialPreset::Immersive3d,
+        ] {
+            let off = test_rms(&process_preset(&input, preset, VirtualBedMode::Off));
+            let auto = test_rms(&process_preset(&input, preset, VirtualBedMode::Auto));
+            let ratio = auto / off;
+            assert!(
+                (0.90..=1.15).contains(&ratio),
+                "{preset:?} virtual bed changes loudness by {:.2} dB",
+                20.0 * ratio.log10()
+            );
+        }
     }
 }

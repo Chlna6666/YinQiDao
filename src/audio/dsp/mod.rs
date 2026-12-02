@@ -1260,3 +1260,51 @@ mod tests {
         assert_eq!(perceptual_volume_gain(1.0), 1.0);
     }
 }
+
+#[cfg(test)]
+mod spatial_diagnostics {
+    use super::*;
+
+    fn rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn probe_native_multichannel_levels() {
+        for channels in [6u16, 8, 10, 12] {
+            let layout = match channels {
+                6 => ChannelLayout::Surround5_1,
+                8 => ChannelLayout::Surround7_1,
+                10 => ChannelLayout::Surround7_1_2,
+                12 => ChannelLayout::Surround7_1_4,
+                _ => unreachable!(),
+            };
+            let frames = 48_000 / 2;
+            let mut input = Vec::with_capacity(frames * channels as usize);
+            for frame in 0..frames {
+                for ch in 0..channels as usize {
+                    let phase =
+                        frame as f32 * 2.0 * std::f32::consts::PI * (220.0 + ch as f32 * 37.0)
+                            / 48_000.0;
+                    input.push(phase.sin() * 0.08);
+                }
+            }
+            println!("--- channels {channels}");
+            for preset in SpatialPreset::ALL {
+                let settings = preset.settings();
+                let mut processor =
+                    AudioProcessor::new(48_000, EqSettings::default(), settings, 1.0);
+                let output = processor.process_with_layout(&input, 48_000, channels, Some(layout));
+                println!(
+                    "{:?} out_rms={:.5} peak={:.4}",
+                    preset,
+                    rms(&output),
+                    output.iter().fold(0.0_f32, |m, s| m.max(s.abs()))
+                );
+            }
+        }
+    }
+}

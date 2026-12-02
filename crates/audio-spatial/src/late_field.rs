@@ -204,7 +204,10 @@ fn derive_parameters(sample_rate: f32, settings: EnvironmentSettings) -> LateFie
         (13_500.0 - settings.damping * 9_000.0).clamp(min_cutoff_hz, max_cutoff_hz);
     let damping_alpha = 1.0 - (-2.0 * PI * damping_cutoff_hz / sample_rate).exp();
     let feedback_gain = (0.56 + settings.room_size * 0.23).clamp(0.50, 0.82);
-    let wet_gain = settings.mix * 0.38;
+    // The late field is the only fully decorrelated L/R layer in the spatial mix. At 0.38 the
+    // room control became a near-inaudible tail behind the direct field, so spacious presets shared
+    // the same dry impression. 0.75 makes the decay audible while keeping it below early/direct.
+    let wet_gain = settings.mix * 0.75;
     LateFieldParameters {
         settings,
         room_scale,

@@ -147,7 +147,22 @@ impl SpatialEngine {
         geometry: SpeakerBedGeometry,
         output: &mut [f32],
     ) -> Result<usize, SpatialError> {
-        self.render_interleaved_layout_geometry_impl(input, layout_kind, geometry, output)
+        self.render_interleaved_layout_geometry_impl(input, layout_kind, geometry, true, output)
+    }
+
+    /// Render a synthesized virtual bed with the shared late field but without per-voice early
+    /// reflections. A stereo-derived bed has no authored wall geometry: rendering six image-source
+    /// taps for every phantom speaker is both expensive and acoustically incoherent, because ten
+    /// correlated copies of the same programme arrive as dense combed early energy. Native/authored
+    /// beds keep the full reflection path through `render_interleaved_layout_with_geometry`.
+    pub fn render_interleaved_virtual_bed_with_geometry(
+        &mut self,
+        input: &[f32],
+        layout_kind: ChannelLayout,
+        geometry: SpeakerBedGeometry,
+        output: &mut [f32],
+    ) -> Result<usize, SpatialError> {
+        self.render_interleaved_layout_geometry_impl(input, layout_kind, geometry, false, output)
     }
 
     pub(super) fn render_interleaved_layout_geometry_impl(
@@ -155,6 +170,7 @@ impl SpatialEngine {
         input: &[f32],
         layout_kind: ChannelLayout,
         geometry: SpeakerBedGeometry,
+        allow_early_reflections: bool,
         output: &mut [f32],
     ) -> Result<usize, SpatialError> {
         let geometry = geometry.sanitized();
@@ -189,8 +205,8 @@ impl SpatialEngine {
         for source_index in 0..channels {
             let transformed = base_speakers[source_index];
             latest_poses[source_index] = static_speaker_pose(transformed);
-            early_reflection_sources[source_index] =
-                authored_role_uses_early_reflections(layout.role(source_index));
+            early_reflection_sources[source_index] = allow_early_reflections
+                && authored_role_uses_early_reflections(layout.role(source_index));
         }
 
         let mut frame_offset = 0usize;
@@ -449,6 +465,54 @@ mod tests {
         assert!(
             snapshot.sources[8].gain
                 > SpeakerLayout::for_layout(ChannelLayout::Surround7_1_4).speakers()[8].gain
+        );
+    }
+
+    #[test]
+    fn virtual_bed_render_skips_per_voice_early_reflections() {
+        let frames = 4_096usize;
+        let mut input = vec![0.0_f32; frames * 10];
+        input[2] = 0.5; // centre channel impulse
+        let render = |virtual_bed: bool| {
+            let mut config = EngineConfig::new(48_000);
+            config.environment.mix = 0.30;
+            config.environment.room_size = 0.70;
+            let mut engine = SpatialEngine::new(config).unwrap();
+            let mut output = vec![0.0_f32; frames * 2];
+            if virtual_bed {
+                engine
+                    .render_interleaved_virtual_bed_with_geometry(
+                        &input,
+                        ChannelLayout::Surround5_1_4,
+                        SpeakerBedGeometry::IDENTITY,
+                        &mut output,
+                    )
+                    .unwrap();
+            } else {
+                engine
+                    .render_interleaved_layout_with_geometry(
+                        &input,
+                        ChannelLayout::Surround5_1_4,
+                        SpeakerBedGeometry::IDENTITY,
+                        &mut output,
+                    )
+                    .unwrap();
+            }
+            output
+        };
+        let virtual_bed = render(true);
+        let authored = render(false);
+        assert!(virtual_bed.iter().all(|sample| sample.is_finite()));
+        assert!(authored.iter().all(|sample| sample.is_finite()));
+        assert!(virtual_bed.iter().any(|sample| sample.abs() > 1.0e-5));
+        let max_difference = authored
+            .iter()
+            .zip(&virtual_bed)
+            .map(|(authored, virtual_bed)| (authored - virtual_bed).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_difference > 1.0e-4,
+            "the virtual-bed path did not actually skip per-voice early reflections"
         );
     }
 
