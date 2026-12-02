@@ -30,8 +30,13 @@ use crate::{
 
 use super::{
     app_runtime_events, app_ui_events,
-    components::toast::{ToastAction, ToastKind, ToastStack},
-    home, library as library_page, mini_player_view, player,
+    components::{
+        sortable_header::SortState,
+        toast::{ToastAction, ToastKind, ToastStack},
+    },
+    home, library as library_page, mini_player_view,
+    online_playlist::OnlinePlaylistSortKey,
+    player,
     player::NowPlaying,
     player_stage, queue_drawer,
     route::{self, AppRoute},
@@ -295,6 +300,7 @@ pub struct MusicApp {
     pub(crate) sidebar_my_expanded: bool,
     /// Draft edited by the "编辑我的模块" modal; committed only on 完成.
     pub(crate) sidebar_modules_draft: Option<super::components::modal::SidebarModulesDraft>,
+    pub(crate) online_playlist_sort: Option<SortState<OnlinePlaylistSortKey>>,
     online_playlist_view_revision: u64,
     pub(crate) stage_open: bool,
     pub(crate) stage_progress: f32,
@@ -1075,6 +1081,7 @@ impl MusicApp {
             sidebar_scroll_grab: None,
             sidebar_my_expanded: false,
             sidebar_modules_draft: None,
+            online_playlist_sort: None,
             online_playlist_view_revision: 0,
             stage_open: false,
             stage_progress: 0.0,
@@ -4413,6 +4420,21 @@ impl MusicApp {
         cx.notify();
     }
 
+    pub(crate) fn toggle_online_playlist_sort(
+        &mut self,
+        key: OnlinePlaylistSortKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.online_playlist_sort = Some(SortState::next_with_initial(
+            self.online_playlist_sort,
+            key,
+            key.initial_direction(),
+        ));
+        self.online_playlist_scroll
+            .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+        cx.notify();
+    }
+
     pub(crate) fn load_and_show_online_playlist(
         &mut self,
         route: crate::plugin::abi::PluginRoute,
@@ -4739,11 +4761,10 @@ impl MusicApp {
         &mut self,
         route: crate::plugin::abi::PluginRoute,
         playlist_title: String,
-        tracks: Vec<crate::plugin::abi::RemoteTrack>,
+        tracks: Arc<[crate::plugin::abi::RemoteTrack]>,
         first: crate::plugin::abi::RemoteTrack,
         cx: &mut Context<Self>,
     ) {
-        let tracks: Arc<[crate::plugin::abi::RemoteTrack]> = tracks.into();
         let index = tracks
             .iter()
             .position(|t| t.source.source_id == first.source.source_id)

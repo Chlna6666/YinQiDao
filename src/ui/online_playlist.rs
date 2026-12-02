@@ -7,6 +7,7 @@ use crate::{
     model::AppPage,
     plugin::abi::{PluginRoute, RemoteTrack},
     ui::{
+        components::sortable_header::{SortDirection, sort_indices, sortable_header_cell},
         image_cache,
         shell::{MusicApp, OnlinePlaylistViewData, app_listener},
         theme::{
@@ -15,6 +16,24 @@ use crate::{
         },
     },
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OnlinePlaylistSortKey {
+    Title,
+    Album,
+    Duration,
+    Liked,
+}
+
+impl OnlinePlaylistSortKey {
+    pub(crate) fn initial_direction(self) -> SortDirection {
+        match self {
+            // Liked-first is the useful default for a favorite column.
+            Self::Liked => SortDirection::Descending,
+            Self::Title | Self::Album | Self::Duration => SortDirection::Ascending,
+        }
+    }
+}
 
 pub(super) fn render<V: 'static>(
     app: &MusicApp,
@@ -38,8 +57,10 @@ pub(super) fn render<V: 'static>(
     let track_count = data.tracks.len();
     let loading = data.loading;
     let route = data.route.clone();
-    let tracks = data.tracks.clone();
+    let original_tracks: Arc<[RemoteTrack]> = data.tracks.clone().into();
+    let tracks = sorted_online_playlist_tracks(app, &route, &original_tracks);
     let first_track = tracks.first().cloned();
+    let all_tracks = tracks.clone();
     let all_route = route.clone();
     let all_title = title.clone();
 
@@ -183,7 +204,7 @@ pub(super) fn render<V: 'static>(
                                                     this.play_online_playlist_all(
                                                         all_route.clone(),
                                                         all_title.clone(),
-                                                        tracks.clone(),
+                                                        all_tracks.clone(),
                                                         first,
                                                         cx,
                                                     );
@@ -256,10 +277,56 @@ pub(super) fn render<V: 'static>(
                     )
                     .into_any_element()
             } else {
-                render_songs_table(data, &route, view, app)
+                render_songs_table(data, &route, view, app, tracks.clone())
             },
         ))
         .into_any_element()
+}
+
+fn sorted_online_playlist_tracks(
+    app: &MusicApp,
+    route: &PluginRoute,
+    tracks: &Arc<[RemoteTrack]>,
+) -> Arc<[RemoteTrack]> {
+    let Some(sort) = app.online_playlist_sort else {
+        return tracks.clone();
+    };
+    let mut order: Vec<usize> = (0..tracks.len()).collect();
+    match sort.key {
+        OnlinePlaylistSortKey::Title => {
+            sort_indices(&mut order, sort.direction, |index| {
+                (
+                    tracks[index].title.trim().to_lowercase(),
+                    tracks[index].artists.join("/").to_lowercase(),
+                )
+            });
+        }
+        OnlinePlaylistSortKey::Album => {
+            sort_indices(&mut order, sort.direction, |index| {
+                (
+                    tracks[index].album.trim().to_lowercase(),
+                    tracks[index].title.trim().to_lowercase(),
+                )
+            });
+        }
+        OnlinePlaylistSortKey::Duration => {
+            sort_indices(&mut order, sort.direction, |index| {
+                tracks[index].duration_ms.unwrap_or(0)
+            });
+        }
+        OnlinePlaylistSortKey::Liked => {
+            let liked = app.online_liked_source_ids(route);
+            sort_indices(&mut order, sort.direction, |index| {
+                liked.contains(&tracks[index].source.source_id)
+            });
+        }
+    }
+    Arc::from(
+        order
+            .iter()
+            .map(|&index| tracks[index].clone())
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn render_songs_table(
@@ -267,8 +334,9 @@ fn render_songs_table(
     route: &PluginRoute,
     view: &WeakEntity<MusicApp>,
     app: &MusicApp,
+    tracks: Arc<[RemoteTrack]>,
 ) -> gpui::AnyElement {
-    let count = data.tracks.len();
+    let count = tracks.len();
     if count == 0 {
         return div()
             .size_full()
@@ -287,28 +355,12 @@ fn render_songs_table(
             .into_any_element();
     }
 
-    let tracks: Arc<[RemoteTrack]> = data.tracks.clone().into();
     let track_route = route.clone();
     let playlist_title = data.title.clone();
     let view_clone = view.clone();
-    let selected_queue = app.online_playlist_queue.as_ref().filter(|queue| {
-        queue.route.plugin_id == route.plugin_id
-            && queue.route.provider_id == route.provider_id
-            && queue.route.account_id == route.account_id
-            && queue.playlist_title == data.title
-            && queue.tracks.len() == data.tracks.len()
-    });
-    let preferred_index = selected_queue.map_or(0, |queue| queue.current_index);
     let current_index = app
         .current_online_source_for_route(route)
-        .and_then(|source| {
-            tracks
-                .iter()
-                .enumerate()
-                .filter(|(_, track)| track.source == *source)
-                .min_by_key(|(index, _)| index.abs_diff(preferred_index))
-                .map(|(index, _)| index)
-        });
+        .and_then(|source| tracks.iter().position(|track| &track.source == source));
     // Cached IDs are not authoritative until the provider has returned a
     // complete snapshot for the current session/account. Host helper also
     // overlays in-flight optimistic heart writes.
@@ -318,12 +370,12 @@ fn render_songs_table(
     // The playing row must agree with the mini player even if the playlist's
     // platform snapshot is still loading or came from a stale account scope.
     let current_liked = current_index.and_then(|_| app.current_liked_state());
-    let buffering_index = selected_queue.and_then(|queue| {
-        queue.tracks.get(queue.current_index).and_then(|selected| {
-            (app.online_track_buffering.as_deref() == Some(selected.source.source_id.as_str()))
-                .then_some(queue.current_index)
-        })
+    let buffering_index = app.online_track_buffering.as_deref().and_then(|source_id| {
+        tracks
+            .iter()
+            .position(|track| track.source.source_id == source_id)
     });
+    let sort = app.online_playlist_sort;
 
     div()
         .size_full()
@@ -345,16 +397,59 @@ fn render_songs_table(
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(TEXT_TERTIARY)
                 .child(div().w(px(48.0)).child("#"))
-                .child(div().flex_1().min_w(px(160.0)).child("标题"))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(110.0))
-                        .max_w(px(260.0))
-                        .child("专辑"),
+                    sortable_header_cell(
+                        "online-sort-title",
+                        "标题",
+                        OnlinePlaylistSortKey::Title,
+                        sort,
+                        app_listener(view, move |this, _, _, cx| {
+                            this.toggle_online_playlist_sort(OnlinePlaylistSortKey::Title, cx)
+                        }),
+                    )
+                    .flex_1()
+                    .min_w(px(200.0)),
                 )
-                .child(div().w(px(60.0)).text_right().child("时长"))
-                .child(div().w(px(34.0)).child("喜欢")),
+                .child(
+                    sortable_header_cell(
+                        "online-sort-album",
+                        "专辑",
+                        OnlinePlaylistSortKey::Album,
+                        sort,
+                        app_listener(view, move |this, _, _, cx| {
+                            this.toggle_online_playlist_sort(OnlinePlaylistSortKey::Album, cx)
+                        }),
+                    )
+                    .flex_1()
+                    .min_w(px(110.0))
+                    .max_w(px(260.0)),
+                )
+                .child(
+                    sortable_header_cell(
+                        "online-sort-duration",
+                        "时长",
+                        OnlinePlaylistSortKey::Duration,
+                        sort,
+                        app_listener(view, move |this, _, _, cx| {
+                            this.toggle_online_playlist_sort(OnlinePlaylistSortKey::Duration, cx)
+                        }),
+                    )
+                    .w(px(60.0))
+                    .justify_end(),
+                )
+                .child(
+                    sortable_header_cell(
+                        "online-sort-liked",
+                        "喜欢",
+                        OnlinePlaylistSortKey::Liked,
+                        sort,
+                        app_listener(view, move |this, _, _, cx| {
+                            this.toggle_online_playlist_sort(OnlinePlaylistSortKey::Liked, cx)
+                        }),
+                    )
+                    .w(px(64.0))
+                    .justify_end(),
+                ),
         )
         .child(
             div().flex_1().min_h(px(0.0)).overflow_hidden().child(
@@ -570,7 +665,7 @@ fn render_online_song_row(
                 .id(gpui::SharedString::from(format!(
                     "online-playlist-liked-{index}"
                 )))
-                .w(px(34.0))
+                .w(px(64.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -641,5 +736,85 @@ mod heart_state_tests {
         assert!(online_row_liked(true, None, true));
         assert!(!online_row_liked(false, Some(true), false));
         assert!(online_row_liked(false, Some(false), true));
+    }
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+    use crate::ui::components::sortable_header::{SortDirection, SortState};
+
+    fn track(title: &str, album: &str, duration: Option<u64>) -> RemoteTrack {
+        RemoteTrack {
+            source: crate::plugin::abi::SourceTrackRef {
+                provider_id: "netease".into(),
+                source_id: title.into(),
+            },
+            title: title.into(),
+            artists: vec!["artist".into()],
+            album: album.into(),
+            duration_ms: duration,
+            ..Default::default()
+        }
+    }
+
+    fn titles(tracks: &[RemoteTrack]) -> Vec<&str> {
+        tracks.iter().map(|track| track.title.as_str()).collect()
+    }
+
+    #[test]
+    fn sorted_tracks_follow_title_and_duration_directions() {
+        let mut app = MusicApp::new(false);
+        let route = PluginRoute {
+            plugin_id: "plugin".into(),
+            provider_id: "netease".into(),
+            account_id: "account".into(),
+            priority: 0,
+            is_default: true,
+        };
+        let tracks: Arc<[RemoteTrack]> = vec![
+            track("Bravo", "B", Some(300_000)),
+            track("alpha", "A", Some(100_000)),
+            track("Charlie", "C", None),
+        ]
+        .into();
+        app.online_playlist_sort = Some(SortState {
+            key: OnlinePlaylistSortKey::Title,
+            direction: SortDirection::Ascending,
+        });
+
+        let sorted = sorted_online_playlist_tracks(&app, &route, &tracks);
+        assert_eq!(titles(&sorted), vec!["alpha", "Bravo", "Charlie"]);
+
+        app.online_playlist_sort = Some(SortState {
+            key: OnlinePlaylistSortKey::Duration,
+            direction: SortDirection::Descending,
+        });
+        let sorted = sorted_online_playlist_tracks(&app, &route, &tracks);
+        assert_eq!(titles(&sorted), vec!["Bravo", "alpha", "Charlie"]);
+    }
+
+    #[test]
+    fn sorted_tracks_preserve_album_ties_by_title() {
+        let mut app = MusicApp::new(false);
+        let route = PluginRoute {
+            plugin_id: "plugin".into(),
+            provider_id: "netease".into(),
+            account_id: "account".into(),
+            priority: 0,
+            is_default: true,
+        };
+        let tracks: Arc<[RemoteTrack]> = vec![
+            track("Zulu", "Same", Some(1)),
+            track("Alpha", "Same", Some(2)),
+        ]
+        .into();
+        app.online_playlist_sort = Some(SortState {
+            key: OnlinePlaylistSortKey::Album,
+            direction: SortDirection::Ascending,
+        });
+
+        let sorted = sorted_online_playlist_tracks(&app, &route, &tracks);
+        assert_eq!(titles(&sorted), vec!["Alpha", "Zulu"]);
     }
 }
