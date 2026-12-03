@@ -246,6 +246,9 @@ fn trim_state(state: &mut OnlineCacheState) {
 }
 
 fn read_state(path: &Path) -> Option<OnlineCacheState> {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return None;
+    }
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_CACHE_BYTES {

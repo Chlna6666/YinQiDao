@@ -42,6 +42,9 @@ impl PluginDataCache {
         key: &str,
     ) -> Result<Option<Vec<u8>>> {
         let path = self.entry_path(plugin_id, provider_id, account_id, key)?;
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Ok(None);
+        }
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

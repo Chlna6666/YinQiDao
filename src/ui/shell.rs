@@ -1244,7 +1244,8 @@ impl MusicApp {
     }
 
     fn hydrate_recent_cache(&mut self, recent: Vec<crate::online_cache::CachedRecentTrack>) {
-        for entry in recent {
+        // Cached entries are newest-first; push_recent_id inserts at the head.
+        for entry in recent.into_iter().rev() {
             match entry {
                 crate::online_cache::CachedRecentTrack::Local(saved) => {
                     if let Some(track) = self
