@@ -17,12 +17,33 @@ use super::{
     word_reveal_progress,
 };
 
-const LYRIC_FONT_SIZE: f32 = 28.0;
-const LYRIC_LINE_HEIGHT: f32 = 38.0;
-const LYRIC_INACTIVE_ALPHA: f32 = 0.55;
-const LYRIC_ACTIVE_ALPHA: f32 = 0.98;
 const HIGHLIGHT_FEATHER: f32 = 0.10;
 const LAYOUT_CACHE_CAPACITY: usize = 160;
+
+#[derive(Clone, Copy)]
+pub(super) struct ShapedTextStyle {
+    pub font_size: f32,
+    pub line_height: f32,
+    pub weight: gpui::FontWeight,
+    pub active_alpha: f32,
+    pub inactive_alpha: f32,
+}
+
+pub(super) const PRIMARY_STYLE: ShapedTextStyle = ShapedTextStyle {
+    font_size: 28.0,
+    line_height: 38.0,
+    weight: gpui::FontWeight::SEMIBOLD,
+    active_alpha: 0.98,
+    inactive_alpha: 0.55,
+};
+
+pub(super) const AUXILIARY_STYLE: ShapedTextStyle = ShapedTextStyle {
+    font_size: 15.0,
+    line_height: 21.0,
+    weight: gpui::FontWeight::NORMAL,
+    active_alpha: 0.72,
+    inactive_alpha: 0.52,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum LyricProgress {
@@ -85,6 +106,7 @@ struct LayoutKey {
     text: SharedString,
     width_q: u32,
     font_size_q: u32,
+    line_height_q: u32,
     family: SharedString,
     weight_q: u32,
 }
@@ -100,6 +122,7 @@ pub(super) struct ShapedLyricElement {
     words: Arc<[StageLyricWord]>,
     progress: LyricProgress,
     animate: bool,
+    style: ShapedTextStyle,
 }
 
 pub(super) fn element(
@@ -108,17 +131,38 @@ pub(super) fn element(
     progress: LyricProgress,
     animate: bool,
 ) -> impl IntoElement {
+    text_element(text, words, progress, animate, PRIMARY_STYLE)
+}
+
+pub(super) fn auxiliary_element(text: SharedString, progress: LyricProgress) -> impl IntoElement {
+    text_element(
+        text,
+        Arc::<[StageLyricWord]>::from([]),
+        progress,
+        false,
+        AUXILIARY_STYLE,
+    )
+}
+
+fn text_element(
+    text: SharedString,
+    words: Arc<[StageLyricWord]>,
+    progress: LyricProgress,
+    animate: bool,
+    style: ShapedTextStyle,
+) -> impl IntoElement {
     div()
         .w_full()
         .min_w(px(0.0))
-        .text_size(px(LYRIC_FONT_SIZE))
-        .line_height(px(LYRIC_LINE_HEIGHT))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_size(px(style.font_size))
+        .line_height(px(style.line_height))
+        .font_weight(style.weight)
         .child(ShapedLyricElement {
             text,
             words,
             progress,
             animate,
+            style,
         })
 }
 
@@ -150,6 +194,7 @@ impl Element for ShapedLyricElement {
         _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let text = self.text.clone();
+        let style = self.style;
         let layout_id = window.request_measured_layout(
             Style::default(),
             move |known, available, window, _cx| {
@@ -158,7 +203,7 @@ impl Element for ShapedLyricElement {
                     _ => None,
                 });
                 let width = width.unwrap_or(px(720.0)).max(px(1.0));
-                let layout = layout_for(&text, width, window);
+                let layout = layout_for(&text, width, style, window);
                 size(width, px(layout.height))
             },
         );
@@ -175,7 +220,7 @@ impl Element for ShapedLyricElement {
         _cx: &mut App,
     ) -> Self::PrepaintState {
         let width = f32::from(bounds.size.width).max(1.0);
-        let shaped = layout_for(&self.text, px(width), window);
+        let shaped = layout_for(&self.text, px(width), self.style, window);
         let (words, glyph_words) = build_word_geometry(&shaped.glyphs, &self.words);
         Some(PaintLyricLayout {
             shaped,
@@ -214,8 +259,8 @@ impl Element for ShapedLyricElement {
                 self.progress,
                 self.animate,
             );
-            let alpha =
-                LYRIC_INACTIVE_ALPHA + (LYRIC_ACTIVE_ALPHA - LYRIC_INACTIVE_ALPHA) * highlight;
+            let alpha = self.style.inactive_alpha
+                + (self.style.active_alpha - self.style.inactive_alpha) * highlight;
             let color: Hsla = dark::white(alpha);
             let x = glyph.x - glyph.advance * (scale - 1.0) * 0.5;
             let baseline = px(glyph.y + baseline_offset - lift);
@@ -245,16 +290,22 @@ impl Element for ShapedLyricElement {
     }
 }
 
-fn layout_for(text: &SharedString, width: Pixels, window: &mut Window) -> Arc<ShapedLyricLayout> {
-    let style = window.text_style();
-    let font_size = px(LYRIC_FONT_SIZE);
-    let line_height = px(LYRIC_LINE_HEIGHT);
-    let mut font = style.font();
-    font.weight = gpui::FontWeight::SEMIBOLD;
+fn layout_for(
+    text: &SharedString,
+    width: Pixels,
+    style: ShapedTextStyle,
+    window: &mut Window,
+) -> Arc<ShapedLyricLayout> {
+    let text_style = window.text_style();
+    let font_size = px(style.font_size);
+    let line_height = px(style.line_height);
+    let mut font = text_style.font();
+    font.weight = style.weight;
     let key = LayoutKey {
         text: text.clone(),
         width_q: quantize(width),
         font_size_q: quantize(font_size),
+        line_height_q: quantize(line_height),
         family: font.family.clone(),
         weight_q: quantize(px(font.weight.0)),
     };

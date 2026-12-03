@@ -1626,15 +1626,17 @@ fn lyric_text_layer(
         );
 
     if let Some(translation) = &line.translation {
+        let progress = match karaoke_state {
+            KaraokeLineState::Static | KaraokeLineState::Past | KaraokeLineState::Active => {
+                shaped::LyricProgress::Complete
+            }
+            KaraokeLineState::Future => shaped::LyricProgress::Pending,
+        };
         text = text.child(
             div()
                 .w_full()
                 .min_w(px(0.0))
-                .text_size(px(15.0))
-                .line_height(px(21.0))
-                .font_weight(gpui::FontWeight::NORMAL)
-                .text_color(dark::text_secondary())
-                .child(translation.clone()),
+                .child(shaped::auxiliary_element(translation.clone(), progress)),
         );
     }
 
