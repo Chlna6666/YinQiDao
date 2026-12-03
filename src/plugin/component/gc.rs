@@ -502,64 +502,81 @@ fn collect_disk_cache(cache_root: &Path, policy: &PluginGcPolicy) -> Result<Plug
 
     let now = SystemTime::now();
     let mut buckets = Vec::new();
-    for entry in fs::read_dir(&canonical_root).context("读取插件 compiled cache root 失败")? {
-        let entry = match entry {
+    for plugin_entry in
+        fs::read_dir(&canonical_root).context("读取插件 compiled cache root 失败")?
+    {
+        let plugin_entry = match plugin_entry {
             Ok(entry) => entry,
             Err(error) => {
-                tracing::warn!(%error, "读取插件 compiled cache entry 失败");
+                tracing::warn!(%error, "读取插件 cache namespace 失败");
                 continue;
             }
         };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !name.starts_with(CACHE_BUCKET_PREFIX) {
-            continue;
-        }
-        let metadata = match fs::symlink_metadata(entry.path()) {
+        let plugin_metadata = match fs::symlink_metadata(plugin_entry.path()) {
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        if !plugin_metadata.is_dir() || plugin_metadata.file_type().is_symlink() {
             continue;
         }
-        let canonical = match fs::canonicalize(entry.path()) {
+        let plugin_dir = match fs::canonicalize(plugin_entry.path()) {
             Ok(path) if path.starts_with(&canonical_root) => path,
             _ => continue,
         };
-
-        let mut bytes = 0_u64;
-        let mut modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let children = match fs::read_dir(&canonical) {
-            Ok(children) => children,
-            Err(_) => continue,
+        let Ok(children) = fs::read_dir(&plugin_dir) else {
+            continue;
         };
-        for child in children.flatten() {
-            let child_meta = match fs::symlink_metadata(child.path()) {
-                Ok(meta) => meta,
-                Err(_) => continue,
+        for entry in children.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
             };
-            if !child_meta.file_type().is_file() {
+            if !name.starts_with(CACHE_BUCKET_PREFIX) {
                 continue;
             }
-            bytes = bytes.saturating_add(child_meta.len());
-            if let Ok(child_modified) = child_meta.modified()
-                && child_modified > modified
-            {
-                modified = child_modified;
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                continue;
             }
+            let canonical = match fs::canonicalize(entry.path()) {
+                Ok(path) if path.starts_with(&canonical_root) => path,
+                _ => continue,
+            };
+
+            let mut bytes = 0_u64;
+            let mut modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let Ok(children) = fs::read_dir(&canonical) else {
+                continue;
+            };
+            for child in children.flatten() {
+                let child_meta = match fs::symlink_metadata(child.path()) {
+                    Ok(meta) => meta,
+                    Err(_) => continue,
+                };
+                if !child_meta.file_type().is_file() {
+                    continue;
+                }
+                bytes = bytes.saturating_add(child_meta.len());
+                if let Ok(child_modified) = child_meta.modified()
+                    && child_modified > modified
+                {
+                    modified = child_modified;
+                }
+            }
+            let expired = now
+                .duration_since(modified)
+                .map(|age| age >= policy.disk_cache_max_age)
+                .unwrap_or(false);
+            buckets.push(Bucket {
+                path: canonical,
+                bytes,
+                modified,
+                expired,
+            });
         }
-        let expired = now
-            .duration_since(modified)
-            .map(|age| age >= policy.disk_cache_max_age)
-            .unwrap_or(false);
-        buckets.push(Bucket {
-            path: canonical,
-            bytes,
-            modified,
-            expired,
-        });
     }
 
     let disk_bytes_before = buckets.iter().map(|bucket| bucket.bytes).sum::<u64>();

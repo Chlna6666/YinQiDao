@@ -146,7 +146,7 @@ pub struct PluginComponentRegistry {
 impl PluginComponentRegistry {
     pub fn new(base_dir: &Path, limits: PluginComponentLimits) -> Self {
         Self {
-            cache_root: base_dir.join("plugin-cache").join("wasmtime"),
+            cache_root: base_dir.join("cache").join("plugins"),
             limits: PluginComponentLimits {
                 max_component_bytes: limits.max_component_bytes.max(1),
             },
@@ -294,7 +294,9 @@ fn load_snapshot(
 
     let locator_digest_hex = digest_hex(&bytes);
     let compiled_cache_key = compiled_cache_key(&plugin.manifest.id, &bytes);
-    let cache_dir = cache_root.join(&compiled_cache_key);
+    let cache_dir = cache_root
+        .join(plugin_cache_namespace(&plugin.manifest.id)?)
+        .join(&compiled_cache_key);
     let source_verifier_path = cache_dir.join(SOURCE_VERIFIER_FILE);
     let compiled_cache_path = cache_dir.join(COMPILED_ARTIFACT_FILE);
 
@@ -309,6 +311,20 @@ fn load_snapshot(
         source_verifier_path,
         compiled_cache_path,
     })
+}
+
+fn plugin_cache_namespace(plugin_id: &str) -> Result<&str> {
+    if plugin_id.is_empty()
+        || plugin_id.len() > 128
+        || !plugin_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        || plugin_id == "."
+        || plugin_id == ".."
+    {
+        bail!("插件 id 不能作为独立缓存命名空间: {plugin_id}");
+    }
+    Ok(plugin_id)
 }
 
 fn digest_hex(bytes: &[u8]) -> String {
@@ -448,7 +464,14 @@ mod tests {
         let snapshot = registry.snapshot(&plugin).expect("snapshot");
         assert_eq!(snapshot.plugin_id, "plugin.test");
         assert!(snapshot.compiled_cache_key.starts_with("component-v1-"));
-        assert_eq!(snapshot.cache_dir.parent(), Some(registry.cache_root()));
+        assert_eq!(
+            snapshot.cache_dir.parent().and_then(Path::parent),
+            Some(registry.cache_root())
+        );
+        assert_eq!(
+            snapshot.cache_dir.parent().and_then(Path::file_name),
+            Some(std::ffi::OsStr::new("plugin.test"))
+        );
         assert_eq!(
             snapshot.compiled_cache_path.parent(),
             Some(snapshot.cache_dir.as_path())
