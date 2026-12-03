@@ -364,6 +364,7 @@ impl Render for PlaybackTime {
 fn mini_cover_element(track_id: Option<i64>, artwork: Option<Arc<[u8]>>) -> impl IntoElement {
     if let Some(bytes) = artwork {
         return img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+            .render_to_bounds()
             .size(px(46.0))
             .rounded_lg()
             .object_fit(ObjectFit::Cover)
@@ -454,6 +455,7 @@ impl Render for NowPlaying {
                     .gap_5()
                     .child(if let Some(bytes) = artwork {
                         img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+                            .render_to_bounds()
                             .size(px(280.0))
                             .rounded_2xl()
                             .object_fit(ObjectFit::Cover)

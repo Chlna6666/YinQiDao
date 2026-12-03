@@ -1110,6 +1110,7 @@ fn song_table_row(
 
     let cover = if let Some(bytes) = artwork {
         img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+            .render_to_bounds()
             .size(px(38.0))
             .rounded_md()
             .object_fit(ObjectFit::Cover)
@@ -1391,6 +1392,7 @@ fn album_poster_card(
 ) -> impl IntoElement {
     let cover = if let Some(bytes) = artwork {
         img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+            .render_to_bounds()
             .size(px(170.0))
             .rounded_xl()
             .object_fit(ObjectFit::Cover)
@@ -1976,6 +1978,7 @@ fn queue_item_row(
         .unwrap_or_else(|| "本地音乐".to_owned());
     let artwork = if let Some(bytes) = app.artwork_display_bytes(track_id) {
         img(EncodedImageBytes::new(ImageFormat::Png, bytes.clone()))
+            .render_to_bounds()
             .size(px(42.0))
             .rounded(px(9.0))
             .object_fit(ObjectFit::Cover)

@@ -1371,6 +1371,7 @@ fn album_card(track: &Track, app: &MusicApp, view: &WeakEntity<MusicApp>) -> imp
 
     let cover = if let Some(bytes) = artwork {
         img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+            .render_to_bounds()
             .size(px(150.0))
             .rounded_xl()
             .object_fit(ObjectFit::Cover)
@@ -1520,6 +1521,7 @@ pub(super) fn track_row(
 
     let cover = if let Some(bytes) = artwork {
         img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+            .render_to_bounds()
             .size(px(42.0))
             .rounded_md()
             .object_fit(ObjectFit::Cover)

@@ -4,7 +4,7 @@ use std::{
     io::Cursor,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -47,11 +47,14 @@ impl MemCache {
 
 static MEM_CACHE: OnceLock<RwLock<MemCache>> = OnceLock::new();
 static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static FAILED_RECENTLY: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 static DISK_DIR: OnceLock<PathBuf> = OnceLock::new();
 static REMOTE_IMAGE_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
 
 const PREFETCH_VISIBLE_LIMIT: usize = 8;
 const PREFETCH_BATCH_SIZE: usize = 4;
+const FAILED_RETRY_TTL: Duration = Duration::from_secs(30);
+const FAILED_CACHE_MAX_ENTRIES: usize = 128;
 
 fn mem_cache() -> &'static RwLock<MemCache> {
     MEM_CACHE.get_or_init(|| RwLock::new(MemCache::default()))
@@ -59,6 +62,43 @@ fn mem_cache() -> &'static RwLock<MemCache> {
 
 fn in_flight() -> &'static Mutex<HashSet<String>> {
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn failed_recently(url: &str) -> bool {
+    FAILED_RECENTLY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|mut failures| {
+            let now = Instant::now();
+            failures.retain(|_, failed_at| {
+                now.saturating_duration_since(*failed_at) < FAILED_RETRY_TTL
+            });
+            failures.get(url).copied()
+        })
+        .is_some()
+}
+
+fn mark_failed(url: &str) {
+    let Ok(mut failures) = FAILED_RECENTLY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    else {
+        return;
+    };
+    if failures.len() >= FAILED_CACHE_MAX_ENTRIES {
+        failures.clear();
+    }
+    failures.insert(url.to_owned(), Instant::now());
+}
+
+fn clear_failed(url: &str) {
+    if let Ok(mut failures) = FAILED_RECENTLY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        failures.remove(url);
+    }
 }
 
 pub fn init_disk_cache(path: PathBuf) {
@@ -104,10 +144,18 @@ async fn load_or_fetch(url: String) -> Option<Arc<[u8]>> {
     let disk_url = url.clone();
     if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || load_disk_cached(&disk_url)).await
     {
+        clear_failed(&url);
         return Some(bytes);
     }
 
-    let bytes = fetch_and_normalize(&url).await?;
+    let bytes = match fetch_and_normalize(&url).await {
+        Some(bytes) => bytes,
+        None => {
+            mark_failed(&url);
+            return None;
+        }
+    };
+    clear_failed(&url);
     let arc: Arc<[u8]> = bytes.into();
 
     if let Some(disk_dir) = DISK_DIR.get() {
@@ -125,6 +173,9 @@ async fn load_or_fetch(url: String) -> Option<Arc<[u8]>> {
 pub fn load_remote_image<V: 'static>(url: &str, cx: &Context<V>) -> Option<Arc<[u8]>> {
     if let Some(cached) = get_cached(url) {
         return Some(cached);
+    }
+    if failed_recently(url) {
+        return None;
     }
 
     let should_fetch = {
@@ -169,7 +220,7 @@ pub fn load_remote_image<V: 'static>(url: &str, cx: &Context<V>) -> Option<Arc<[
 /// Takes `&App` so it works from every render context — page renders that already borrow the
 /// app state, and `uniform_list` item closures that only receive `&mut App`.
 pub fn request_remote_image<V: 'static>(url: &str, sink: gpui::WeakEntity<V>, cx: &App) {
-    if get_cached(url).is_some() {
+    if get_cached(url).is_some() || failed_recently(url) {
         return;
     }
     let should_fetch = {
@@ -192,10 +243,11 @@ pub fn request_remote_image<V: 'static>(url: &str, sink: gpui::WeakEntity<V>, cx
     });
 
     cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-        let _ = task.await;
-        let _ = sink.update(cx, |_, cx| {
-            cx.notify();
-        });
+        if matches!(task.await, Ok(true)) {
+            let _ = sink.update(cx, |_, cx| {
+                cx.notify();
+            });
+        }
     })
     .detach();
 }
@@ -273,6 +325,7 @@ pub fn render_remote_avatar<V: 'static>(
 
     if let Some(png_bytes) = load_remote_image(url, cx) {
         img(EncodedImageBytes::new(ImageFormat::Png, png_bytes.clone()))
+            .render_to_bounds()
             .size(px(size_px))
             .rounded_full()
             .border_1()
@@ -304,7 +357,7 @@ pub fn render_remote_avatar<V: 'static>(
 /// render paths should prefer the notifying `load_remote_image` so covers appear as soon
 /// as their bytes land.
 pub fn fetch_detached(url: &str) {
-    if get_cached(url).is_some() {
+    if get_cached(url).is_some() || failed_recently(url) {
         return;
     }
     let should_fetch = {
@@ -340,7 +393,10 @@ pub fn prefetch_urls<V: 'static>(urls: Vec<String>, cx: &mut Context<V>) {
     let urls_to_fetch: Vec<String> = urls
         .into_iter()
         .filter(|url| {
-            !url.trim().is_empty() && get_cached(url).is_none() && seen.insert(url.clone())
+            !url.trim().is_empty()
+                && get_cached(url).is_none()
+                && !failed_recently(url)
+                && seen.insert(url.clone())
         })
         .take(PREFETCH_VISIBLE_LIMIT)
         .collect();
@@ -410,6 +466,7 @@ pub fn render_remote_cover<V: 'static>(
 
     if let Some(png_bytes) = get_cached(url) {
         img(EncodedImageBytes::new(ImageFormat::Png, png_bytes.clone()))
+            .render_to_bounds()
             .w(px(width_px))
             .h(px(height_px))
             .rounded(px(rounded_px))
@@ -474,6 +531,7 @@ pub fn render_remote_cover_with_sink<V: 'static>(
 
     if let Some(png_bytes) = get_cached(url) {
         img(EncodedImageBytes::new(ImageFormat::Png, png_bytes.clone()))
+            .render_to_bounds()
             .w(px(width_px))
             .h(px(height_px))
             .rounded(px(rounded_px))
@@ -554,5 +612,16 @@ mod tests {
             1
         );
         assert_eq!(cache.order.len(), MEM_CACHE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn failed_remote_image_is_suppressed_until_cleared() {
+        let url = "https://example.invalid/missing-cover.png";
+        clear_failed(url);
+        assert!(!failed_recently(url));
+        mark_failed(url);
+        assert!(failed_recently(url));
+        clear_failed(url);
+        assert!(!failed_recently(url));
     }
 }

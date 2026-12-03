@@ -973,6 +973,7 @@ fn challenge_card(
                                 .shadow_sm()
                                 .child(
                                     img(EncodedImageBytes::new(ImageFormat::Png, png))
+                                        .render_to_bounds()
                                         .size(px(200.0))
                                         .rounded_md(),
                                 ),

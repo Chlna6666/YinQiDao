@@ -1100,6 +1100,7 @@ fn repeat_button(
 fn mini_cover_element(track_id: Option<TrackId>, artwork: Option<Arc<[u8]>>) -> impl IntoElement {
     if let Some(bytes) = artwork {
         return img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+            .render_to_bounds()
             .size(px(46.0))
             .rounded_lg()
             .object_fit(ObjectFit::Cover)
