@@ -127,15 +127,58 @@ fn output_underrun_telemetry_is_lock_free_and_not_counted_while_paused() {
     let paused = AtomicBool::new(false);
     let audible = AtomicU64::new(2);
     let underruns = AtomicU64::new(0);
-    observe_output_underrun(12, 2, &cons, &flush, &paused, &audible, &underruns);
+    let event_ring = HeapRb::<OutputUnderrunEvent>::new(4);
+    let (mut event_prod, mut event_cons) = event_ring.split();
+    let seek_generation = AtomicU64::new(7);
+    let dropped = AtomicU64::new(0);
+    observe_output_underrun(
+        12,
+        2,
+        &cons,
+        &flush,
+        &paused,
+        &audible,
+        &underruns,
+        &mut event_prod,
+        &seek_generation,
+        &dropped,
+    );
     assert_eq!(underruns.load(Ordering::Relaxed), 4);
+    let event = event_cons.try_pop().expect("one underrun event");
+    assert_eq!(event.available_frames, 2);
+    assert_eq!(event.requested_frames, 6);
+    assert_eq!(event.deficit_frames, 4);
+    assert_eq!(event.seek_generation, 7);
     paused.store(true, Ordering::Release);
-    observe_output_underrun(12, 2, &cons, &flush, &paused, &audible, &underruns);
+    observe_output_underrun(
+        12,
+        2,
+        &cons,
+        &flush,
+        &paused,
+        &audible,
+        &underruns,
+        &mut event_prod,
+        &seek_generation,
+        &dropped,
+    );
     assert_eq!(underruns.load(Ordering::Relaxed), 4);
     paused.store(false, Ordering::Release);
     flush.store(true, Ordering::Release);
-    observe_output_underrun(12, 2, &cons, &flush, &paused, &audible, &underruns);
+    observe_output_underrun(
+        12,
+        2,
+        &cons,
+        &flush,
+        &paused,
+        &audible,
+        &underruns,
+        &mut event_prod,
+        &seek_generation,
+        &dropped,
+    );
     assert_eq!(underruns.load(Ordering::Relaxed), 4);
+    assert!(event_cons.try_pop().is_none());
 }
 
 #[test]

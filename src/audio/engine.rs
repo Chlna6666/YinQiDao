@@ -16,7 +16,7 @@ use cpal::{
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use ringbuf::{
-    HeapRb,
+    HeapCons, HeapRb,
     traits::{Consumer, Observer, Producer, Split},
 };
 use thiserror::Error;
@@ -49,6 +49,22 @@ const PCM_RING_BUFFER_MS: usize = 500;
 const PCM_PRODUCER_BATCH_SAMPLES: usize = 1024;
 /// A fixed-size callback-local scratch, never heap allocate on the audio thread.
 const PCM_CALLBACK_BLOCK_FRAMES: usize = 256;
+/// Callback-to-bridge diagnostic queue. The realtime callback only performs a
+/// bounded try-push of a Copy event; the bridge owns formatting and logging.
+const UNDERRUN_EVENT_CAPACITY: usize = 64;
+
+/// One output-callback shortfall, captured before the callback fills its slice.
+///
+/// `available_frames` is the PCM queue depth at callback entry, so a low value
+/// next to a shortfall points at supply/scheduling; a healthy value points at
+/// a reset/seek that flushed the ring or a callback overrun.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OutputUnderrunEvent {
+    pub(crate) available_frames: u64,
+    pub(crate) requested_frames: u64,
+    pub(crate) deficit_frames: u64,
+    pub(crate) seek_generation: u64,
+}
 
 #[inline]
 fn pcm_ring_capacity(output_rate: u32) -> usize {
@@ -597,6 +613,10 @@ pub struct AudioEngine {
     audible_frames: Arc<AtomicU64>,
     /// Zero-alloc underflow telemetry, sampled only on the non-realtime bridge.
     output_underrun_frames: Arc<AtomicU64>,
+    /// Callback shortfall details drained by the bridge for per-event logging.
+    underrun_events: Mutex<HeapCons<OutputUnderrunEvent>>,
+    underrun_events_dropped: Arc<AtomicU64>,
+    seek_generation: Arc<AtomicU64>,
     output_rate: u32,
     preloader: Arc<PreloadCoordinator>,
     preload_worker: Option<thread::JoinHandle<()>>,
@@ -644,11 +664,18 @@ impl AudioEngine {
         let output_gain = Arc::new(AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()));
         let audible_frames = Arc::new(AtomicU64::new(0));
         let output_underrun_frames = Arc::new(AtomicU64::new(0));
+        let underrun_ring = HeapRb::<OutputUnderrunEvent>::new(UNDERRUN_EVENT_CAPACITY);
+        let (underrun_tx, underrun_rx) = underrun_ring.split();
+        let underrun_events_dropped = Arc::new(AtomicU64::new(0));
+        let seek_generation = Arc::new(AtomicU64::new(0));
         let preloader = Arc::new(PreloadCoordinator::new());
         let stream = build_output_stream(
             &device,
             &supported,
             consumer,
+            underrun_tx,
+            seek_generation.clone(),
+            underrun_events_dropped.clone(),
             flush.clone(),
             paused.clone(),
             output_gain.clone(),
@@ -709,6 +736,9 @@ impl AudioEngine {
             output_gain,
             audible_frames,
             output_underrun_frames,
+            underrun_events: Mutex::new(underrun_rx),
+            underrun_events_dropped,
+            seek_generation,
             output_rate,
             preloader,
             preload_worker: Some(preload_worker),
@@ -757,6 +787,9 @@ impl AudioEngine {
                 }
             }
             PlayerCommand::Seek(position) => {
+                // Visible to the callback before the command reaches the worker,
+                // so a shortfall caused by the flush is tagged with this seek.
+                self.seek_generation.fetch_add(1, Ordering::Release);
                 self.set_audible_position_immediately(*position);
                 if let Ok(mut snapshot) = self.snapshot.write() {
                     snapshot.position_ms = position.as_millis() as u64;
@@ -829,6 +862,44 @@ impl AudioEngine {
     /// audible frame; never reads a lock or runs inside the audio callback.
     pub fn output_underrun_frames(&self) -> u64 {
         self.output_underrun_frames.load(Ordering::Relaxed)
+    }
+
+    /// Per-callback shortfall details for bridge-side logging. Never called
+    /// from the realtime callback; the callback only writes the SPSC queue.
+    pub(crate) fn drain_underrun_events(&self) -> Vec<OutputUnderrunEvent> {
+        let mut events = Vec::new();
+        let mut consumer = self
+            .underrun_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while let Some(event) = consumer.try_pop() {
+            events.push(event);
+        }
+        events
+    }
+
+    pub(crate) fn underrun_events_dropped(&self) -> u64 {
+        self.underrun_events_dropped.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn seek_generation(&self) -> u64 {
+        self.seek_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn output_rate(&self) -> u32 {
+        self.output_rate
+    }
+
+    /// True while the current track's local path is backed by a progressive
+    /// download session. This is a bridge-only diagnostic lookup.
+    pub(crate) fn current_stream_is_progressive(&self) -> bool {
+        let path = self.snapshot.read().ok().and_then(|snapshot| {
+            snapshot
+                .current_track
+                .as_ref()
+                .map(|track| track.path.clone())
+        });
+        path.is_some_and(|path| super::progressive::lookup(&path).is_some())
     }
 
     pub fn progress(&self) -> (PlaybackState, u64, u64) {
@@ -2034,10 +2105,14 @@ fn can_coalesce_commands(queued: &PlayerCommand, incoming: &PlayerCommand) -> bo
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_output_stream(
     device: &Device,
     supported: &SupportedStreamConfig,
     mut consumer: ringbuf::HeapCons<f32>,
+    mut underrun_events: ringbuf::HeapProd<OutputUnderrunEvent>,
+    seek_generation: Arc<AtomicU64>,
+    underrun_events_dropped: Arc<AtomicU64>,
     flush: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     output_gain: Arc<AtomicU32>,
@@ -2053,6 +2128,12 @@ fn build_output_stream(
     let i16_underruns = output_underrun_frames.clone();
     let u16_underruns = output_underrun_frames;
     let u16_events = event_tx;
+    let f32_seek = seek_generation.clone();
+    let i16_seek = seek_generation.clone();
+    let u16_seek = seek_generation;
+    let f32_dropped = underrun_events_dropped.clone();
+    let i16_dropped = underrun_events_dropped.clone();
+    let u16_dropped = underrun_events_dropped;
     let stream = match supported.sample_format() {
         SampleFormat::F32 => device.build_output_stream(
             &config,
@@ -2065,6 +2146,9 @@ fn build_output_stream(
                     &paused,
                     &audible_frames,
                     &f32_underruns,
+                    &mut underrun_events,
+                    &f32_seek,
+                    &f32_dropped,
                 );
                 fill_f32(
                     data,
@@ -2093,6 +2177,9 @@ fn build_output_stream(
                     &paused,
                     &audible_frames,
                     &i16_underruns,
+                    &mut underrun_events,
+                    &i16_seek,
+                    &i16_dropped,
                 );
                 fill_i16(
                     data,
@@ -2121,6 +2208,9 @@ fn build_output_stream(
                     &paused,
                     &audible_frames,
                     &u16_underruns,
+                    &mut underrun_events,
+                    &u16_seek,
+                    &u16_dropped,
                 );
                 fill_u16(
                     data,
@@ -2160,6 +2250,9 @@ fn observe_output_underrun(
     paused: &AtomicBool,
     audible_frames: &AtomicU64,
     underrun_frames: &AtomicU64,
+    underrun_events: &mut ringbuf::HeapProd<OutputUnderrunEvent>,
+    seek_generation: &AtomicU64,
+    underrun_events_dropped: &AtomicU64,
 ) {
     if paused.load(Ordering::Relaxed)
         || flush.load(Ordering::Relaxed)
@@ -2167,10 +2260,20 @@ fn observe_output_underrun(
     {
         return;
     }
-    let requested = output_samples / channels.max(1);
-    let available = consumer.occupied_len() / 2;
+    let requested = (output_samples / channels.max(1)) as u64;
+    let available = (consumer.occupied_len() / 2) as u64;
     if requested > available {
-        underrun_frames.fetch_add((requested - available) as u64, Ordering::Relaxed);
+        let deficit = requested - available;
+        underrun_frames.fetch_add(deficit, Ordering::Relaxed);
+        let event = OutputUnderrunEvent {
+            available_frames: available,
+            requested_frames: requested,
+            deficit_frames: deficit,
+            seek_generation: seek_generation.load(Ordering::Acquire),
+        };
+        if underrun_events.try_push(event).is_err() {
+            underrun_events_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

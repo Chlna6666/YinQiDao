@@ -636,6 +636,7 @@ fn run_bridge(
     let mut last_progress = Instant::now() - PROGRESS_INTERVAL;
     let mut last_underrun_report = Instant::now();
     let mut last_underrun_frames = engine.output_underrun_frames();
+    let mut last_underrun_seek_generation = engine.seek_generation();
     let mut last_transient_sweep = Instant::now();
     let mut transport_fade = TransportFade::new(initial_volume);
     // Online enrichment updates the registry without touching decoder transport. The blocking
@@ -713,6 +714,42 @@ fn run_bridge(
             }
         }
 
+        // Each callback captures the PCM depth it saw before filling its
+        // slice. Logging happens here, never in the realtime callback, so the
+        // queue depth and seek generation stay available without disturbing
+        // the output thread.
+        let underrun_events = engine.drain_underrun_events();
+        if !underrun_events.is_empty() {
+            let output_rate = u64::from(engine.output_rate().max(1));
+            let progressive_stream = engine.current_stream_is_progressive();
+            let track_id = engine
+                .snapshot()
+                .current_track
+                .as_ref()
+                .map(|track| track.id);
+            for event in underrun_events {
+                let queue_ms = event
+                    .available_frames
+                    .saturating_mul(1_000)
+                    .checked_div(output_rate)
+                    .unwrap_or(0);
+                let seek_since_previous =
+                    event.seek_generation != last_underrun_seek_generation;
+                tracing::warn!(
+                    available_pcm_frames = event.available_frames,
+                    requested_pcm_frames = event.requested_frames,
+                    deficit_pcm_frames = event.deficit_frames,
+                    pcm_queue_ms = queue_ms,
+                    seek_generation = event.seek_generation,
+                    seek_since_previous_underrun = seek_since_previous,
+                    progressive_stream,
+                    track_id = ?track_id,
+                    "Audio output underrun sample"
+                );
+                last_underrun_seek_generation = event.seek_generation;
+            }
+        }
+
         // Underflow is measured by CPAL using atomics and reported outside
         // the realtime callback. This distinguishes CPU scheduling starvation
         // from decoder/network buffering and leaves GUI animation untouched.
@@ -723,6 +760,9 @@ fn run_bridge(
                 tracing::warn!(
                     missed_pcm_frames = missed,
                     total_missed_pcm_frames = total,
+                    dropped_underrun_events = engine.underrun_events_dropped(),
+                    progressive_stream = engine.current_stream_is_progressive(),
+                    seek_generation = engine.seek_generation(),
                     "Audio output underrun: decoder scheduling/PCM supply fell behind CPAL"
                 );
             }
