@@ -368,6 +368,8 @@ pub struct MusicApp {
     pub(crate) home_carousel_previous_index: usize,
     pub(crate) home_carousel_hovered: bool,
     pub(crate) home_feature_hovered: Option<usize>,
+    home_feature_previews: HashMap<usize, Vec<crate::plugin::abi::RemoteTrack>>,
+    home_feature_preview_loading: HashSet<usize>,
     pub(crate) online_search_results: Vec<(
         crate::plugin::abi::PluginRoute,
         crate::plugin::abi::RemoteTrack,
@@ -1206,6 +1208,8 @@ impl MusicApp {
             home_carousel_previous_index: 0,
             home_carousel_hovered: false,
             home_feature_hovered: None,
+            home_feature_previews: HashMap::new(),
+            home_feature_preview_loading: HashSet::new(),
             online_search_results: Vec::new(),
             online_search_loading: false,
             online_search_route: None,
@@ -5321,12 +5325,54 @@ impl MusicApp {
         self.home_carousel_index = 0;
         self.home_carousel_previous_index = 0;
         self.home_feature_hovered = None;
+        self.home_feature_previews.clear();
+        self.home_feature_preview_loading.clear();
         self.online_recommendations_loading = false;
         if self.page == AppPage::OnlinePlaylist {
             self.show_page(AppPage::Home, cx);
         }
         self.refresh_online_recommendations(cx);
         cx.notify();
+    }
+
+    pub(crate) fn ensure_feature_preview(
+        &mut self,
+        index: usize,
+        route: crate::plugin::abi::PluginRoute,
+        collection: crate::plugin::abi::MediaCollectionRef,
+        cx: &mut Context<Self>,
+    ) {
+        if self.home_feature_previews.contains_key(&index)
+            || !self.home_feature_preview_loading.insert(index)
+        {
+            return;
+        }
+        let task = Tokio::spawn_result(cx, async move {
+            let frontend = crate::plugin::frontend::global()
+                .ok_or_else(|| anyhow::anyhow!("插件前端尚未初始化"))?;
+            let tracks = frontend
+                .collection_tracks(&route, &collection, 0, 3)
+                .await?;
+            Ok((index, tracks))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.home_feature_preview_loading.remove(&index);
+                if let Ok((index, tracks)) = result {
+                    app.home_feature_previews.insert(index, tracks);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn feature_preview(
+        &self,
+        index: usize,
+    ) -> Option<&[crate::plugin::abi::RemoteTrack]> {
+        self.home_feature_previews.get(&index).map(Vec::as_slice)
     }
 
     pub(crate) fn refresh_online_recommendations(&mut self, cx: &mut Context<Self>) {
@@ -5344,6 +5390,8 @@ impl MusicApp {
             return;
         }
         self.online_recommendations_loading = true;
+        self.home_feature_previews.clear();
+        self.home_feature_preview_loading.clear();
         let preferred_route = self.online_route.clone();
         cx.notify();
 

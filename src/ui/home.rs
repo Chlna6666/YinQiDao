@@ -225,6 +225,17 @@ fn login_invitation_card(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
 
 fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
     let greeting = current_time_greeting();
+    let platform_name = available_platform_routes(app)
+        .into_iter()
+        .find(|(route, _)| {
+            app.online_route.as_ref().is_some_and(|current| {
+                current.plugin_id == route.plugin_id
+                    && current.provider_id == route.provider_id
+                    && current.account_id == route.account_id
+            })
+        })
+        .map(|(_, label)| label)
+        .unwrap_or_else(|| "在线音乐".to_string());
 
     div()
         .flex()
@@ -245,20 +256,20 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                 .child(div().text_sm().text_color(TEXT_SECONDARY).child(
                     if app.has_online_plugins && app.online_authenticated {
                         if app.online_recommendations_loading {
-                            "正在同步网易云音乐每日推荐与个性化歌单…"
+                            format!("正在同步{platform_name}每日推荐与个性化歌单…")
                         } else if !app.online_daily_tracks.is_empty()
                             || !app.online_playlists.is_empty()
                         {
-                            "网易云音乐推荐已同步 · 畅享高品质音乐"
+                            format!("{platform_name}推荐已同步 · 畅享高品质音乐")
                         } else {
-                            "畅享海量云端曲库与每日个性化推荐"
+                            "畅享海量云端曲库与每日个性化推荐".to_string()
                         }
                     } else if app.scan_in_progress {
-                        "正在高速扫描音乐目录元数据…"
+                        "正在高速扫描音乐目录元数据…".to_string()
                     } else if app.has_online_plugins {
-                        "畅享海量云端曲库与本地离线音乐库"
+                        "畅享海量云端曲库与本地离线音乐库".to_string()
                     } else {
-                        "本地音乐库 · 离线畅享高品质音乐"
+                        "本地音乐库 · 离线畅享高品质音乐".to_string()
                     },
                 )),
         )
@@ -927,7 +938,7 @@ where
         .online_route
         .clone()
         .unwrap_or_else(|| fallback_online_route(app));
-    let preview_tracks = match index {
+    let mut preview_tracks = match index {
         0 | 1 | 3 => app
             .online_daily_tracks
             .iter()
@@ -942,6 +953,18 @@ where
             .collect::<Vec<_>>(),
         _ => Vec::new(),
     };
+    if preview_tracks.is_empty()
+        && let Some(tracks) = app.feature_preview(index)
+    {
+        preview_tracks = tracks.to_vec();
+    }
+    let preview_collection = match index {
+        2 => app.online_playlists.first(),
+        5 => app.online_playlists.get(1),
+        _ => None,
+    }
+    .map(|item| item.collection.source.clone());
+    let preview_route = route.clone();
 
     let mut card = div()
         .id(ElementId::named_usize("home-feature-card", index))
@@ -962,6 +985,11 @@ where
             };
             if this.home_feature_hovered != next {
                 this.home_feature_hovered = next;
+                if next == Some(index)
+                    && let Some(collection) = preview_collection.clone()
+                {
+                    this.ensure_feature_preview(index, preview_route.clone(), collection, cx);
+                }
                 cx.notify();
             }
         }))
