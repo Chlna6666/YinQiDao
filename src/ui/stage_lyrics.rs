@@ -6,7 +6,7 @@ use std::{
 use gpui::{
     Animation, AnimationExt as _, AnimationProperty, AnimationSpec, AnyView, BorrowAppContext as _,
     Context, Easing, ElementId, Entity, Global, IntoElement, Render, SharedString, Subscription,
-    TransformOrigin, WeakEntity, Window, bounds_observer, div, point, prelude::*, px,
+    TransformOrigin, WeakEntity, Window, bounds_observer, div, prelude::*, px,
 };
 use lucide_gpui::icon;
 
@@ -1228,6 +1228,11 @@ impl StageLyricsView {
         // can keep stale focus/blur state until the next lyric or user event,
         // causing a sudden flash or disappearing text on the following repaint.
         if let Some(handoff) = self.playback_stack_handoff {
+            if !handoff.finished(now) {
+                // Row origins are sampled per frame so shaped glyphs cannot be
+                // left behind by a retained compositor transform.
+                window.request_invalidation_at(now + SUSTAINED_TRANSITION_FRAME_INTERVAL, cx);
+            }
             let deadline = handoff.started_at + handoff.duration();
             if deadline > now {
                 window.request_invalidation_at(deadline, cx);
@@ -1338,6 +1343,16 @@ impl Render for StageLyricsView {
         let view = cx.entity().downgrade();
         let parent = self.parent.clone();
 
+        // Move the absolute row origins directly while the handoff is live.
+        // The shaped glyph painter does not inherit a parent compositor
+        // translation reliably, so a retained stack transform could leave the
+        // glyphs fixed while rows changed around them. Sampling the same
+        // audio-aligned handoff into row geometry guarantees every glyph moves
+        // together and keeps the renderer independent of text primitive type.
+        let handoff_offset = handoff.map_or(0.0, |handoff| {
+            handoff.to_scroll_px - handoff.scroll_px(frame_now)
+        });
+
         let mut stack = div()
             .id("stage-lyrics-visible-stack")
             .relative()
@@ -1358,18 +1373,20 @@ impl Render for StageLyricsView {
                 let to_y =
                     playback_stack_row_top(index, center_index, &self.row_prefix_sum, anchor_y);
                 let from_y = to_y + handoff.to_scroll_px - handoff.from_scroll_px;
+                let y = to_y + handoff_offset;
                 let (mut from_alpha, _) =
                     playback_stack_viewport_profile(from_y, row_height, viewport_height);
                 let (mut to_alpha, mut to_blur) =
-                    playback_stack_viewport_profile(to_y, row_height, viewport_height);
+                    playback_stack_viewport_profile(y, row_height, viewport_height);
                 if hovered {
                     from_alpha = 1.0;
                     to_alpha = 1.0;
                     to_blur = 0.0;
                 }
-                (to_y, to_alpha, from_alpha, to_blur)
+                (y, to_alpha, from_alpha, to_blur)
             } else {
-                let y = playback_stack_row_top(index, center_index, &self.row_prefix_sum, anchor_y);
+                let y = playback_stack_row_top(index, center_index, &self.row_prefix_sum, anchor_y)
+                    + handoff_offset;
                 let (mut alpha, mut blur) =
                     playback_stack_viewport_profile(y, row_height, viewport_height);
                 if hovered {
@@ -1465,34 +1482,7 @@ impl Render for StageLyricsView {
             stack = stack.child(row_slot);
         }
 
-        let stack = if let Some(handoff) = handoff {
-            // The retained compositor animation starts on this paint, which may
-            // be later than the audio-aligned handoff start. Sample the handoff
-            // at the current frame and animate only the remaining distance and
-            // duration; otherwise every late wake restarts a full 560 ms slide
-            // and the step scroll falls behind the next lyric cue.
-            let (remaining, initial_offset) = handoff.remaining_motion(frame_now);
-            let animation =
-                Animation::from_spec(AnimationSpec::new(remaining).ease(lyric_stack_easing()))
-                    .with_property(AnimationProperty::translation_opacity(
-                        point(px(0.0), px(initial_offset)),
-                        point(px(0.0), px(0.0)),
-                        1.0,
-                        1.0,
-                    ));
-            stack
-                .with_animation(
-                    ElementId::NamedInteger(
-                        SharedString::new_static("lyric-stack-scroll"),
-                        motion_epoch,
-                    ),
-                    animation,
-                    |element, _| element,
-                )
-                .into_any_element()
-        } else {
-            stack.into_any_element()
-        };
+        let stack = stack.into_any_element();
 
         let viewport_measure_view = cx.entity().downgrade();
         let viewport_measure = bounds_observer(move |bounds, _window, cx| {
