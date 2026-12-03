@@ -1,8 +1,11 @@
 use std::collections::HashSet;
 
+use std::time::Duration;
+
 use gpui::{
-    Context, IntoElement, ObjectFit, SharedString, WeakEntity, div, img, linear_color_stop,
-    linear_gradient, prelude::*, px, rgb,
+    Animation, AnimationExt as _, AnimationProperty, Context, ElementId, IntoElement, ObjectFit,
+    SharedString, TransformOrigin, WeakEntity, div, img, linear_color_stop, linear_gradient, point,
+    prelude::*, px, rgb,
 };
 use lucide_gpui::icon;
 
@@ -259,43 +262,155 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                     },
                 )),
         )
-        .child(div().flex().items_center().gap_3().children(
-            (app.has_online_plugins && !app.online_authenticated).then(|| {
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .children(platform_switcher(app, view))
+                .children(
+                    (app.has_online_plugins && !app.online_authenticated).then(|| {
+                        div()
+                            .id("home-login-header")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_4()
+                            .py_2()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme::accent_red_muted())
+                            .text_color(ACCENT_RED)
+                            .border_1()
+                            .border_color(theme::accent_red_border())
+                            .hover(|s| s.bg(theme::accent_red_active()))
+                            .transition(press_transition())
+                            .active(|s| s.scale(theme::PRESS_STANDARD))
+                            .child(themed_icon(icon!(user), 15.0, ACCENT_RED.into()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("登录网易云"),
+                            )
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                app_listener(view, |this, _, _, cx| {
+                                    this.open_modal(
+                                        crate::ui::components::modal::GlobalModal::ServiceAuth,
+                                        cx,
+                                    );
+                                }),
+                            )
+                    }),
+                ),
+        )
+}
+fn available_platform_routes(app: &MusicApp) -> Vec<(PluginRoute, String)> {
+    let Ok(services) = crate::plugin::accounts::service_summaries() else {
+        return app
+            .online_route
+            .clone()
+            .map(|route| (route, "当前平台".to_string()))
+            .into_iter()
+            .collect();
+    };
+    let mut routes = Vec::new();
+    for service in services.into_iter().filter(|service| service.enabled) {
+        for provider in service.providers {
+            for account in &provider.accounts {
+                if account.state
+                    != crate::plugin::accounts::PluginAccountSessionStatus::Authenticated
+                {
+                    continue;
+                }
+                let label = if provider.accounts.len() > 1 {
+                    format!("{} · {}", provider.display_name, account.display_name)
+                } else {
+                    provider.display_name.clone()
+                };
+                routes.push((
+                    PluginRoute {
+                        plugin_id: service.plugin_id.clone(),
+                        provider_id: provider.provider_id.clone(),
+                        account_id: account.account_id.clone(),
+                        priority: account.priority,
+                        is_default: account.is_default,
+                    },
+                    label,
+                ));
+            }
+        }
+    }
+    routes.sort_by(|left, right| left.1.cmp(&right.1));
+    routes.dedup_by(|left, right| left.1 == right.1);
+    if routes.is_empty()
+        && let Some(route) = &app.online_route
+    {
+        routes.push((route.clone(), "当前平台".to_string()));
+    }
+    routes
+}
+
+fn platform_switcher(app: &MusicApp, view: &WeakEntity<MusicApp>) -> Option<gpui::AnyElement> {
+    if !app.online_authenticated {
+        return None;
+    }
+    let routes = available_platform_routes(app);
+    if routes.is_empty() {
+        return None;
+    }
+    let current = app.online_route.as_ref();
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .children(routes.into_iter().map(|(route, label)| {
+                let active = current.is_some_and(|current| {
+                    current.plugin_id == route.plugin_id
+                        && current.provider_id == route.provider_id
+                        && current.account_id == route.account_id
+                });
+                let route = route.clone();
                 div()
-                    .id("home-login-header")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
+                    .id(SharedString::from(format!(
+                        "home-platform-{}-{}",
+                        route.provider_id, route.account_id
+                    )))
+                    .px_3()
+                    .py_1p5()
                     .rounded_full()
                     .cursor_pointer()
-                    .bg(theme::accent_red_muted())
-                    .text_color(ACCENT_RED)
+                    .bg(if active {
+                        theme::accent_red_muted()
+                    } else {
+                        theme::BG_CARD.into()
+                    })
                     .border_1()
-                    .border_color(theme::accent_red_border())
-                    .hover(|s| s.bg(theme::accent_red_active()))
+                    .border_color(if active {
+                        theme::accent_red_border()
+                    } else {
+                        BORDER_CARD.into()
+                    })
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if active { ACCENT_RED } else { TEXT_SECONDARY })
+                    .hover(|style| style.bg(theme::accent_red_active()))
                     .transition(press_transition())
-                    .active(|s| s.scale(theme::PRESS_STANDARD))
-                    .child(themed_icon(icon!(user), 15.0, ACCENT_RED.into()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("登录网易云"),
-                    )
+                    .child(label)
                     .on_mouse_down(
                         gpui::MouseButton::Left,
-                        app_listener(view, |this, _, _, cx| {
-                            this.open_modal(
-                                crate::ui::components::modal::GlobalModal::ServiceAuth,
-                                cx,
-                            );
+                        app_listener(view, move |this, _, _, cx| {
+                            this.switch_online_route(route.clone(), cx);
                         }),
                     )
-            }),
-        ))
+                    .into_any_element()
+            }))
+            .into_any_element(),
+    )
 }
+
 fn format_play_count(score: Option<f32>) -> String {
     match score {
         Some(s) if s >= 100_000_000.0 => format!("{:.1}亿", s / 100_000_000.0),
@@ -442,16 +557,18 @@ fn discover_feature_cards<V: 'static>(
     let card6_sub_rc = card6_subtitle.clone();
     let card6_cov_rc = card6_cover.map(String::from);
 
-    // No horizontal wheel-scrolling nested inside the vertically scrollable home:
-    // wheel/trackpad gestures otherwise compete and the last cards get clipped.
-    div()
+    // One horizontal track, moved by the renderer-owned compositor. The
+    // viewport clips off-screen cards without nesting a wheel scroller inside
+    // the vertically scrolling home page.
+    let cards = div()
         .id("discover-feature-cards")
-        .w_full()
         .flex()
-        .flex_wrap()
         .flex_none()
         .gap_4()
         .child(feature_card(
+            app,
+            0,
+            false,
             "每日推荐",
             card1_subtitle,
             icon!(calendar_heart),
@@ -482,6 +599,9 @@ fn discover_feature_cards<V: 'static>(
             },
         ))
         .child(feature_card(
+            app,
+            1,
+            false,
             "心动模式",
             "你的红心歌曲和更多相似推荐".to_string(),
             icon!(heart),
@@ -511,6 +631,9 @@ fn discover_feature_cards<V: 'static>(
             },
         ))
         .child(feature_card(
+            app,
+            2,
+            false,
             "私人雷达",
             card3_subtitle,
             icon!(radio),
@@ -548,6 +671,9 @@ fn discover_feature_cards<V: 'static>(
             },
         ))
         .child(feature_card(
+            app,
+            3,
+            true,
             "私人漫游",
             "开启无限漫游随心听".to_string(),
             icon!(compass),
@@ -577,6 +703,9 @@ fn discover_feature_cards<V: 'static>(
             },
         ))
         .child(feature_card(
+            app,
+            4,
+            true,
             "新歌速递",
             card5_subtitle,
             icon!(sparkles),
@@ -606,6 +735,9 @@ fn discover_feature_cards<V: 'static>(
             },
         ))
         .child(feature_card(
+            app,
+            5,
+            true,
             "精选歌单",
             card6_subtitle,
             icon!(list_music),
@@ -641,10 +773,127 @@ fn discover_feature_cards<V: 'static>(
                     );
                 }
             },
-        ))
+        ));
+
+    const CARD_STEP: f32 = 184.0;
+    const VISIBLE_CARDS: usize = 4;
+    let max_index = 6usize.saturating_sub(VISIBLE_CARDS);
+    let current = app.home_carousel_index.min(max_index);
+    let previous = app.home_carousel_previous_index.min(max_index);
+    let animation = Animation::new(Duration::from_millis(320)).with_property(
+        AnimationProperty::translation_opacity(
+            point(px(-(previous as f32) * CARD_STEP), px(0.0)),
+            point(px(-(current as f32) * CARD_STEP), px(0.0)),
+            1.0,
+            1.0,
+        ),
+    );
+    let track = cards.with_animation(
+        ElementId::named_usize("home-feature-track", current),
+        animation,
+        |element, _| element,
+    );
+
+    let left_arrow = (app.home_carousel_hovered && current > 0).then(|| {
+        carousel_arrow(
+            "home-feature-prev",
+            icon!(chevron_left),
+            false,
+            max_index,
+            view,
+        )
+    });
+    let right_arrow = (app.home_carousel_hovered && current < max_index).then(|| {
+        carousel_arrow(
+            "home-feature-next",
+            icon!(chevron_right),
+            true,
+            max_index,
+            view,
+        )
+    });
+
+    div()
+        .id("discover-feature-carousel")
+        .relative()
+        .w_full()
+        .h(px(200.0))
+        .flex_none()
+        .overflow_hidden()
+        .on_hover(app_listener(view, |this, hovered: &bool, _, cx| {
+            if this.home_carousel_hovered != *hovered {
+                this.home_carousel_hovered = *hovered;
+                if !*hovered {
+                    this.home_feature_hovered = None;
+                }
+                cx.notify();
+            }
+        }))
+        .child(track)
+        .children(left_arrow)
+        .children(right_arrow)
+}
+
+fn carousel_arrow(
+    id: &'static str,
+    icon_path: &'static str,
+    forward: bool,
+    max_index: usize,
+    view: &WeakEntity<MusicApp>,
+) -> gpui::AnyElement {
+    let view = view.clone();
+    div()
+        .id(id)
+        .absolute()
+        .top(px(84.0))
+        .when(forward, |element| element.right(px(8.0)))
+        .when(!forward, |element| element.left(px(8.0)))
+        .size(px(32.0))
+        .rounded_full()
+        .bg(dark::scrim(0.62))
+        .border_1()
+        .border_color(dark::white(0.16))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .occlude()
+        .hover(|style| style.bg(dark::scrim(0.82)))
+        .transition(press_transition())
+        .child(themed_icon(icon_path, 18.0, TEXT_WHITE.into()))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            app_listener(&view, move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.home_carousel_previous_index = this.home_carousel_index.min(max_index);
+                this.home_carousel_index = if forward {
+                    (this.home_carousel_index + 1).min(max_index)
+                } else {
+                    this.home_carousel_index.saturating_sub(1)
+                };
+                cx.notify();
+            }),
+        )
+        .with_animation(
+            ElementId::from(id),
+            Animation::new(Duration::from_millis(150)).with_property(
+                AnimationProperty::scale_opacity(
+                    0.82,
+                    1.0,
+                    0.0,
+                    1.0,
+                    TransformOrigin::new(0.5, 0.5),
+                ),
+            ),
+            |element, _| element,
+        )
+        .into_any_element()
 }
 
 fn feature_card<V, F, R>(
+    app: &MusicApp,
+    index: usize,
+    expand_left: bool,
     title: &'static str,
     subtitle: String,
     badge_icon: &'static str,
@@ -661,8 +910,6 @@ where
     R: Fn(&mut MusicApp, gpui::Point<gpui::Pixels>, &mut Context<MusicApp>) + 'static,
 {
     let bg_element = if let Some(url) = cover_url {
-        // Full-bleed background: the cover stretches with the fluid card width so the overlay
-        // scrims never sit on an uncovered strip (the old fixed 160x200 image did).
         image_cache::render_remote_cover_fill(Some(url), 0.0, cx)
     } else {
         div()
@@ -675,59 +922,49 @@ where
             ))
             .into_any_element()
     };
+    let hovered = app.home_feature_hovered == Some(index);
+    let route = app
+        .online_route
+        .clone()
+        .unwrap_or_else(|| fallback_online_route(app));
+    let preview_tracks = match index {
+        0 | 1 | 3 => app
+            .online_daily_tracks
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>(),
+        4 => app
+            .online_new_tracks
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
 
-    div()
+    let mut card = div()
+        .id(ElementId::named_usize("home-feature-card", index))
+        .relative()
         .flex_none()
         .w(px(168.0))
         .h(px(200.0))
-        .rounded(px(theme::RADIUS_XL))
-        .relative()
-        .overflow_hidden()
         .cursor_pointer()
-        .border_1()
-        .border_color(BORDER_CARD)
-        .hover(|s| s.scale(theme::HOVER_SCALE).border_color(ACCENT_RED))
+        .hover(|style| style.scale(theme::HOVER_SCALE))
         .transition(press_transition())
-        .child(bg_element)
-        .child(div().absolute().inset_0().bg(dark::scrim(0.25)))
-        .child(
-            div()
-                .absolute()
-                .top_3()
-                .left_3()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_2p5()
-                .py_1()
-                .rounded_lg()
-                .bg(dark::scrim(0.55))
-                .child(themed_icon(badge_icon, 13.0, TEXT_WHITE.into()))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(TEXT_WHITE)
-                        .child(title),
-                ),
-        )
-        .child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .p_2p5()
-                .bg(dark::scrim(0.65))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(TEXT_WHITE)
-                        .line_clamp(2)
-                        .child(subtitle),
-                ),
-        )
+        .on_hover(app_listener(view, move |this, hovered: &bool, _, cx| {
+            let next = if *hovered {
+                Some(index)
+            } else if this.home_feature_hovered == Some(index) {
+                None
+            } else {
+                return;
+            };
+            if this.home_feature_hovered != next {
+                this.home_feature_hovered = next;
+                cx.notify();
+            }
+        }))
         .on_mouse_down(
             gpui::MouseButton::Left,
             app_listener(view, move |this, _, _, cx| {
@@ -741,6 +978,165 @@ where
                 on_right_click(this, pos, cx);
             }),
         )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(theme::RADIUS_XL))
+                .overflow_hidden()
+                .border_1()
+                .border_color(BORDER_CARD)
+                .child(bg_element)
+                .child(div().absolute().inset_0().bg(dark::scrim(0.25)))
+                .child(
+                    div()
+                        .absolute()
+                        .top_3()
+                        .left_3()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_lg()
+                        .bg(dark::scrim(0.55))
+                        .child(themed_icon(badge_icon, 13.0, TEXT_WHITE.into()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(TEXT_WHITE)
+                                .child(title),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .p_2p5()
+                        .bg(dark::scrim(0.65))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(TEXT_WHITE)
+                                .line_clamp(2)
+                                .child(subtitle.clone()),
+                        ),
+                ),
+        );
+
+    if hovered {
+        let mut overlay = div()
+            .absolute()
+            .top(px(0.0))
+            .w(px(300.0))
+            .h(px(200.0))
+            .rounded(px(theme::RADIUS_XL))
+            .overflow_hidden()
+            .border_1()
+            .border_color(ACCENT_RED)
+            .bg(theme::BG_CARD)
+            .shadow_lg();
+        overlay = if expand_left {
+            overlay.right(px(0.0))
+        } else {
+            overlay.left(px(0.0))
+        };
+        if let Some(url) = cover_url {
+            overlay = overlay.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(0.34)
+                    .child(image_cache::render_remote_cover_fill(Some(url), 0.0, cx)),
+            );
+        }
+        let mut content = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(TEXT_WHITE)
+                    .line_clamp(1)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(dark::white(0.68))
+                    .line_clamp(1)
+                    .child(subtitle),
+            );
+        for track in preview_tracks {
+            let play_route = route.clone();
+            let play_track = track.clone();
+            content = content.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "home-feature-preview-{}-{}",
+                        index, track.source.source_id
+                    )))
+                    .mt_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .bg(dark::scrim(0.35))
+                    .hover(|style| style.bg(dark::scrim(0.55)))
+                    .transition(press_transition())
+                    .child(themed_icon(icon!(play), 12.0, TEXT_WHITE.into()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .text_color(TEXT_WHITE)
+                            .line_clamp(1)
+                            .child(track.title.clone()),
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        app_listener(view, move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.play_online_remote_track(
+                                play_route.clone(),
+                                play_track.clone(),
+                                cx,
+                            );
+                        }),
+                    ),
+            );
+        }
+        let overlay = overlay.child(content);
+        let overlay = overlay.with_animation(
+            ElementId::named_usize("home-feature-expand", index),
+            Animation::new(Duration::from_millis(180)).with_property(
+                AnimationProperty::scale_opacity(
+                    0.96,
+                    1.0,
+                    0.0,
+                    1.0,
+                    TransformOrigin::new(0.5, 0.5),
+                ),
+            ),
+            |element, _| element,
+        );
+        card = card.child(overlay);
+    }
+
+    card
 }
 
 fn recommended_playlists_section<V: 'static>(

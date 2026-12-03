@@ -145,6 +145,14 @@ impl OnlineCache {
             .unwrap_or_default()
     }
 
+    pub(crate) fn select_route(&self, route: PluginRoute) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.route = Some(route);
+        self.persist(&state);
+    }
+
     pub(crate) fn set_catalog(
         &self,
         route: PluginRoute,

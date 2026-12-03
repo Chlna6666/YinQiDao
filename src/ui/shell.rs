@@ -364,6 +364,10 @@ pub struct MusicApp {
     pub(crate) online_new_tracks: Vec<crate::plugin::abi::RemoteTrack>,
     pub(crate) online_route: Option<crate::plugin::abi::PluginRoute>,
     pub(crate) online_recommendations_loading: bool,
+    pub(crate) home_carousel_index: usize,
+    pub(crate) home_carousel_previous_index: usize,
+    pub(crate) home_carousel_hovered: bool,
+    pub(crate) home_feature_hovered: Option<usize>,
     pub(crate) online_search_results: Vec<(
         crate::plugin::abi::PluginRoute,
         crate::plugin::abi::RemoteTrack,
@@ -1198,6 +1202,10 @@ impl MusicApp {
             online_new_tracks: cached_online.new_tracks.clone(),
             online_route: cached_online.route.clone(),
             online_recommendations_loading: false,
+            home_carousel_index: 0,
+            home_carousel_previous_index: 0,
+            home_carousel_hovered: false,
+            home_feature_hovered: None,
             online_search_results: Vec::new(),
             online_search_loading: false,
             online_search_route: None,
@@ -5292,6 +5300,35 @@ impl MusicApp {
         })
     }
 
+    pub(crate) fn switch_online_route(
+        &mut self,
+        route: crate::plugin::abi::PluginRoute,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .online_route
+            .as_ref()
+            .is_some_and(|current| same_online_route(current, &route))
+        {
+            return;
+        }
+        self.online_route = Some(route.clone());
+        self.online_cache.select_route(route);
+        self.online_daily_tracks = Vec::new().into();
+        self.online_playlists.clear();
+        self.online_user_playlists.clear();
+        self.online_new_tracks.clear();
+        self.home_carousel_index = 0;
+        self.home_carousel_previous_index = 0;
+        self.home_feature_hovered = None;
+        self.online_recommendations_loading = false;
+        if self.page == AppPage::OnlinePlaylist {
+            self.show_page(AppPage::Home, cx);
+        }
+        self.refresh_online_recommendations(cx);
+        cx.notify();
+    }
+
     pub(crate) fn refresh_online_recommendations(&mut self, cx: &mut Context<Self>) {
         if !self.online_authenticated {
             self.online_daily_tracks = Vec::new().into();
@@ -5307,6 +5344,7 @@ impl MusicApp {
             return;
         }
         self.online_recommendations_loading = true;
+        let preferred_route = self.online_route.clone();
         cx.notify();
 
         let task = Tokio::spawn_result(cx, async move {
@@ -5320,7 +5358,13 @@ impl MusicApp {
             if plan.eligible_routes.is_empty() {
                 return Ok(None);
             }
-            let route = plan.eligible_routes[0].clone();
+            let route = preferred_route
+                .filter(|preferred| {
+                    plan.eligible_routes
+                        .iter()
+                        .any(|candidate| same_online_route(candidate, preferred))
+                })
+                .unwrap_or_else(|| plan.eligible_routes[0].clone());
 
             // 1. 每日推荐歌曲
             let daily_mix_res = frontend
@@ -5336,7 +5380,12 @@ impl MusicApp {
                 .await;
             let daily_tracks = daily_mix_res
                 .ok()
-                .and_then(|f| f.batches.into_iter().next())
+                .and_then(|fanout| {
+                    fanout
+                        .batches
+                        .into_iter()
+                        .find(|batch| same_online_route(&batch.route, &route))
+                })
                 .map(|b| b.items.into_iter().map(|i| i.track).collect::<Vec<_>>())
                 .unwrap_or_default();
 
@@ -5369,7 +5418,12 @@ impl MusicApp {
                 .await;
             let new_tracks = home_rec_res
                 .ok()
-                .and_then(|f| f.batches.into_iter().next())
+                .and_then(|fanout| {
+                    fanout
+                        .batches
+                        .into_iter()
+                        .find(|batch| same_online_route(&batch.route, &route))
+                })
                 .map(|b| b.items.into_iter().map(|i| i.track).collect::<Vec<_>>())
                 .unwrap_or_default();
 
@@ -5379,7 +5433,11 @@ impl MusicApp {
                 .await;
             let mut user_playlists = Vec::new();
             if let Ok(fanout) = user_pl_res {
-                for batch in fanout.batches {
+                for batch in fanout
+                    .batches
+                    .into_iter()
+                    .filter(|batch| same_online_route(&batch.route, &route))
+                {
                     for pl in batch.playlists {
                         user_playlists.push((batch.route.clone(), pl));
                     }
