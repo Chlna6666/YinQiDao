@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use md5::{Digest, Md5};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use crate::audio::progressive::ProgressiveSession;
+use crate::audio::progressive::{self, ProgressiveSession};
 
 use crate::plugins::{KeyValue, PluginRoute, StreamDescriptor, StreamRequest};
 
@@ -93,6 +93,24 @@ pub struct PluginStreamCache {
 }
 
 type EarlyResponse = Result<PluginMaterializedStream, String>;
+
+/// Abort a speculative materializer if the caller future is dropped before a
+/// usable early stream is published (for example when the user skips a track).
+struct AbortMaterializationOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortMaterializationOnDrop {
+    fn defuse(&mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for AbortMaterializationOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 #[derive(Clone)]
 struct EarlyReady {
@@ -203,7 +221,7 @@ impl PluginStreamCache {
         };
         let worker_notice = notice.clone();
         let cache = Arc::clone(self);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let result = cache
                 .materialize_impl(
                     runtime.as_ref(),
@@ -215,6 +233,7 @@ impl PluginStreamCache {
                 .await;
             worker_notice.finish(&result);
         });
+        let mut abort_on_drop = AbortMaterializationOnDrop(Some(task));
         let stream = rx
             .await
             .context("等待渐进式音源首批数据失败")?
@@ -257,6 +276,7 @@ impl PluginStreamCache {
             .await
             .context("等待渐进式音频格式预探测任务失败")??;
         }
+        abort_on_drop.defuse();
         Ok(stream)
     }
 
@@ -305,8 +325,12 @@ impl PluginStreamCache {
         let locator = locator_hex(&identity);
         let audio_name = format!("audio.{}", codec_extension(descriptor.codec.as_deref()));
         let bucket = self.root.join(&locator);
+        let cancellation_epoch = progressive::cancellation_epoch();
 
         if let Some(hit) = self.lookup_cached(&bucket, &identity, &audio_name).await? {
+            if progressive::cancelled_since(cancellation_epoch) {
+                bail!("插件音频下载已因账号/插件状态变化取消");
+            }
             return self.pin_entry(hit);
         }
 
@@ -319,6 +343,9 @@ impl PluginStreamCache {
             .acquire_owned()
             .await
             .map_err(|_| anyhow!("插件 stream download gate 已关闭"))?;
+        if progressive::cancelled_since(cancellation_epoch) {
+            bail!("插件音频下载已因账号/插件状态变化取消");
+        }
         if let Some(hit) = self.lookup_cached(&bucket, &identity, &audio_name).await? {
             return self.pin_entry(hit);
         }
@@ -399,6 +426,7 @@ impl PluginStreamCache {
                 &writer_tx,
                 live.as_ref(),
                 early.as_ref(),
+                cancellation_epoch,
             ),
         )
         .await
@@ -443,6 +471,12 @@ impl PluginStreamCache {
                 cleanup_temp_dir(temp_dir).await;
             }
             bail!("插件 stream cache 写入长度不一致: downloaded={downloaded}, written={written}");
+        }
+        if progressive::cancelled_since(cancellation_epoch) {
+            if live.is_none() {
+                cleanup_temp_dir(temp_dir).await;
+            }
+            bail!("插件音频下载已因账号/插件状态变化取消");
         }
 
         let commit_temp_dir = temp_dir.clone();
@@ -597,6 +631,7 @@ async fn download_stream(
     writer: &mpsc::Sender<Vec<u8>>,
     live: Option<&Arc<ProgressiveSession>>,
     early: Option<&EarlyReady>,
+    cancellation_epoch: u64,
 ) -> Result<u64> {
     if range_chunk_bytes == 0 || range_chunk_bytes > 8 * 1024 * 1024 {
         bail!("插件 stream range chunk 配置非法");
@@ -610,6 +645,9 @@ async fn download_stream(
     let mut if_range = None;
 
     loop {
+        if progressive::cancelled_since(cancellation_epoch) {
+            bail!("插件音频下载已因账号/插件状态变化取消");
+        }
         if descriptor
             .expires_at_ms
             .is_some_and(|expires_at_ms| expires_at_ms <= runtime.now_ms())

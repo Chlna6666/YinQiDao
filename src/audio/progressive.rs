@@ -9,7 +9,10 @@ use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, OnceLock, Weak},
+    sync::{
+        Arc, Condvar, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use symphonia::core::io::MediaSource;
@@ -55,6 +58,9 @@ pub(crate) struct ProgressiveSession {
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<PathBuf, Weak<ProgressiveSession>>>> = OnceLock::new();
+/// Login/revocation epoch. A materializer that starts before logout must not
+/// publish or commit after the cancellation snapshot has been taken.
+static CANCELLATION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn sessions() -> &'static Mutex<HashMap<PathBuf, Weak<ProgressiveSession>>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -247,6 +253,7 @@ impl Drop for ProgressiveSession {
 
 /// Cancel active Host-owned transfers on provider revocation / logout.
 pub(crate) fn cancel_all() {
+    CANCELLATION_EPOCH.fetch_add(1, Ordering::AcqRel);
     let running = {
         let entries = sessions().lock().unwrap_or_else(|e| e.into_inner());
         entries
@@ -261,6 +268,16 @@ pub(crate) fn cancel_all() {
 
 pub(crate) fn lookup(path: &Path) -> Option<Arc<ProgressiveSession>> {
     sessions().lock().ok()?.get(path).and_then(Weak::upgrade)
+}
+
+/// Snapshot the current cancellation epoch before a stream materialization.
+pub(crate) fn cancellation_epoch() -> u64 {
+    CANCELLATION_EPOCH.load(Ordering::Acquire)
+}
+
+/// True when a logout/revocation happened after the caller captured `epoch`.
+pub(crate) fn cancelled_since(epoch: u64) -> bool {
+    cancellation_epoch() != epoch
 }
 
 pub(crate) struct ProgressiveMediaSource {
