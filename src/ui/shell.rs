@@ -301,6 +301,8 @@ pub struct MusicApp {
     /// Pointer offset inside the scrollbar thumb captured on press, so
     /// grabbing the thumb does not snap it under the pointer center.
     sidebar_scroll_grab: Option<f32>,
+    pub(crate) home_scroll: gpui::ScrollHandle,
+    pub(crate) home_scroll_grab: Option<f32>,
     /// Temporary expand/collapse state for the "我的" sidebar section.
     pub(crate) sidebar_my_expanded: bool,
     /// Draft edited by the "编辑我的模块" modal; committed only on 完成.
@@ -1156,6 +1158,8 @@ impl MusicApp {
             online_playlist_scroll_grab: None,
             sidebar_scroll: gpui::ScrollHandle::new(),
             sidebar_scroll_grab: None,
+            home_scroll: gpui::ScrollHandle::new(),
+            home_scroll_grab: None,
             sidebar_my_expanded: false,
             sidebar_modules_draft: None,
             online_playlist_sort: None,
@@ -7248,7 +7252,8 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
         .bg(theme::TEXT_TERTIARY)
         .hover(|s| s.bg(theme::TEXT_SECONDARY));
 
-    div()
+    let dragging = app.sidebar_scroll_grab.is_some();
+    let mut rail = div()
         .id("sidebar-scrollbar")
         .absolute()
         .top(px(SIDEBAR_SCROLLBAR_TRACK_INSET))
@@ -7256,11 +7261,12 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
         .right(px(SIDEBAR_SCROLLBAR_RIGHT_INSET))
         .w(px(SIDEBAR_SCROLLBAR_TRACK_WIDTH))
         .rounded_full()
-        .bg(theme::dark::scrim(0.06))
-        .opacity(0.0)
-        .group_hover(SIDEBAR_HOVER_GROUP, |style| style.opacity(1.0))
-        .transition(theme::hover_transition())
-        .cursor_pointer()
+        .opacity(if dragging { 1.0 } else { 0.0 })
+        .transition(theme::hover_transition());
+    if !dragging {
+        rail = rail.group_hover(SIDEBAR_HOVER_GROUP, |style| style.opacity(1.0));
+    }
+    rail.cursor_pointer()
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(|this, event: &gpui::MouseDownEvent, _window, cx| {
@@ -7289,6 +7295,7 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
                     geometry.thumb_height / 2.0
                 };
                 this.sidebar_scroll_grab = Some(grab_offset);
+                cx.notify();
                 if on_thumb {
                     return;
                 }
@@ -7308,14 +7315,16 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
         )
         .on_mouse_up(
             gpui::MouseButton::Left,
-            cx.listener(|this, _, _, _| {
+            cx.listener(|this, _, _, cx| {
                 this.sidebar_scroll_grab = None;
+                cx.notify();
             }),
         )
         .on_mouse_up_out(
             gpui::MouseButton::Left,
-            cx.listener(|this, _, _, _| {
+            cx.listener(|this, _, _, cx| {
                 this.sidebar_scroll_grab = None;
+                cx.notify();
             }),
         )
         .on_drag(SidebarScrollDrag, |_, _, _, cx| cx.new(|_| gpui::Empty))

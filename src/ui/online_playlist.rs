@@ -503,6 +503,7 @@ fn online_playlist_scrollbar(app: &MusicApp, view: &WeakEntity<MusicApp>) -> Any
         .bg(theme::TEXT_TERTIARY)
         .hover(|s| s.bg(theme::TEXT_SECONDARY));
 
+    let dragging = app.online_playlist_scroll_grab.is_some();
     div()
         .id("online-playlist-scrollbar")
         .absolute()
@@ -511,8 +512,7 @@ fn online_playlist_scrollbar(app: &MusicApp, view: &WeakEntity<MusicApp>) -> Any
         .right(px(ONLINE_PLAYLIST_SCROLL_RIGHT_INSET))
         .w(px(ONLINE_PLAYLIST_SCROLL_TRACK_WIDTH))
         .rounded_full()
-        .bg(theme::dark::scrim(0.05))
-        .opacity(0.55)
+        .opacity(if dragging { 1.0 } else { 0.55 })
         .group_hover("online-playlist-scroll", |style| style.opacity(1.0))
         .transition(theme::hover_transition())
         .cursor_pointer()

@@ -12,6 +12,7 @@ use lucide_gpui::icon;
 use crate::{model::Track, plugin::abi::PluginRoute, ui::image_cache};
 
 use super::{
+    components::scrollbar::{scrollbar_geometry, scrollbar_progress_for_pointer},
     shell::{MusicApp, app_listener},
     theme::{
         self, ACCENT_RED, BORDER_CARD, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TEXT_WHITE,
@@ -75,6 +76,7 @@ pub(super) fn render<V: 'static>(
         .id("home-scroll")
         .size_full()
         .overflow_y_scroll()
+        .track_scroll(&app.home_scroll)
         .flex()
         .flex_col()
         .p_8()
@@ -135,7 +137,158 @@ pub(super) fn render<V: 'static>(
         }
     }
 
-    home.into_any_element()
+    div()
+        .id("home-root")
+        .group("home-scroll")
+        .relative()
+        .size_full()
+        .child(home)
+        .child(home_scrollbar(app, view))
+        .into_any_element()
+}
+
+const HOME_SCROLL_TRACK_INSET: f32 = 8.0;
+const HOME_SCROLL_TRACK_WIDTH: f32 = 10.0;
+const HOME_SCROLL_THUMB_WIDTH: f32 = 6.0;
+const HOME_SCROLL_RIGHT_INSET: f32 = 3.0;
+const HOME_SCROLL_MIN_THUMB: f32 = 36.0;
+
+#[derive(Clone)]
+struct HomeScrollDrag;
+
+fn home_scrollbar(app: &MusicApp, view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
+    let viewport = app.home_scroll.bounds();
+    let viewport_height = f32::from(viewport.size.height);
+    let max_offset = f32::from(app.home_scroll.max_offset().height);
+    let offset = f32::from(app.home_scroll.offset().y);
+    let Some(geometry) = scrollbar_geometry(
+        viewport_height,
+        max_offset,
+        offset,
+        HOME_SCROLL_TRACK_INSET,
+        HOME_SCROLL_MIN_THUMB,
+    ) else {
+        return div().into_any_element();
+    };
+    let dragging = app.home_scroll_grab.is_some();
+    let thumb = div()
+        .absolute()
+        .top(px(geometry.thumb_top))
+        .right(px((HOME_SCROLL_TRACK_WIDTH - HOME_SCROLL_THUMB_WIDTH) / 2.0))
+        .w(px(HOME_SCROLL_THUMB_WIDTH))
+        .h(px(geometry.thumb_height))
+        .rounded_full()
+        .bg(theme::TEXT_TERTIARY)
+        .hover(|style| style.bg(theme::TEXT_SECONDARY));
+    let mut rail = div()
+        .id("home-scrollbar")
+        .absolute()
+        .top(px(HOME_SCROLL_TRACK_INSET))
+        .bottom(px(HOME_SCROLL_TRACK_INSET))
+        .right(px(HOME_SCROLL_RIGHT_INSET))
+        .w(px(HOME_SCROLL_TRACK_WIDTH))
+        .rounded_full()
+        .opacity(if dragging { 1.0 } else { 0.0 })
+        .transition(theme::hover_transition())
+        .cursor_pointer()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            app_listener(view, |this, event: &gpui::MouseDownEvent, _, cx| {
+                let viewport = this.home_scroll.bounds();
+                let viewport_height = f32::from(viewport.size.height);
+                let max_offset = f32::from(this.home_scroll.max_offset().height);
+                let offset = f32::from(this.home_scroll.offset().y);
+                let Some(geometry) = scrollbar_geometry(
+                    viewport_height,
+                    max_offset,
+                    offset,
+                    HOME_SCROLL_TRACK_INSET,
+                    HOME_SCROLL_MIN_THUMB,
+                ) else {
+                    return;
+                };
+                let local_y = f32::from(event.position.y)
+                    - f32::from(viewport.top())
+                    - HOME_SCROLL_TRACK_INSET;
+                let on_thumb = local_y >= geometry.thumb_top
+                    && local_y <= geometry.thumb_top + geometry.thumb_height;
+                let grab_offset = if on_thumb {
+                    local_y - geometry.thumb_top
+                } else {
+                    geometry.thumb_height / 2.0
+                };
+                this.home_scroll_grab = Some(grab_offset);
+                cx.notify();
+                if on_thumb {
+                    return;
+                }
+                let Some(progress) = scrollbar_progress_for_pointer(
+                    local_y,
+                    geometry.track_height,
+                    geometry.thumb_height,
+                    grab_offset,
+                ) else {
+                    return;
+                };
+                this.home_scroll
+                    .set_offset(point(px(0.0), px(-progress * max_offset)));
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+        .on_mouse_up(
+            gpui::MouseButton::Left,
+            app_listener(view, |this, _, _, cx| {
+                this.home_scroll_grab = None;
+                cx.notify();
+            }),
+        )
+        .on_mouse_up_out(
+            gpui::MouseButton::Left,
+            app_listener(view, |this, _, _, cx| {
+                this.home_scroll_grab = None;
+                cx.notify();
+            }),
+        )
+        .on_drag(HomeScrollDrag, |_, _, _, cx| cx.new(|_| gpui::Empty))
+        .on_drag_move::<HomeScrollDrag>(app_listener(
+            view,
+            |this, event: &gpui::DragMoveEvent<HomeScrollDrag>, _, cx| {
+                let viewport_height = f32::from(this.home_scroll.bounds().size.height);
+                let max_offset = f32::from(this.home_scroll.max_offset().height);
+                let offset = f32::from(this.home_scroll.offset().y);
+                let Some(geometry) = scrollbar_geometry(
+                    viewport_height,
+                    max_offset,
+                    offset,
+                    HOME_SCROLL_TRACK_INSET,
+                    HOME_SCROLL_MIN_THUMB,
+                ) else {
+                    return;
+                };
+                let local_y = f32::from(event.event.position.y) - f32::from(event.bounds.top());
+                let grab_offset = this.home_scroll_grab.unwrap_or(geometry.thumb_height / 2.0);
+                let Some(progress) = scrollbar_progress_for_pointer(
+                    local_y,
+                    geometry.track_height,
+                    geometry.thumb_height,
+                    grab_offset,
+                ) else {
+                    return;
+                };
+                let target = -progress * max_offset;
+                if (offset - target).abs() < 0.5 {
+                    return;
+                }
+                this.home_scroll.set_offset(point(px(0.0), px(target)));
+                cx.notify();
+            },
+        ))
+        .child(thumb);
+    if !dragging {
+        rail = rail.group_hover("home-scroll", |style| style.opacity(1.0));
+    }
+    rail.into_any_element()
 }
 
 fn login_invitation_card(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
