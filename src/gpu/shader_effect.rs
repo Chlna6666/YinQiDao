@@ -35,6 +35,7 @@ mod shaders {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum ShaderKind {
     Fluid,
+    MeshGradient,
     LiquidGlass,
 }
 
@@ -42,6 +43,7 @@ impl ShaderKind {
     fn entries(self) -> (&'static str, &'static str) {
         match self {
             Self::Fluid => ("vs_shader_effect", "fs_apple_fluid_opaque"),
+            Self::MeshGradient => ("vs_mesh_gradient", "fs_mesh_gradient"),
             Self::LiquidGlass => ("vs_liquid_glass", "fs_liquid_glass"),
         }
     }
@@ -547,7 +549,7 @@ impl EffectRenderer {
                 color_targets: vec![ColorTargetState::new(
                     context.color_format(),
                     match kind {
-                        ShaderKind::Fluid => BlendMode::Replace,
+                        ShaderKind::Fluid | ShaderKind::MeshGradient => BlendMode::Replace,
                         ShaderKind::LiquidGlass => BlendMode::PremultipliedAlpha,
                     },
                 )],

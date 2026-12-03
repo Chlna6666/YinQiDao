@@ -19,6 +19,12 @@ fn main() {
                 .entry("fs_apple_fluid_opaque", ShaderStage::Fragment),
         )
         .shader(
+            Shader::new("mesh_gradient")
+                .wgsl_file("src/gpu/mesh_gradient.wgsl")
+                .entry("vs_mesh_gradient", ShaderStage::Vertex)
+                .entry("fs_mesh_gradient", ShaderStage::Fragment),
+        )
+        .shader(
             Shader::new("liquid_glass")
                 .wgsl_file("src/gpu/liquid_glass.wgsl")
                 .entry("vs_liquid_glass", ShaderStage::Vertex)

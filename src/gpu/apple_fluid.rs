@@ -149,7 +149,7 @@ impl Render for AppleFluidView {
         // The native GPUI renderer extension samples the presentation clock and
         // changes one 512-byte uniform block, without repainting the view tree.
         let effect = shader_effect_canvas(
-            ShaderKind::Fluid,
+            ShaderKind::MeshGradient,
             self.effect_id,
             apple_fluid_params(
                 self.track_id,
