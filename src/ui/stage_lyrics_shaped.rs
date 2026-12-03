@@ -540,7 +540,7 @@ fn build_word_geometry(
 /// Convert source pitch into a bounded high-note weight relative to the
 /// current line's median. No pitch data produces no effect; the renderer never
 /// estimates pitch from audio or text.
-fn high_note_emphasis(pitch: &[Option<i32>]) -> Vec<f32> {
+pub(super) fn high_note_emphasis(pitch: &[Option<i32>]) -> Vec<f32> {
     let mut values = pitch.iter().flatten().copied().collect::<Vec<_>>();
     if values.is_empty() {
         return Vec::new();

@@ -569,11 +569,12 @@ fn karaoke_sustained_glyphs(
     progress: f32,
     is_last_word: bool,
     release_factor: f32,
+    high_note: f32,
 ) -> gpui::AnyElement {
     let glyph_count = sustained_glyph_count(word.text.as_str());
     // Text geometry stays fixed: only compositor paint transforms change.
     // Unlike a pronounced bounce, the iPad reference uses a subtle swell.
-    let peak_scale = if is_last_word { 1.045 } else { 1.035 };
+    let peak_scale = (if is_last_word { 1.045 } else { 1.035 }) + 0.02 * high_note;
     let mut line = div().flex().flex_none().items_end().whitespace_nowrap();
     let mut glyph_index = 0usize;
 
@@ -686,7 +687,9 @@ fn karaoke_word(
     is_last_word: bool,
     karaoke_epoch: u64,
     playback_animating: bool,
+    high_note: f32,
 ) -> gpui::AnyElement {
+    let high_note = high_note.clamp(0.0, 1.0);
     let progress = reveal_progress.clamp(0.0, 1.0);
     let animate = is_current_word
         && playback_animating
@@ -703,7 +706,7 @@ fn karaoke_word(
         && (content_count >= 2 || has_symbols)
         && (content_count <= 12 || has_symbols);
     if emphasize && per_glyph {
-        return karaoke_sustained_glyphs(word, progress, is_last_word, release_factor);
+        return karaoke_sustained_glyphs(word, progress, is_last_word, release_factor, high_note);
     }
     // Never replace the animated glyph at precisely 100% reveal. Keep its
     // transform and glow until the post-completion settling tail finishes.
@@ -772,7 +775,7 @@ fn karaoke_word(
         .child(div().absolute().inset_0().child(highlighted));
     if emphasize {
         return root
-            .scale(emphasis.scale.clamp(1.0, 1.06))
+            .scale((emphasis.scale + 0.04 * high_note).clamp(1.0, 1.065))
             .transform_origin(TransformOrigin::new(0.5, 0.65))
             .into_any_element();
     }
@@ -794,6 +797,7 @@ fn karaoke_words_overlay(
         .items_center()
         .text_size(px(28.0))
         .font_weight(gpui::FontWeight::SEMIBOLD);
+    let high_notes = shaped::high_note_emphasis(&line.pitch);
 
     for (index, word) in line.words.iter().enumerate() {
         let progress = match karaoke_state {
@@ -816,6 +820,7 @@ fn karaoke_words_overlay(
             index + 1 == line.words.len(),
             karaoke_epoch,
             animate,
+            high_notes.get(index).copied().unwrap_or(0.0),
         ));
     }
 
