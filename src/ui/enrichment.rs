@@ -21,7 +21,6 @@ struct EnrichmentOutcome {
 
 struct PreparedArtwork {
     png: Vec<u8>,
-    blurred_png: Option<Vec<u8>>,
     palette: Option<crate::artwork::ArtworkPalette>,
 }
 
@@ -183,7 +182,6 @@ impl MusicApp {
                         .map_err(|_| anyhow!("在线封面缓存任务异常退出"))??;
                     Some(PreparedArtwork {
                         png: artwork.png,
-                        blurred_png: Some(artwork.blurred_png),
                         palette: Some(artwork.palette),
                     })
                 }
@@ -192,15 +190,12 @@ impl MusicApp {
                         let Ok(image) = image::load_from_memory(&bytes) else {
                             return PreparedArtwork {
                                 png: bytes,
-                                blurred_png: None,
                                 palette: None,
                             };
                         };
-                        let blurred_png = crate::artwork::generate_blurred_artwork(&image).ok();
                         let palette = Some(crate::artwork::extract_palette(&image));
                         PreparedArtwork {
                             png: bytes,
-                            blurred_png,
                             palette,
                         }
                     })
@@ -258,12 +253,7 @@ impl MusicApp {
                             // `artwork_missing` marker exists, an already installed local image must
                             // never be replaced by an online fallback.
                             if !this.artworks.contains_key(&track_id) {
-                                this.set_artwork_parts(
-                                    track_id,
-                                    artwork.png,
-                                    artwork.blurred_png,
-                                    artwork.palette,
-                                );
+                                this.set_artwork_parts(track_id, artwork.png, artwork.palette);
                                 this.artwork_missing.remove(&track_id);
                                 this.artwork_online_fallback_requested.remove(&track_id);
                             }

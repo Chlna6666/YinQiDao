@@ -1,7 +1,7 @@
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use gpui::{
-    Context, EncodedImageBytes, ImageFormat, IntoElement, ObjectFit, SharedString, WeakEntity,
+    Context, IntoElement, ObjectFit, SharedString, WeakEntity,
     Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, uniform_list,
 };
 use lucide_gpui::icon;
@@ -1109,7 +1109,7 @@ fn song_table_row(
     let track_id = track.id;
 
     let cover = if let Some(bytes) = artwork {
-        img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+        img(image_cache::encoded_png(bytes))
             .render_to_bounds()
             .size(px(38.0))
             .rounded_md()
@@ -1391,7 +1391,7 @@ fn album_poster_card(
     view: &WeakEntity<MusicApp>,
 ) -> impl IntoElement {
     let cover = if let Some(bytes) = artwork {
-        img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+        img(image_cache::encoded_png(bytes))
             .render_to_bounds()
             .size(px(170.0))
             .rounded_xl()
@@ -1977,7 +1977,7 @@ fn queue_item_row(
         })
         .unwrap_or_else(|| "本地音乐".to_owned());
     let artwork = if let Some(bytes) = app.artwork_display_bytes(track_id) {
-        img(EncodedImageBytes::new(ImageFormat::Png, bytes.clone()))
+        img(image_cache::encoded_png(bytes.clone()))
             .render_to_bounds()
             .size(px(42.0))
             .rounded(px(9.0))

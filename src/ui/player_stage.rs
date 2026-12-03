@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnimationExt as _, AnyView, BorrowAppContext as _, Context, EncodedImageBytes, Entity, Global, ImageFormat,
+    AnimationExt as _, AnyView, BorrowAppContext as _, Context, Entity, Global, 
     IntoElement, ObjectFit, Render, SharedString, Subscription, Window, div,
     img, linear_color_stop, linear_gradient, prelude::*, px,
 };
@@ -500,7 +500,7 @@ impl Render for StagePlayerView {
 
 fn stage_artwork(data: &StageCoverRenderData, size_px: f32) -> gpui::AnyElement {
     let cover = if let Some(bytes) = data.artwork.clone() {
-        img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+        img(crate::ui::image_cache::encoded_png(bytes))
             .size_full()
             .object_fit(ObjectFit::Cover)
             .into_any_element()

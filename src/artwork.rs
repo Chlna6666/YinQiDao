@@ -83,7 +83,6 @@ impl ArtworkPalette {
 #[derive(Clone, Debug)]
 pub struct Artwork {
     pub png: Vec<u8>,
-    pub blurred_png: Vec<u8>,
     pub palette: ArtworkPalette,
 }
 
@@ -107,7 +106,6 @@ impl ArtworkCache {
     pub fn load_key(&self, key: &str) -> Result<Option<Artwork>> {
         let hash = artwork_cache_hash(key);
         let cache_path = self.directory.join(format!("{:016x}.png", hash));
-        let blur_cache_path = self.directory.join(format!("{:016x}_ambient_v2.png", hash));
         let palette_cache_path = self.directory.join(format!("{:016x}_palette.txt", hash));
 
         if !cache_path.exists() {
@@ -116,45 +114,30 @@ impl ArtworkCache {
 
         let png = fs::read(&cache_path)
             .with_context(|| format!("读取封面缓存失败: {}", cache_path.display()))?;
+        if !png.starts_with(b"\x89PNG") {
+            let _ = fs::remove_file(&cache_path);
+            let _ = fs::remove_file(&palette_cache_path);
+            return Ok(None);
+        }
+
+        // A cached palette avoids decoding the full PNG on every entry. The
+        // decoded image is only needed when the palette sidecar is missing or
+        // invalid. PNG signature checking still rejects a corrupt cache file.
+        if let Some(palette) = fs::read_to_string(&palette_cache_path)
+            .ok()
+            .and_then(|value| ArtworkPalette::parse_serialized(&value))
+        {
+            return Ok(Some(Artwork { png, palette }));
+        }
+
         let Ok(img) = image::load_from_memory(&png) else {
             let _ = fs::remove_file(&cache_path);
-            let _ = fs::remove_file(&blur_cache_path);
             let _ = fs::remove_file(&palette_cache_path);
             return Ok(None);
         };
-
-        let blurred_png = if blur_cache_path.exists() {
-            fs::read(&blur_cache_path)
-                .ok()
-                .filter(|bytes| image::load_from_memory(bytes).is_ok())
-        } else {
-            None
-        };
-        let palette = if palette_cache_path.exists() {
-            fs::read_to_string(&palette_cache_path)
-                .ok()
-                .and_then(|value| ArtworkPalette::parse_serialized(&value))
-        } else {
-            None
-        };
-
-        if let (Some(blurred_png), Some(palette)) = (blurred_png, palette) {
-            return Ok(Some(Artwork {
-                png,
-                blurred_png,
-                palette,
-            }));
-        }
-
-        let blurred_png = generate_blurred_artwork(&img).unwrap_or_else(|_| png.clone());
         let palette = extract_palette(&img);
-        let _ = fs::write(&blur_cache_path, &blurred_png);
         let _ = fs::write(&palette_cache_path, palette.to_serialized_string());
-        Ok(Some(Artwork {
-            png,
-            blurred_png,
-            palette,
-        }))
+        Ok(Some(Artwork { png, palette }))
     }
 
     pub fn load(&self, track: &Track) -> Result<Option<Artwork>> {
@@ -168,7 +151,6 @@ impl ArtworkCache {
 
         let hash = artwork_cache_hash(&key);
         let cache_path = self.directory.join(format!("{:016x}.png", hash));
-        let blur_cache_path = self.directory.join(format!("{:016x}_ambient_v2.png", hash));
         let palette_cache_path = self.directory.join(format!("{:016x}_palette.txt", hash));
 
         let Some(image) = decoded_local_artwork(&track.path) else {
@@ -176,53 +158,30 @@ impl ArtworkCache {
         };
         let image = image.thumbnail(image.width().min(768), image.height().min(768));
         let png = encode_png(&image)?;
-        let blurred_png = generate_blurred_artwork(&image).unwrap_or_else(|_| png.clone());
         let palette = extract_palette(&image);
 
         let _ = fs::write(&cache_path, &png);
-        let _ = fs::write(&blur_cache_path, &blurred_png);
         let _ = fs::write(&palette_cache_path, palette.to_serialized_string());
 
-        Ok(Some(Artwork {
-            png,
-            blurred_png,
-            palette,
-        }))
+        Ok(Some(Artwork { png, palette }))
     }
 
     pub fn store(&self, key: &str, source: &[u8]) -> Result<Artwork> {
         let image = image::load_from_memory(source).context("在线封面格式不受支持或数据已损坏")?;
         let image = image.thumbnail(image.width().min(768), image.height().min(768));
         let png = encode_png(&image)?;
-        let blurred_png = generate_blurred_artwork(&image).unwrap_or_else(|_| png.clone());
         let palette = extract_palette(&image);
 
         let hash = artwork_cache_hash(key);
         let cache_path = self.directory.join(format!("{:016x}.png", hash));
-        let blur_cache_path = self.directory.join(format!("{:016x}_ambient_v2.png", hash));
         let palette_cache_path = self.directory.join(format!("{:016x}_palette.txt", hash));
 
         fs::write(&cache_path, &png)
             .with_context(|| format!("写入封面缓存失败: {}", cache_path.display()))?;
-        let _ = fs::write(&blur_cache_path, &blurred_png);
         let _ = fs::write(&palette_cache_path, palette.to_serialized_string());
 
-        Ok(Artwork {
-            png,
-            blurred_png,
-            palette,
-        })
+        Ok(Artwork { png, palette })
     }
-}
-
-/// 生成舞台背景专用的超低频色场纹理。
-///
-/// 纹理只在封面进入缓存时生成一次；运行时仅由 GPU 对该小纹理进行双线性放大和
-/// compositor transform，不再对全屏图层执行实时 Gaussian blur。
-pub fn generate_blurred_artwork(image: &DynamicImage) -> Result<Vec<u8>> {
-    let small = image.resize_exact(48, 48, image::imageops::FilterType::Triangle);
-    let blurred = small.blur(12.0);
-    encode_png(&blurred)
 }
 
 /// 从封面提取主色调与明暗自适应参数
@@ -558,7 +517,6 @@ mod tests {
             (12, 8)
         );
         assert!(artwork.png.starts_with(b"\x89PNG"));
-        assert!(artwork.blurred_png.starts_with(b"\x89PNG"));
         assert!(artwork.palette.mask_alpha >= 0.40 && artwork.palette.mask_alpha <= 0.85);
         assert!(cache.load(&track).expect("cached").is_some());
         fs::remove_dir_all(root).expect("cleanup");

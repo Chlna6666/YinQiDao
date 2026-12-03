@@ -19,6 +19,10 @@ use super::theme::{self, ACCENT_RED, BORDER_HAIRLINE, TEXT_SECONDARY, themed_ico
 /// working set（首屏与当前歌单）远小于该上限，不会抖动；被驱逐的图片仍可
 /// 从磁盘缓存秒回（`load_disk_cached`）。
 const MEM_CACHE_MAX_ENTRIES: usize = 256;
+/// `EncodedImageBytes::new` hashes the entire PNG. Cache the constructed source
+/// by byte identity so visible covers do not re-hash 0.3–1 MB on every frame.
+/// The cap is intentionally small; entries share the artwork Arc, not the PNG.
+const ENCODED_PNG_CACHE_MAX_ENTRIES: usize = 48;
 
 #[derive(Default)]
 struct MemCache {
@@ -45,7 +49,21 @@ impl MemCache {
     }
 }
 
+type EncodedPngKey = (usize, usize);
+
+struct EncodedPngEntry {
+    bytes: Arc<[u8]>,
+    encoded: EncodedImageBytes,
+}
+
+#[derive(Default)]
+struct EncodedPngCache {
+    map: HashMap<EncodedPngKey, EncodedPngEntry>,
+    order: VecDeque<EncodedPngKey>,
+}
+
 static MEM_CACHE: OnceLock<RwLock<MemCache>> = OnceLock::new();
+static ENCODED_PNG_CACHE: OnceLock<Mutex<EncodedPngCache>> = OnceLock::new();
 static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static FAILED_RECENTLY: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 static DISK_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -58,6 +76,40 @@ const FAILED_CACHE_MAX_ENTRIES: usize = 128;
 
 fn mem_cache() -> &'static RwLock<MemCache> {
     MEM_CACHE.get_or_init(|| RwLock::new(MemCache::default()))
+}
+
+/// Return an encoded image source for shared PNG bytes, reusing the expensive
+/// content hash while the same allocation is still resident.
+pub fn encoded_png(bytes: Arc<[u8]>) -> EncodedImageBytes {
+    let key = (Arc::as_ptr(&bytes) as *const u8 as usize, bytes.len());
+    let mut cache = ENCODED_PNG_CACHE
+        .get_or_init(|| Mutex::new(EncodedPngCache::default()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(entry) = cache.map.get(&key)
+        && Arc::ptr_eq(&entry.bytes, &bytes)
+    {
+        return entry.encoded.clone();
+    }
+
+    let encoded = EncodedImageBytes::new(ImageFormat::Png, bytes.clone());
+    cache.map.insert(
+        key,
+        EncodedPngEntry {
+            bytes,
+            encoded: encoded.clone(),
+        },
+    );
+    // A reused allocation key must not leave a stale duplicate in FIFO order.
+    cache.order.retain(|candidate| *candidate != key);
+    cache.order.push_back(key);
+    while cache.order.len() > ENCODED_PNG_CACHE_MAX_ENTRIES {
+        let Some(oldest) = cache.order.pop_front() else {
+            break;
+        };
+        cache.map.remove(&oldest);
+    }
+    encoded
 }
 
 fn in_flight() -> &'static Mutex<HashSet<String>> {
@@ -324,7 +376,7 @@ pub fn render_remote_avatar<V: 'static>(
     };
 
     if let Some(png_bytes) = load_remote_image(url, cx) {
-        img(EncodedImageBytes::new(ImageFormat::Png, png_bytes.clone()))
+        img(encoded_png(png_bytes.clone()))
             .render_to_bounds()
             .size(px(size_px))
             .rounded_full()
@@ -465,7 +517,7 @@ pub fn render_remote_cover<V: 'static>(
     };
 
     if let Some(png_bytes) = get_cached(url) {
-        img(EncodedImageBytes::new(ImageFormat::Png, png_bytes.clone()))
+        img(encoded_png(png_bytes.clone()))
             .render_to_bounds()
             .w(px(width_px))
             .h(px(height_px))
@@ -530,7 +582,7 @@ pub fn render_remote_cover_with_sink<V: 'static>(
     };
 
     if let Some(png_bytes) = get_cached(url) {
-        img(EncodedImageBytes::new(ImageFormat::Png, png_bytes.clone()))
+        img(encoded_png(png_bytes.clone()))
             .render_to_bounds()
             .w(px(width_px))
             .h(px(height_px))
@@ -570,7 +622,7 @@ pub fn render_remote_cover_fill<V: 'static>(
     };
 
     if let Some(png_bytes) = get_cached(url) {
-        img(EncodedImageBytes::new(ImageFormat::Png, png_bytes.clone()))
+        img(encoded_png(png_bytes.clone()))
             .absolute()
             .inset_0()
             .size_full()
@@ -612,6 +664,14 @@ mod tests {
             1
         );
         assert_eq!(cache.order.len(), MEM_CACHE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn encoded_png_reuses_the_same_bytes_source() {
+        let bytes: Arc<[u8]> = Arc::from(&b"\x89PNG\r\n\x1a\ncached"[..]);
+        let first = encoded_png(bytes.clone());
+        let second = encoded_png(bytes);
+        assert_eq!(first, second);
     }
 
     #[test]

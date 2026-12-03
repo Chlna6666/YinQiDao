@@ -4,11 +4,12 @@ use std::{
 };
 
 use gpui::{
-    Context, EncodedImageBytes, Entity, ImageFormat, IntoElement, ObjectFit, Render,
-    StatefulInteractiveElement as _, Subscription, WeakEntity, Window, div, img, linear_color_stop,
-    linear_gradient, prelude::*, px,
+    Context, Entity, IntoElement, ObjectFit, Render, StatefulInteractiveElement as _, Subscription,
+    WeakEntity, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
 use lucide_gpui::icon;
+
+use super::image_cache;
 
 use crate::{audio::AudioEngine, model::PlaybackState};
 
@@ -363,7 +364,7 @@ impl Render for PlaybackTime {
 
 fn mini_cover_element(track_id: Option<i64>, artwork: Option<Arc<[u8]>>) -> impl IntoElement {
     if let Some(bytes) = artwork {
-        return img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+        return img(image_cache::encoded_png(bytes))
             .render_to_bounds()
             .size(px(46.0))
             .rounded_lg()
@@ -454,7 +455,7 @@ impl Render for NowPlaying {
                     .items_center()
                     .gap_5()
                     .child(if let Some(bytes) = artwork {
-                        img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+                        img(image_cache::encoded_png(bytes))
                             .render_to_bounds()
                             .size(px(280.0))
                             .rounded_2xl()

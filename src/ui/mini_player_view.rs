@@ -5,11 +5,13 @@ use std::{
 
 use gpui::{
     Animation, AnimationExt as _, AnimationProperty, AnimationSpec, AnyView, BorrowAppContext as _,
-    Context, Easing, ElementId, EncodedImageBytes, Entity, Global, ImageFormat, IntoElement,
-    ObjectFit, Render, SharedString, StatefulInteractiveElement as _, Subscription, WeakEntity,
-    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    Context, Easing, ElementId, Entity, Global, IntoElement, ObjectFit, Render, SharedString,
+    StatefulInteractiveElement as _, Subscription, WeakEntity, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::*, px, relative,
 };
 use lucide_gpui::icon;
+
+use super::image_cache;
 
 use crate::{
     audio::PlayerCommand,
@@ -1099,7 +1101,7 @@ fn repeat_button(
 
 fn mini_cover_element(track_id: Option<TrackId>, artwork: Option<Arc<[u8]>>) -> impl IntoElement {
     if let Some(bytes) = artwork {
-        return img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+        return img(image_cache::encoded_png(bytes))
             .render_to_bounds()
             .size(px(46.0))
             .rounded_lg()

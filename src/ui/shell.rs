@@ -89,13 +89,12 @@ fn evict_fifo_map<K: Eq + std::hash::Hash, V>(
     }
 }
 
-/// 封面位图 FIFO 驱逐：同时清 png 与 blur 两张位图；`current`（正在播放的
-/// 曲目）受保护不被驱逐，保证舞台/侧栏封面不闪占位图。调色板刻意不参与
-/// 驱逐（每条仅数十字节，重 derive 渐变的 CPU 成本不值）。
+/// 封面位图 FIFO 驱逐；`current`（正在播放的曲目）受保护不被驱逐，保证
+/// 舞台/侧栏封面不闪占位图。调色板刻意不参与驱逐（每条仅数十字节，重
+/// derive 渐变的 CPU 成本不值）。
 fn evict_artwork_maps<V>(
     order: &mut VecDeque<TrackId>,
     artworks: &mut HashMap<TrackId, V>,
-    blurred_artworks: &mut HashMap<TrackId, V>,
     cap: usize,
     current: Option<TrackId>,
 ) {
@@ -113,7 +112,6 @@ fn evict_artwork_maps<V>(
             continue;
         }
         artworks.remove(&candidate);
-        blurred_artworks.remove(&candidate);
     }
 }
 
@@ -239,9 +237,8 @@ pub struct MusicApp {
     playback_progress: Option<gpui::Entity<player::PlaybackProgress>>,
     playback_time: Option<gpui::Entity<player::PlaybackTime>>,
     pub(crate) artworks: HashMap<TrackId, Arc<[u8]>>,
-    pub(crate) blurred_artworks: HashMap<TrackId, Arc<[u8]>>,
     pub(crate) artwork_palettes: HashMap<TrackId, crate::artwork::ArtworkPalette>,
-    /// 封面位图驻留顺序（FIFO 驱逐依据），与 artworks/blurred_artworks 同步维护。
+    /// 封面位图驻留顺序（FIFO 驱逐依据），与 artworks 同步维护。
     artwork_order: VecDeque<TrackId>,
     /// 本会话已处理过（加载成功或确认缺失）的封面；终止整库批量喂入，
     /// 使上限驱逐不会诱发无限重载。
@@ -917,7 +914,6 @@ impl MusicApp {
         let mut initial_lyrics = HashMap::new();
         let mut initial_lyrics_order = VecDeque::new();
         let mut initial_artworks = HashMap::new();
-        let mut initial_blurred_artworks = HashMap::new();
         let mut initial_artwork_palettes = HashMap::new();
         let mut initial_online_artwork_urls = HashMap::new();
 
@@ -959,7 +955,6 @@ impl MusicApp {
                 {
                     initial_artworks.insert(track.id, artwork.png.into());
                     initial_online_artwork_urls.insert(track.id, url.clone());
-                    initial_blurred_artworks.insert(track.id, artwork.blurred_png.into());
                     initial_artwork_palettes.insert(track.id, artwork.palette);
                 }
             }
@@ -1059,7 +1054,6 @@ impl MusicApp {
             artwork_reload_queue: VecDeque::new(),
             artwork_loader_active: false,
             artworks: initial_artworks,
-            blurred_artworks: initial_blurred_artworks,
             artwork_palettes: initial_artwork_palettes,
             lyrics: initial_lyrics,
             lyrics_order: initial_lyrics_order,
@@ -2423,13 +2417,9 @@ impl MusicApp {
         &mut self,
         track_id: TrackId,
         png: Vec<u8>,
-        blurred_png: Option<Vec<u8>>,
         palette: Option<crate::artwork::ArtworkPalette>,
     ) {
         self.artworks.insert(track_id, png.into());
-        if let Some(blurred_png) = blurred_png {
-            self.blurred_artworks.insert(track_id, blurred_png.into());
-        }
         if let Some(palette) = palette {
             self.artwork_palettes.insert(track_id, palette);
         }
@@ -2443,7 +2433,6 @@ impl MusicApp {
         evict_artwork_maps(
             &mut self.artwork_order,
             &mut self.artworks,
-            &mut self.blurred_artworks,
             MAX_ARTWORK_MEMORY_ENTRIES,
             current_id,
         );
@@ -3240,7 +3229,6 @@ impl MusicApp {
             // cannot resurrect an evicted song's artwork.
             self.online_artwork_requests.remove(&id);
             self.artworks.remove(&id);
-            self.blurred_artworks.remove(&id);
             self.artwork_palettes.remove(&id);
             self.artwork_ready.remove(&id);
             self.artwork_missing.remove(&id);
@@ -4187,7 +4175,6 @@ impl MusicApp {
         if self.artworks.remove(&track_id).is_some() {
             // Never display a previous cover for this ID while a replacement
             // URL is loading. The UI should show its neutral artwork fallback.
-            self.blurred_artworks.remove(&track_id);
             self.artwork_palettes.remove(&track_id);
             self.artwork_ready.remove(&track_id);
             self.online_artwork_loaded_urls.remove(&track_id);
@@ -4209,7 +4196,7 @@ impl MusicApp {
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))??;
                 if let Some(art) = cached {
-                    return Ok((art.png, art.blurred_png, art.palette));
+                    return Ok((art.png, art.palette));
                 }
             }
 
@@ -4228,7 +4215,7 @@ impl MusicApp {
                     })
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))??;
-                    return Ok((art.png, art.blurred_png, art.palette));
+                    return Ok((art.png, art.palette));
                 }
 
                 return tokio::task::spawn_blocking(move || {
@@ -4239,10 +4226,8 @@ impl MusicApp {
                         &mut std::io::Cursor::new(&mut png_buf),
                         image::ImageFormat::Png,
                     )?;
-                    let blurred = crate::artwork::generate_blurred_artwork(&small)
-                        .unwrap_or_else(|_| png_buf.clone());
                     let pal = crate::artwork::extract_palette(&small);
-                    Ok::<_, anyhow::Error>((png_buf, blurred, pal))
+                    Ok::<_, anyhow::Error>((png_buf, pal))
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -4265,7 +4250,7 @@ impl MusicApp {
                 let art = tokio::task::spawn_blocking(move || cache.store(&key, &bytes))
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))??;
-                Ok((art.png, art.blurred_png, art.palette))
+                Ok((art.png, art.palette))
             } else {
                 tokio::task::spawn_blocking(move || {
                     let img = image::load_from_memory(&bytes)?;
@@ -4275,10 +4260,8 @@ impl MusicApp {
                         &mut std::io::Cursor::new(&mut png_buf),
                         image::ImageFormat::Png,
                     )?;
-                    let blurred = crate::artwork::generate_blurred_artwork(&small)
-                        .unwrap_or_else(|_| png_buf.clone());
                     let pal = crate::artwork::extract_palette(&small);
-                    Ok::<_, anyhow::Error>((png_buf, blurred, pal))
+                    Ok::<_, anyhow::Error>((png_buf, pal))
                 })
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -4308,8 +4291,8 @@ impl MusicApp {
                     return;
                 }
                 match result {
-                    Ok((png, blurred, pal)) => {
-                        app.set_artwork_parts(track_id, png, Some(blurred), Some(pal));
+                    Ok((png, pal)) => {
+                        app.set_artwork_parts(track_id, png, Some(pal));
                         app.online_artwork_loaded_urls.insert(track_id, url.clone());
                         if app
                             .snapshot
@@ -6068,12 +6051,7 @@ impl MusicApp {
                 this.artwork_loading.remove(&track_id);
                 match result {
                     Ok(Some(artwork)) => {
-                        this.set_artwork_parts(
-                            track_id,
-                            artwork.png,
-                            Some(artwork.blurred_png),
-                            Some(artwork.palette),
-                        );
+                        this.set_artwork_parts(track_id, artwork.png, Some(artwork.palette));
                     }
                     Ok(None) => {
                         this.artwork_missing.insert(track_id);
@@ -6211,12 +6189,7 @@ impl MusicApp {
                         }
                         for (id, art) in loaded {
                             this.artwork_loading.remove(&id);
-                            this.set_artwork_parts(
-                                id,
-                                art.png,
-                                Some(art.blurred_png),
-                                Some(art.palette),
-                            );
+                            this.set_artwork_parts(id, art.png, Some(art.palette));
                         }
                     }
                     Err(error) => {
@@ -8516,25 +8489,21 @@ mod artwork_memory_tests {
     fn artwork_map_eviction_respects_cap_and_protects_current() {
         let mut order = VecDeque::new();
         let mut artworks: HashMap<TrackId, u32> = HashMap::new();
-        let mut blurred: HashMap<TrackId, u32> = HashMap::new();
         for id in 0..5 {
             order.push_back(id);
             artworks.insert(id, id as u32);
-            blurred.insert(id, id as u32);
         }
-        evict_artwork_maps(&mut order, &mut artworks, &mut blurred, 3, None);
+        evict_artwork_maps(&mut order, &mut artworks, 3, None);
         assert_eq!(order.len(), 3);
         assert!(!artworks.contains_key(&0));
-        assert!(!blurred.contains_key(&0));
         assert!(!artworks.contains_key(&1));
         assert!(artworks.contains_key(&2));
-        assert!(blurred.contains_key(&4));
+        assert!(artworks.contains_key(&4));
 
         // 正在播放的曲目受保护：即使最旧也不被驱逐。
         let mut order: VecDeque<TrackId> = [0, 1, 2].into_iter().collect();
         let mut artworks: HashMap<TrackId, u32> = [(0, 1u32), (1, 1), (2, 1)].into_iter().collect();
-        let mut blurred = artworks.clone();
-        evict_artwork_maps(&mut order, &mut artworks, &mut blurred, 1, Some(0));
+        evict_artwork_maps(&mut order, &mut artworks, 1, Some(0));
         assert!(artworks.contains_key(&0), "正在播放的封面不应被驱逐");
         assert_eq!(artworks.len(), 1);
         assert!(order.contains(&0));

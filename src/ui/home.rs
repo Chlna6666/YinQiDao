@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use gpui::{
-    Context, EncodedImageBytes, ImageFormat, IntoElement, ObjectFit, SharedString, WeakEntity, div,
-    img, linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    Context, IntoElement, ObjectFit, SharedString, WeakEntity, div, img, linear_color_stop,
+    linear_gradient, prelude::*, px, rgb,
 };
 use lucide_gpui::icon;
 
@@ -1370,7 +1370,7 @@ fn album_card(track: &Track, app: &MusicApp, view: &WeakEntity<MusicApp>) -> imp
     let artwork = app.artwork_display_bytes(track_id);
 
     let cover = if let Some(bytes) = artwork {
-        img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+        img(image_cache::encoded_png(bytes))
             .render_to_bounds()
             .size(px(150.0))
             .rounded_xl()
@@ -1520,7 +1520,7 @@ pub(super) fn track_row(
     let artwork = app.artwork_display_bytes(track_id);
 
     let cover = if let Some(bytes) = artwork {
-        img(EncodedImageBytes::new(ImageFormat::Png, bytes))
+        img(image_cache::encoded_png(bytes))
             .render_to_bounds()
             .size(px(42.0))
             .rounded_md()
