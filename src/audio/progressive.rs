@@ -4,6 +4,7 @@
 //! contiguous, already persisted byte prefix. Readers do not conflate a temporary
 //! underrun with end-of-file. No network or filesystem wait enters a CPAL callback.
 use std::{
+    any::Any,
     collections::HashMap,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
@@ -46,6 +47,11 @@ pub(crate) struct ProgressiveSession {
     // This is also the marker that prevents orphan-temp cleanup from deleting a
     // file that an early-published reader still owns.
     reservation: Mutex<Option<Arc<dyn ProgressiveReservation>>>,
+    /// Opaque Host cache lease retained until the last reader/session owner
+    /// drops. The progressive path may hand playback a temp file before the
+    /// finalized bucket lease exists; attaching it here keeps that bucket
+    /// pinned for the same lifetime.
+    lifetime_guard: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<PathBuf, Weak<ProgressiveSession>>>> = OnceLock::new();
@@ -79,6 +85,7 @@ impl ProgressiveSession {
             }),
             changed: Condvar::new(),
             reservation: Mutex::new(None),
+            lifetime_guard: Mutex::new(None),
         });
         let mut entries = sessions().lock().unwrap_or_else(|e| e.into_inner());
         entries.retain(|_, weak| weak.strong_count() > 0);
@@ -91,6 +98,17 @@ impl ProgressiveSession {
         reservation: Arc<T>,
     ) {
         *self.reservation.lock().unwrap_or_else(|e| e.into_inner()) = Some(reservation);
+    }
+
+    /// Retain a Host cache lease for the exact lifetime of this live session.
+    /// The finalized bucket may be published after the early temp-file stream
+    /// was already handed to playback; this guard prevents GC from evicting
+    /// that bucket while the decoder still owns the temp hard link.
+    pub(crate) fn hold_lifetime_guard<T: Any + Send + Sync>(&self, guard: Arc<T>) {
+        *self
+            .lifetime_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(guard);
     }
 
     /// Shrink the worst-case download reservation to the bytes that actually
@@ -249,6 +267,9 @@ pub(crate) struct ProgressiveMediaSource {
     file: File,
     session: Arc<ProgressiveSession>,
     pos: u64,
+    /// `Seek` updates only the logical position. Sequential reads keep the OS
+    /// file cursor in sync, so the next read can skip a redundant seek syscall.
+    needs_seek: bool,
 }
 
 impl ProgressiveMediaSource {
@@ -257,6 +278,7 @@ impl ProgressiveMediaSource {
             file: File::open(path)?,
             session,
             pos: 0,
+            needs_seek: false,
         })
     }
 }
@@ -270,7 +292,10 @@ impl Read for ProgressiveMediaSource {
         if count == 0 {
             return Ok(0);
         }
-        self.file.seek(SeekFrom::Start(self.pos))?;
+        if self.needs_seek {
+            self.file.seek(SeekFrom::Start(self.pos))?;
+            self.needs_seek = false;
+        }
         let n = self.file.read(&mut out[..count])?;
         if n == 0 {
             return Err(io::Error::new(
@@ -308,6 +333,9 @@ impl Seek for ProgressiveMediaSource {
                 })?
             }
         };
+        if next != self.pos {
+            self.needs_seek = true;
+        }
         self.pos = next;
         Ok(next)
     }
@@ -368,6 +396,65 @@ mod tests {
         drop(writer);
         drop(session);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn sequential_reads_skip_redundant_seek_and_seek_repositions() {
+        let root = std::env::temp_dir().join(format!(
+            "yqd-progressive-seek-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("audio.mp3");
+        fs::write(&file, b"abcdef").unwrap();
+        let session = ProgressiveSession::register(file.clone());
+        session.written(6);
+        session.validated(6);
+        let mut reader = ProgressiveMediaSource::open(&file, session.clone()).unwrap();
+        let mut bytes = [0u8; 3];
+        assert_eq!(reader.read(&mut bytes).unwrap(), 3);
+        assert_eq!(&bytes, b"abc");
+        assert_eq!(reader.read(&mut bytes).unwrap(), 3);
+        assert_eq!(&bytes, b"def");
+        assert_eq!(reader.seek(SeekFrom::Start(1)).unwrap(), 1);
+        assert_eq!(reader.read(&mut bytes[..2]).unwrap(), 2);
+        assert_eq!(&bytes[..2], b"bc");
+        assert_eq!(reader.seek(SeekFrom::Current(-1)).unwrap(), 2);
+        assert_eq!(reader.read(&mut bytes[..2]).unwrap(), 2);
+        assert_eq!(&bytes[..2], b"cd");
+        drop(reader);
+        drop(session);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lifetime_guard_lives_until_the_last_session_owner_drops() {
+        let root = std::env::temp_dir().join(format!(
+            "yqd-guard-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("audio.mp3");
+        File::create(&path).unwrap();
+        let session = ProgressiveSession::register(path);
+        struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        session.hold_lifetime_guard(Arc::new(Guard(drops.clone())));
+        let clone = session.clone();
+        drop(session);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Acquire), 0);
+        drop(clone);
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Acquire), 1);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

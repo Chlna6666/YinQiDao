@@ -510,6 +510,13 @@ impl PluginStreamCache {
                     None
                 }
             };
+            if let Some(lease) = lease.as_ref() {
+                // The early progressive stream was handed to playback before
+                // this finalized bucket existed. Keep the bucket lease on the
+                // live session so it lives exactly as long as the decoder's
+                // temp hard link, not just this materializer future.
+                session.hold_lifetime_guard(lease.clone());
+            }
             PluginMaterializedStream {
                 path: session.file_path().to_path_buf(),
                 bytes: written,
