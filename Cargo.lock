@@ -2438,6 +2438,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gfx-dx11"
+version = "0.1.0"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+dependencies = [
+ "gfx-core",
+ "log",
+ "raw-window-handle",
+ "windows 0.62.2",
+ "windows-numerics",
+]
+
+[[package]]
 name = "gfx-dx12"
 version = "0.1.0"
 source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
@@ -2661,6 +2673,7 @@ dependencies = [
  "foreign-types 0.5.0",
  "futures",
  "gfx-core",
+ "gfx-dx11",
  "gfx-dx12",
  "gfx-metal",
  "gfx-shader-build",

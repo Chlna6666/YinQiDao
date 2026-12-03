@@ -65,8 +65,9 @@ mod window_platform;
 
 use anyhow::Result;
 use gpui::{
-    App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowCornerPreference,
-    WindowIconSource, WindowOptions, px, size,
+    App, AppContext, Bounds, GpuPowerPreference, GpuSubmissionMode, PresentModePreference,
+    RenderPolicy, RendererBackend, RendererOptions, TitlebarOptions, WindowBounds,
+    WindowCornerPreference, WindowIconSource, WindowOptions, px, size,
 };
 use settings::ConfigStore;
 use ui::MusicApp;
@@ -119,7 +120,17 @@ fn main() -> Result<()> {
     // 内存中的编码缓存/磁盘缓存重新解码。位图复用池同理 64MB→16MB。
     image_pipeline.idle_image_bytes = 48 * 1024 * 1024;
     image_pipeline.bitmap_pool_bytes = 16 * 1024 * 1024;
-    let app = gpui_platform::application()
+    let renderer_options = platform_renderer_options();
+    tracing::info!(
+        backend = renderer_options.backend.as_str(),
+        fallback = ?renderer_options.fallback,
+        power_preference = ?renderer_options.power_preference,
+        present_mode = ?renderer_options.present_mode,
+        submission_mode = ?renderer_options.submission_mode,
+        render_policy = ?renderer_options.render_policy,
+        "GPUI 渲染后端配置"
+    );
+    let app = gpui_platform::application_with_renderer_options(renderer_options)
         .with_image_pipeline_config(image_pipeline)
         .with_assets(lucide_gpui::Assets)
         .with_default_window_icon(window_icon);
@@ -183,6 +194,23 @@ fn main() -> Result<()> {
 
     hotkeys::shutdown();
     Ok(())
+}
+
+/// Windows defaults to the lighter native DX11 backend. DX12/Vulkan stay
+/// compiled as fallback candidates so a machine without a usable DX11 device
+/// still starts. Event-driven composition, deferred submission, low-power
+/// adapter preference and vblank presentation are the lightweight policy.
+fn platform_renderer_options() -> RendererOptions {
+    let mut options = RendererOptions::default();
+    #[cfg(target_os = "windows")]
+    {
+        options.backend = RendererBackend::NovaDx11;
+        options.power_preference = GpuPowerPreference::AutoLowPower;
+        options.present_mode = PresentModePreference::AutoVsync;
+        options.submission_mode = GpuSubmissionMode::Deferred;
+        options.render_policy = RenderPolicy::EventDriven;
+    }
+    options
 }
 
 fn embedded_window_icon() -> Result<WindowIconSource> {
