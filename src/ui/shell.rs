@@ -3461,12 +3461,25 @@ impl MusicApp {
 
     pub(crate) fn toggle_blur(&mut self, cx: &mut Context<Self>) {
         self.config.dynamic_blur = !self.config.dynamic_blur;
+        if self.config.dynamic_blur
+            && (!self.config.blur_radius.is_finite()
+                || self.config.blur_radius < crate::settings::MIN_BLUR_RADIUS)
+        {
+            self.config.blur_radius = 16.0;
+        }
         self.save_config();
         cx.notify();
     }
 
     pub(crate) fn set_blur_radius(&mut self, radius: f32, cx: &mut Context<Self>) {
-        self.config.blur_radius = radius.clamp(0.0, 80.0);
+        self.config.blur_radius = if radius.is_finite() {
+            radius.clamp(
+                crate::settings::MIN_BLUR_RADIUS,
+                crate::settings::MAX_BLUR_RADIUS,
+            )
+        } else {
+            16.0
+        };
         self.save_config();
         cx.notify();
     }
@@ -5654,6 +5667,7 @@ impl MusicApp {
                 track_id,
                 palette,
                 self.config.dynamic_blur,
+                self.config.blur_radius,
                 stage_visible,
                 cx,
             );
@@ -5688,6 +5702,7 @@ impl MusicApp {
                     track_id,
                     palette,
                     self.config.dynamic_blur,
+                    self.config.blur_radius,
                     stage_visible,
                     cx,
                 );
@@ -6655,8 +6670,9 @@ impl Render for MusicApp {
                 .map_or(0, |track| track.id);
             let palette = self.artwork_palettes.get(&track_id).cloned();
             let dynamic_blur = self.config.dynamic_blur;
+            let blur_radius = self.config.blur_radius;
             fluid_background.update(cx, |view, cx| {
-                view.sync(track_id, palette, dynamic_blur, false, cx);
+                view.sync(track_id, palette, dynamic_blur, blur_radius, false, cx);
             });
             let _ = player::render(self, cx, fluid_background);
             let _ = stage_controls::titlebar_view(self, cx);
@@ -6703,6 +6719,7 @@ impl Render for MusicApp {
                     fluid_track_id,
                     fluid_palette,
                     fluid_dynamic,
+                    self.config.blur_radius,
                     fluid_active,
                     cx,
                 );

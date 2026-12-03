@@ -1253,23 +1253,21 @@ fn appearance_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoElem
             .flex_col()
             .gap_4()
             .child(toggle_row(
-                "播放舞台动态弥散模糊",
-                "使用封面主色构建低频背景纹理",
+                "动态弥散背景",
+                "开启后流体背景随时间缓慢流动；关闭后使用静态封面渐变",
                 "settings-blur-toggle",
                 app.config.dynamic_blur,
                 cx.listener(|this, _, _, cx| this.toggle_blur(cx)),
             ))
-            .child_if(app.config.dynamic_blur, || {
-                step_row(
-                    "Blur Radius",
-                    "沉浸舞台背景模糊半径",
-                    format!("{:.0} px", app.config.blur_radius),
-                    "settings-blur-dec",
-                    "settings-blur-inc",
-                    cx.listener(|this, _, _, cx| this.adjust_blur_radius(-2.0, cx)),
-                    cx.listener(|this, _, _, cx| this.adjust_blur_radius(2.0, cx)),
-                )
-            }),
+            .child(step_row(
+                "Blur Radius",
+                "沉浸舞台背景柔化半径，2–80 px",
+                format!("{:.0} px", app.config.blur_radius),
+                "settings-blur-dec",
+                "settings-blur-inc",
+                cx.listener(|this, _, _, cx| this.adjust_blur_radius(-2.0, cx)),
+                cx.listener(|this, _, _, cx| this.adjust_blur_radius(2.0, cx)),
+            )),
     )
 }
 

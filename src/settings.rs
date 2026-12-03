@@ -403,6 +403,11 @@ fn default_dynamic_blur() -> bool {
     true
 }
 
+/// A zero-radius mesh is visually identical to "blur off" and previously left
+/// the settings slider stuck at a no-op value. Keep the runtime range useful.
+pub(crate) const MIN_BLUR_RADIUS: f32 = 2.0;
+pub(crate) const MAX_BLUR_RADIUS: f32 = 80.0;
+
 fn default_blur_radius() -> f32 {
     16.0
 }
@@ -448,6 +453,14 @@ impl Default for AppConfig {
     }
 }
 
+fn normalize_visual_config(config: &mut AppConfig) {
+    if !config.blur_radius.is_finite() || config.blur_radius < MIN_BLUR_RADIUS {
+        config.blur_radius = default_blur_radius();
+    } else if config.blur_radius > MAX_BLUR_RADIUS {
+        config.blur_radius = MAX_BLUR_RADIUS;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ConfigStore {
     path: PathBuf,
@@ -487,14 +500,19 @@ impl ConfigStore {
             .unwrap_or(1);
 
         match schema_version {
-            CURRENT_CONFIG_SCHEMA_VERSION => toml::from_str(&content)
-                .with_context(|| format!("解析配置失败: {}", self.path.display())),
+            CURRENT_CONFIG_SCHEMA_VERSION => {
+                let mut config: AppConfig = toml::from_str(&content)
+                    .with_context(|| format!("解析配置失败: {}", self.path.display()))?;
+                normalize_visual_config(&mut config);
+                Ok(config)
+            }
             1 => {
                 // v1 -> v2 changed the spatial configuration structure, so this remains a real
                 // breaking migration with backup + rewrite.
                 let legacy: AppConfigV1 = toml::from_str(&content)
                     .with_context(|| format!("解析 v1 配置失败: {}", self.path.display()))?;
-                let migrated = legacy.migrate();
+                let mut migrated = legacy.migrate();
+                normalize_visual_config(&mut migrated);
                 self.backup_legacy_config(&content, 1)?;
                 self.save(&migrated)?;
                 Ok(migrated)
@@ -725,6 +743,19 @@ clockwise = true
         ));
         assert!(!backup.exists());
         fs::remove_file(path).expect("cleanup config");
+    }
+
+    #[test]
+    fn legacy_blur_radius_is_normalized_to_a_useful_range() {
+        for (stored, expected) in [(0.0_f32, 16.0_f32), (200.0, MAX_BLUR_RADIUS)] {
+            let path = temp_path("blur-normalize");
+            let store = ConfigStore::from_path(path.clone());
+            let content = format!("schema_version = 2\nblur_radius = {stored}\n");
+            fs::write(&path, content).expect("write config");
+            let loaded = store.load().expect("load normalized config");
+            assert_eq!(loaded.blur_radius, expected);
+            fs::remove_file(path).expect("cleanup config");
+        }
     }
 
     #[test]
