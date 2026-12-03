@@ -42,17 +42,21 @@ struct GlyphRecord {
     font_size: f32,
     is_cjk: bool,
     line_index: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct GlyphWord {
     word_index: Option<usize>,
     glyph_in_word: usize,
 }
 
+/// Geometry of one word inside a shaped line. This deliberately carries no
+/// timing: the same chorus text can be shaped once while each occurrence
+/// supplies its own authored word timestamps.
 #[derive(Clone)]
 struct WordGeometry {
     byte_start: usize,
     byte_end: usize,
-    timestamp_ms: u64,
-    duration_ms: Option<u64>,
-    text: SharedString,
     line_index: usize,
     x_start: f32,
     x_end: f32,
@@ -67,7 +71,13 @@ pub struct ShapedLyricLayout {
     descent: f32,
     line_height: f32,
     glyphs: Vec<GlyphRecord>,
+}
+
+/// A shaped line bound to the current lyric occurrence's word timing.
+pub struct PaintLyricLayout {
+    shaped: Arc<ShapedLyricLayout>,
     words: Vec<WordGeometry>,
+    glyph_words: Vec<GlyphWord>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -122,7 +132,7 @@ impl IntoElement for ShapedLyricElement {
 
 impl Element for ShapedLyricElement {
     type RequestLayoutState = ();
-    type PrepaintState = Option<Arc<ShapedLyricLayout>>;
+    type PrepaintState = Option<PaintLyricLayout>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -140,7 +150,6 @@ impl Element for ShapedLyricElement {
         _cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let text = self.text.clone();
-        let words = self.words.clone();
         let layout_id = window.request_measured_layout(
             Style::default(),
             move |known, available, window, _cx| {
@@ -149,7 +158,7 @@ impl Element for ShapedLyricElement {
                     _ => None,
                 });
                 let width = width.unwrap_or(px(720.0)).max(px(1.0));
-                let layout = layout_for(&text, &words, width, window);
+                let layout = layout_for(&text, width, window);
                 size(width, px(layout.height))
             },
         );
@@ -166,7 +175,13 @@ impl Element for ShapedLyricElement {
         _cx: &mut App,
     ) -> Self::PrepaintState {
         let width = f32::from(bounds.size.width).max(1.0);
-        Some(layout_for(&self.text, &self.words, px(width), window))
+        let shaped = layout_for(&self.text, px(width), window);
+        let (words, glyph_words) = build_word_geometry(&shaped.glyphs, &self.words);
+        Some(PaintLyricLayout {
+            shaped,
+            words,
+            glyph_words,
+        })
     }
 
     fn paint(
@@ -179,14 +194,26 @@ impl Element for ShapedLyricElement {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        let Some(layout) = prepaint.as_ref() else {
+        let Some(paint) = prepaint.as_ref() else {
             return;
         };
+        let layout = &paint.shaped;
         let origin = bounds.origin;
         let baseline_offset = ((layout.line_height - layout.ascent) / 2.0).max(0.0) + layout.ascent;
-        for glyph in &layout.glyphs {
-            let (highlight, scale, lift, glow) =
-                glyph_visual(layout, glyph, self.progress, self.animate);
+        for (glyph_index, glyph) in layout.glyphs.iter().enumerate() {
+            let glyph_word = paint
+                .glyph_words
+                .get(glyph_index)
+                .copied()
+                .unwrap_or_default();
+            let (highlight, scale, lift, glow) = glyph_visual(
+                &paint.words,
+                &self.words,
+                glyph,
+                glyph_word,
+                self.progress,
+                self.animate,
+            );
             let alpha =
                 LYRIC_INACTIVE_ALPHA + (LYRIC_ACTIVE_ALPHA - LYRIC_INACTIVE_ALPHA) * highlight;
             let color: Hsla = dark::white(alpha);
@@ -218,12 +245,7 @@ impl Element for ShapedLyricElement {
     }
 }
 
-fn layout_for(
-    text: &SharedString,
-    words: &[StageLyricWord],
-    width: Pixels,
-    window: &mut Window,
-) -> Arc<ShapedLyricLayout> {
+fn layout_for(text: &SharedString, width: Pixels, window: &mut Window) -> Arc<ShapedLyricLayout> {
     let style = window.text_style();
     let font_size = px(LYRIC_FONT_SIZE);
     let line_height = px(LYRIC_LINE_HEIGHT);
@@ -241,7 +263,6 @@ fn layout_for(
     }
     let layout = Arc::new(shape_layout(
         text,
-        words,
         width,
         font_size,
         line_height,
@@ -259,7 +280,6 @@ fn layout_for(
 
 fn shape_layout(
     text: &SharedString,
-    words: &[StageLyricWord],
     width: Pixels,
     font_size: Pixels,
     line_height: Pixels,
@@ -288,7 +308,6 @@ fn shape_layout(
             descent: f32::from(font_size) * 0.2,
             line_height: f32::from(line_height),
             glyphs: Vec::new(),
-            words: Vec::new(),
         };
     };
 
@@ -329,8 +348,6 @@ fn shape_layout(
                     font_size: f32::from(glyph.font_size),
                     is_cjk: glyph.is_cjk,
                     line_index: line_offset + wrap_line,
-                    word_index: None,
-                    glyph_in_word: 0,
                 });
             }
         }
@@ -349,14 +366,26 @@ fn shape_layout(
         glyphs[index].advance = advance.max(1.0);
     }
 
+    let visual_lines = line_offset.max(1);
+    ShapedLyricLayout {
+        width: f32::from(width),
+        height: visual_lines as f32 * f32::from(line_height),
+        ascent,
+        descent,
+        line_height: f32::from(line_height),
+        glyphs,
+    }
+}
+
+fn build_word_geometry(
+    glyphs: &[GlyphRecord],
+    words: &[StageLyricWord],
+) -> (Vec<WordGeometry>, Vec<GlyphWord>) {
     let mut word_geometry: Vec<WordGeometry> = words
         .iter()
         .map(|word| WordGeometry {
             byte_start: word.byte_start,
             byte_end: word.byte_end,
-            timestamp_ms: word.timestamp_ms,
-            duration_ms: word.duration_ms,
-            text: word.text.clone(),
             line_index: 0,
             x_start: 0.0,
             x_end: 0.0,
@@ -364,7 +393,7 @@ fn shape_layout(
             rtl: false,
         })
         .collect();
-
+    let mut glyph_words = vec![GlyphWord::default(); glyphs.len()];
     for (word_index, geometry) in word_geometry.iter_mut().enumerate() {
         let mut first_line = None;
         let mut x_start = f32::MAX;
@@ -372,7 +401,7 @@ fn shape_layout(
         let mut first_visual_x = None;
         let mut last_visual_x = None;
         let mut count = 0usize;
-        for glyph in &mut glyphs {
+        for (glyph_index, glyph) in glyphs.iter().enumerate() {
             if glyph.byte_index < geometry.byte_start || glyph.byte_index >= geometry.byte_end {
                 continue;
             }
@@ -385,8 +414,10 @@ fn shape_layout(
                 x_start = x_start.min(glyph.x);
                 x_end = x_end.max(glyph.x + glyph.advance.max(1.0));
             }
-            glyph.word_index = Some(word_index);
-            glyph.glyph_in_word = count;
+            glyph_words[glyph_index] = GlyphWord {
+                word_index: Some(word_index),
+                glyph_in_word: count,
+            };
             count += 1;
         }
         geometry.glyph_count = count;
@@ -399,80 +430,57 @@ fn shape_layout(
                 .is_some_and(|(last, first)| last < first);
         }
     }
-
-    let visual_lines = line_offset.max(1);
-    ShapedLyricLayout {
-        width: f32::from(width),
-        height: visual_lines as f32 * f32::from(line_height),
-        ascent,
-        descent,
-        line_height: f32::from(line_height),
-        glyphs,
-        words: word_geometry,
-    }
+    (word_geometry, glyph_words)
 }
 
 fn glyph_visual(
-    layout: &ShapedLyricLayout,
+    word_geometry: &[WordGeometry],
+    source_words: &[StageLyricWord],
     glyph: &GlyphRecord,
+    glyph_word: GlyphWord,
     progress: LyricProgress,
     animate: bool,
 ) -> (f32, f32, f32, f32) {
-    let word_index = glyph.word_index.or_else(|| {
-        layout
-            .words
-            .iter()
-            .rposition(|word| word.byte_start <= glyph.byte_index)
-    });
-    let Some(word_index) = word_index else {
-        return match progress {
-            LyricProgress::Complete => (1.0, 1.0, 0.0, 0.0),
-            _ => (0.0, 1.0, 0.0, 0.0),
-        };
-    };
-    let geometry = &layout.words[word_index];
     let position_ms = match progress {
         LyricProgress::Complete => return (1.0, 1.0, 0.0, 0.0),
         LyricProgress::Pending => return (0.0, 1.0, 0.0, 0.0),
         LyricProgress::At(position_ms) => position_ms,
     };
-    if position_ms < geometry.timestamp_ms {
+    let word_index = glyph_word.word_index.or_else(|| {
+        word_geometry
+            .iter()
+            .rposition(|word| word.byte_start <= glyph.byte_index)
+    });
+    let Some(word_index) = word_index else {
+        return (0.0, 1.0, 0.0, 0.0);
+    };
+    let Some(geometry) = word_geometry.get(word_index) else {
+        return (0.0, 1.0, 0.0, 0.0);
+    };
+    let Some(source_word) = source_words.get(word_index) else {
+        return (0.0, 1.0, 0.0, 0.0);
+    };
+    if position_ms < source_word.timestamp_ms {
         return (0.0, 1.0, 0.0, 0.0);
     }
-    let word_progress = word_reveal_progress(
-        &super::StageLyricWord {
-            timestamp_ms: geometry.timestamp_ms,
-            duration_ms: geometry.duration_ms,
-            byte_start: geometry.byte_start,
-            byte_end: geometry.byte_end,
-            text: geometry.text.clone(),
-        },
-        position_ms,
-    );
-    let highlight = glyph_highlight(geometry, glyph, word_progress);
+    let word_progress = word_reveal_progress(source_word, position_ms);
+    let highlight = glyph_highlight(geometry, glyph, glyph_word.glyph_in_word, word_progress);
     if !animate {
         return (highlight, 1.0, 0.0, 0.0);
     }
-    let next_start = layout
-        .words
+    let next_start = source_words
         .get(word_index + 1)
         .map(|next| next.timestamp_ms);
     let is_current = next_start.is_none_or(|next| position_ms < next);
-    let is_last_word = word_index + 1 == layout.words.len();
-    let mut word = super::StageLyricWord {
-        timestamp_ms: geometry.timestamp_ms,
-        duration_ms: geometry.duration_ms,
-        byte_start: geometry.byte_start,
-        byte_end: geometry.byte_end,
-        text: geometry.text.clone(),
+    let is_last_word = word_index + 1 == source_words.len();
+    let visual_word = match next_start {
+        Some(next_start) => super::bounded_sustained_word(source_word, Some(next_start)),
+        None => source_word.clone(),
     };
-    if let Some(next_start) = next_start {
-        word = super::bounded_sustained_word(&word, Some(next_start));
-    }
-    let emphasis = sustained_word_emphasis(&word, position_ms, is_current, is_last_word);
+    let emphasis = sustained_word_emphasis(&visual_word, position_ms, is_current, is_last_word);
     let focus = sustained_glyph_focus(
         word_progress,
-        glyph.glyph_in_word,
+        glyph_word.glyph_in_word,
         geometry.glyph_count.max(1),
     );
     // Quantize raster sizes so a continuously animating scale cannot grow
@@ -484,14 +492,19 @@ fn glyph_visual(
     (highlight, scale, lift, glow)
 }
 
-fn glyph_highlight(word: &WordGeometry, glyph: &GlyphRecord, progress: f32) -> f32 {
+fn glyph_highlight(
+    word: &WordGeometry,
+    glyph: &GlyphRecord,
+    glyph_in_word: usize,
+    progress: f32,
+) -> f32 {
     if progress >= 1.0 {
         return 1.0;
     }
     if word.glyph_count <= 1 || glyph.line_index != word.line_index {
         return smoothstep01(
             ((progress + HIGHLIGHT_FEATHER
-                - glyph.glyph_in_word as f32 / word.glyph_count.max(1) as f32)
+                - glyph_in_word as f32 / word.glyph_count.max(1) as f32)
                 / (2.0 * HIGHLIGHT_FEATHER))
                 .clamp(0.0, 1.0),
         );
@@ -512,13 +525,10 @@ fn quantize(value: Pixels) -> u32 {
 mod tests {
     use super::*;
 
-    fn word(start: usize, end: usize, at: u64, duration: u64) -> WordGeometry {
+    fn word(start: usize, end: usize) -> WordGeometry {
         WordGeometry {
             byte_start: start,
             byte_end: end,
-            timestamp_ms: at,
-            duration_ms: Some(duration),
-            text: SharedString::from("word"),
             line_index: 0,
             x_start: 0.0,
             x_end: 100.0,
@@ -527,7 +537,7 @@ mod tests {
         }
     }
 
-    fn glyph(byte: usize, x: f32, advance: f32, in_word: usize) -> GlyphRecord {
+    fn glyph(byte: usize, x: f32, advance: f32) -> GlyphRecord {
         GlyphRecord {
             font_id: FontId(0),
             glyph_id: GlyphId::from_native(0),
@@ -538,31 +548,75 @@ mod tests {
             font_size: 28.0,
             is_cjk: false,
             line_index: 0,
-            word_index: Some(0),
-            glyph_in_word: in_word,
         }
     }
 
     #[test]
     fn glyph_highlight_sweeps_across_glyph_positions() {
-        let word = word(0, 4, 0, 1_000);
-        let first = glyph(0, 0.0, 20.0, 0);
-        let last = glyph(3, 80.0, 20.0, 3);
+        let word = word(0, 4);
+        let first = glyph(0, 0.0, 20.0);
+        let last = glyph(3, 80.0, 20.0);
 
-        assert_eq!(glyph_highlight(&word, &first, 0.0), 0.0);
-        assert!(glyph_highlight(&word, &first, 0.25) > 0.9);
-        assert!(glyph_highlight(&word, &last, 0.25) < 0.1);
-        assert_eq!(glyph_highlight(&word, &last, 1.0), 1.0);
+        assert_eq!(glyph_highlight(&word, &first, 0, 0.0), 0.0);
+        assert!(glyph_highlight(&word, &first, 0, 0.25) > 0.9);
+        assert!(glyph_highlight(&word, &last, 3, 0.25) < 0.1);
+        assert_eq!(glyph_highlight(&word, &last, 3, 1.0), 1.0);
+    }
+
+    #[test]
+    fn repeated_lyric_text_uses_the_current_occurrence_timing() {
+        let first_words = [StageLyricWord {
+            timestamp_ms: 0,
+            duration_ms: Some(1_000),
+            byte_start: 0,
+            byte_end: 4,
+            text: SharedString::from("word"),
+        }];
+        let second_words = [StageLyricWord {
+            timestamp_ms: 100_000,
+            duration_ms: Some(1_000),
+            byte_start: 0,
+            byte_end: 4,
+            text: SharedString::from("word"),
+        }];
+        let glyphs = [
+            glyph(0, 0.0, 25.0),
+            glyph(1, 25.0, 25.0),
+            glyph(2, 50.0, 25.0),
+            glyph(3, 75.0, 25.0),
+        ];
+        // The shaped geometry is cached once; the timing is rebound from the
+        // occurrence being painted.
+        let (geometry, glyph_words) = build_word_geometry(&glyphs, &first_words);
+        let current = glyph_visual(
+            &geometry,
+            &second_words,
+            &glyphs[0],
+            glyph_words[0],
+            LyricProgress::At(100_000),
+            false,
+        );
+        assert!(current.0 < 0.1, "second occurrence must start unlit");
+
+        let later = glyph_visual(
+            &geometry,
+            &second_words,
+            &glyphs[0],
+            glyph_words[0],
+            LyricProgress::At(100_500),
+            false,
+        );
+        assert!(later.0 > 0.9);
     }
 
     #[test]
     fn glyph_highlight_uses_byte_order_for_wrapped_words() {
-        let mut word = word(0, 4, 0, 1_000);
+        let mut word = word(0, 4);
         word.line_index = 0;
-        let mut last = glyph(3, 80.0, 20.0, 3);
+        let mut last = glyph(3, 80.0, 20.0);
         last.line_index = 1;
 
-        assert!(glyph_highlight(&word, &last, 0.25) < 0.1);
-        assert!(glyph_highlight(&word, &last, 0.9) > 0.9);
+        assert!(glyph_highlight(&word, &last, 3, 0.25) < 0.1);
+        assert!(glyph_highlight(&word, &last, 3, 0.9) > 0.9);
     }
 }
