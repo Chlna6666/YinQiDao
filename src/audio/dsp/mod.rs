@@ -315,6 +315,19 @@ impl AudioProcessor {
                 self.resampler
                     .process_into(&self.stereo_scratch, input_rate, output_rate, output);
             }
+        } else if input_channels == 2 && input_rate == output_rate {
+            // Common 48 kHz stereo path: the decoder already produced the
+            // device's canonical interleaved layout. Copy once and skip the
+            // stereo fold plus the streaming resampler's second full copy.
+            self.resampler.reset();
+            output.clear();
+            output.extend_from_slice(&input[..input.len() & !1]);
+        } else if input_channels == 2 {
+            // Stereo only needs resampling, not a fold. Feed the decoder buffer
+            // directly so the streaming resampler does not copy the whole
+            // chunk through `stereo_scratch` first.
+            self.resampler
+                .process_into(input, input_rate, output_rate, output);
         } else {
             // Missing/discrete/custom metadata is intentionally not guessed from 6/8/10/12 alone.
             // A neutral Mid/Side fold preserves common programme plus inter-channel difference;
@@ -657,6 +670,25 @@ mod tests {
         let mut processor = AudioProcessor::new(48_000, clamp_eq(eq), spatial, 1.0);
         let output = processor.process(&vec![8.0; 192], 48_000, 2);
         assert!(output.iter().all(|sample| sample.abs() <= 1.0));
+    }
+
+    #[test]
+    fn common_stereo_rate_path_skips_the_extra_fold_copy() {
+        let mut processor = AudioProcessor::new(
+            48_000,
+            EqSettings::default(),
+            SpatialSettings::default(),
+            1.0,
+        );
+        let input = vec![0.25, -0.25, 0.5, -0.5, 0.0, 0.0, 0.125, -0.125];
+        let mut output = Vec::new();
+        processor.process_into_with_layout(&input, 48_000, 2, None, &mut output);
+        assert_eq!(output, input);
+        let pointer = output.as_ptr();
+        let capacity = output.capacity();
+        processor.process_into_with_layout(&input, 48_000, 2, None, &mut output);
+        assert_eq!(output.as_ptr(), pointer);
+        assert_eq!(output.capacity(), capacity);
     }
 
     #[test]
