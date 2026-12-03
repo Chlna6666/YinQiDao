@@ -162,6 +162,30 @@ impl PluginStreamCache {
         request: StreamRequest,
         descriptor: StreamDescriptor,
     ) -> Result<PluginMaterializedStream> {
+        let force_full_download = std::env::var_os("YINQIDAO_FORCE_FULL_STREAM_DOWNLOAD")
+            .is_some_and(|value| !value.is_empty() && value != "0");
+        tracing::info!(
+            plugin = %route.plugin_id,
+            provider = %route.provider_id,
+            source = %request.track.source_id,
+            quality = request.quality.as_deref().unwrap_or(""),
+            codec = descriptor.codec.as_deref().unwrap_or(""),
+            bitrate = descriptor.bitrate.unwrap_or(0),
+            progressive_request = !force_full_download,
+            force_full_download,
+            "音频流物化模式"
+        );
+
+        // A/B diagnostic: the same authenticated descriptor can be materialized
+        // completely before playback to separate container/segment decode
+        // corruption from progressive supply scheduling. This never changes the
+        // normal progressive path.
+        if force_full_download {
+            return self
+                .materialize(runtime.as_ref(), &route, &request, &descriptor)
+                .await;
+        }
+
         if !matches!(
             codec_extension(descriptor.codec.as_deref()),
             "mp3" | "flac" | "ogg" | "opus" | "wav" | "aac"

@@ -367,6 +367,16 @@ impl PluginServiceFrontend {
                     });
                 }
 
+                tracing::info!(
+                    plugin = %route.plugin_id,
+                    provider = %route.provider_id,
+                    source = %request.track.source_id,
+                    codec = descriptor.codec.as_deref().unwrap_or(""),
+                    progressive = materialized.is_progressive(),
+                    cache_hit = materialized.cache_hit,
+                    bytes = materialized.bytes,
+                    "音频流已可用于播放"
+                );
                 Ok(PluginSingleResult {
                     value: Some(PluginPlaybackSource {
                         route: route.clone(),
