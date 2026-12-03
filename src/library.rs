@@ -22,6 +22,10 @@ mod metadata;
 
 use metadata::read_track;
 
+/// Bound per-batch scanned metadata ownership so a first full scan does not
+/// retain every parsed Track until the end of the scan.
+const SCAN_PARSE_BATCH: usize = 1024;
+
 const SUPPORTED_EXTENSIONS: &[&str] = &[
     "aac", "aiff", "alac", "caf", "flac", "m4a", "mka", "mkv", "mp3", "mp4", "oga", "ogg", "opus",
     "wav", "webm",
@@ -183,49 +187,71 @@ impl Library {
             to_parse.push((path, normalized, file_size, mtime));
         }
 
-        // 3. 仅对新增或修改的文件解析，并限制计算线程数，给 UI 和音频留出 CPU。
-        let parsed_results: Vec<(PathBuf, String, i64, i64, Result<Track>)> =
-            if let Ok(pool) = crate::runtime::compute_pool() {
-                pool.install(|| {
-                    to_parse
-                        .into_par_iter()
-                        .map(|(path, normalized, file_size, mtime)| {
-                            let result = read_track(&path);
-                            (path, normalized, file_size, mtime, result)
-                        })
-                        .collect()
-                })
-            } else {
-                to_parse
-                    .into_iter()
-                    .map(|(path, normalized, file_size, mtime)| {
-                        let result = read_track(&path);
-                        (path, normalized, file_size, mtime, result)
-                    })
-                    .collect()
-            };
+        // The old index is no longer needed once the parse list is fixed.
+        // Dropping it avoids holding a second path/metadata map across the
+        // entire parse + insert peak.
+        drop(existing_index);
 
+        // 3. Parse and insert in bounded batches. A full-library scan used to
+        // retain every parsed Track until the final transaction, which made the
+        // first-scan peak proportional to library size. Each batch commits
+        // independently so memory stays bounded while other DB writers can
+        // interleave between batches.
+        let compute_pool = crate::runtime::compute_pool().ok();
         self.with_connection(|connection| {
-            let transaction = connection.transaction()?;
-            for (path, normalized, file_size, mtime, track_res) in parsed_results {
-                match track_res {
-                    Ok(track) => {
-                        upsert_track(&transaction, &track, file_size, mtime)?;
-                        report.imported += 1;
-                    }
-                    Err(error) => {
-                        report.failed += 1;
-                        let message = format!("{}: {error:#}", path.display());
-                        report.errors.push(message.clone());
-                        transaction.execute(
-                            "INSERT INTO scan_errors(path, error, scanned_at) VALUES (?1, ?2, ?3)
-                             ON CONFLICT(path) DO UPDATE SET error=excluded.error, scanned_at=excluded.scanned_at",
-                            params![normalized, message, now_unix()],
-                        )?;
+            let mut pending = to_parse.into_iter();
+            loop {
+                let batch = pending
+                    .by_ref()
+                    .take(SCAN_PARSE_BATCH)
+                    .collect::<Vec<_>>();
+                if batch.is_empty() {
+                    break;
+                }
+                let parsed: Vec<(PathBuf, String, i64, i64, Result<Track>)> =
+                    if let Some(pool) = &compute_pool {
+                        pool.install(|| {
+                            batch
+                                .into_par_iter()
+                                .map(|(path, normalized, file_size, mtime)| {
+                                    let result = read_track(&path);
+                                    (path, normalized, file_size, mtime, result)
+                                })
+                                .collect()
+                        })
+                    } else {
+                        batch
+                            .into_iter()
+                            .map(|(path, normalized, file_size, mtime)| {
+                                let result = read_track(&path);
+                                (path, normalized, file_size, mtime, result)
+                            })
+                            .collect()
+                    };
+
+                let transaction = connection.transaction()?;
+                for (path, normalized, file_size, mtime, track_res) in parsed {
+                    match track_res {
+                        Ok(track) => {
+                            upsert_track(&transaction, &track, file_size, mtime)?;
+                            report.imported += 1;
+                        }
+                        Err(error) => {
+                            report.failed += 1;
+                            let message = format!("{}: {error:#}", path.display());
+                            report.errors.push(message.clone());
+                            transaction.execute(
+                                "INSERT INTO scan_errors(path, error, scanned_at) VALUES (?1, ?2, ?3)
+                                 ON CONFLICT(path) DO UPDATE SET error=excluded.error, scanned_at=excluded.scanned_at",
+                                params![normalized, message, now_unix()],
+                            )?;
+                        }
                     }
                 }
+                transaction.commit()?;
             }
 
+            let transaction = connection.transaction()?;
             let root_prefix = format!("{}/", normalize_path(&root));
             let mut statement = transaction.prepare("SELECT id, path FROM tracks WHERE path = ?1 OR path LIKE ?2")?;
             let rows = statement.query_map(params![normalize_path(&root), format!("{root_prefix}%")], |row| {
