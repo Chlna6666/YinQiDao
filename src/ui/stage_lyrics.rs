@@ -2239,7 +2239,10 @@ fn karaoke_word(
     let per_glyph = content_count > 0
         && (content_count >= 2 || has_symbols)
         && (content_count <= 12 || has_symbols);
-    if emphasize && per_glyph {
+    // Keep one layout representation for a long-note word for its entire
+    // lifetime. Swapping from a word Text node to per-character flex only when
+    // the note starts re-shaped the word and shifted every neighbour.
+    if should_emphasize_sustained_word(word) && per_glyph {
         return karaoke_sustained_glyphs(word, progress, is_last_word, release_factor);
     }
     // Never replace the animated glyph at precisely 100% reveal. Keep its
@@ -2371,13 +2374,22 @@ fn reserve_or_word(reserve: f32, word: gpui::AnyElement) -> gpui::AnyElement {
     div()
         .flex_none()
         .mx(px(reserve))
-        .my(px(1.0))
         .child(word)
         .into_any_element()
 }
 
 fn sustained_word_layout_reserve(word: &StageLyricWord) -> f32 {
     if !should_emphasize_sustained_word(word) {
+        return 0.0;
+    }
+    let content_count = sustained_glyph_count(word.text.as_str());
+    let has_symbols = lyric_has_symbols(word.text.as_str());
+    let per_glyph = content_count > 0
+        && (content_count >= 2 || has_symbols)
+        && (content_count <= 12 || has_symbols);
+    if per_glyph {
+        // Per-character scaling stays inside the authored word box and never
+        // swaps layout representation, so it does not need external margins.
         return 0.0;
     }
     // The word root scales to at most 1.06 around its centre. Roughly 3% of
@@ -3185,15 +3197,14 @@ mod tests {
             duration_ms: Some(1_800),
             ..short.clone()
         };
-        let wide = StageLyricWord {
-            text: SharedString::from("持续很久的歌词需要预留空间"),
+        let per_glyph = StageLyricWord {
+            text: SharedString::from("持续很久"),
             ..long.clone()
         };
 
         assert_eq!(sustained_word_layout_reserve(&short), 0.0);
         assert!(sustained_word_layout_reserve(&long) > 0.0);
-        assert!(sustained_word_layout_reserve(&wide) > sustained_word_layout_reserve(&long));
-        assert!(sustained_word_layout_reserve(&wide) <= 6.0);
+        assert_eq!(sustained_word_layout_reserve(&per_glyph), 0.0);
     }
 
     #[test]
