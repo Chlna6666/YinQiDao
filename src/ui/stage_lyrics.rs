@@ -447,15 +447,35 @@ impl StageKaraokeLineView {
                 );
                 boundary_delay = Some(boundary_delay.map_or(delay, |current| current.min(delay)));
             }
-            if let Some(active) = active_word_index(&background.words, self.position_ms)
-                && background.words.get(active).is_some_and(|word| {
-                    word.duration_ms.is_some_and(|duration| {
-                        duration > 0
-                            && self.position_ms < word.timestamp_ms.saturating_add(duration)
-                    })
-                })
-            {
-                animated_delay = Some(SUSTAINED_TRANSITION_FRAME_INTERVAL);
+            if let Some(active) = active_word_index(&background.words, self.position_ms) {
+                for index in [Some(active), active.checked_sub(1), active.checked_sub(2)]
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(word) = background.words.get(index) else {
+                        continue;
+                    };
+                    if !should_emphasize_sustained_word(word) {
+                        continue;
+                    }
+                    let next_start = background
+                        .words
+                        .get(index + 1)
+                        .map(|next| next.timestamp_ms);
+                    let visual = bounded_sustained_word(word, next_start);
+                    if let Some(delay) =
+                        sustained_glyph_transition_frame_delay(word, &visual, self.position_ms)
+                    {
+                        animated_delay =
+                            Some(animated_delay.map_or(delay, |current| current.min(delay)));
+                    }
+                    if let Some(delay) =
+                        sustained_release_frame_delay(word, next_start, self.position_ms)
+                    {
+                        animated_delay =
+                            Some(animated_delay.map_or(delay, |current| current.min(delay)));
+                    }
+                }
             }
         }
         match (boundary_delay, animated_delay) {
