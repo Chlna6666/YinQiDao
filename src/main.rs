@@ -56,6 +56,7 @@ pub(crate) use plugin::host::security as plugin_security;
 #[allow(unused_imports)]
 pub(crate) use plugin::host::sessions as plugin_sessions;
 
+mod online_cache;
 mod preferences;
 pub mod runtime;
 mod settings;
@@ -102,7 +103,7 @@ fn main() -> Result<()> {
     );
 
     plugin::initialize(&base_dir)?;
-    ui::image_cache::init_disk_cache(base_dir.join("image-cache"));
+    ui::image_cache::init_disk_cache(base_dir.join("cache").join("app").join("images"));
 
     ensure_gpui_outside_tokio_runtime()?;
 

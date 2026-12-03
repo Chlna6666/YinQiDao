@@ -654,6 +654,19 @@ pub(crate) fn allocate_remote_track_id() -> Result<TrackId> {
     }
 }
 
+/// Restored session state may already reference negative ids from a previous
+/// process. Reserve the allocator below them before hydrating cached tracks so
+/// a fresh materialization can never overwrite persisted playback metadata.
+pub(crate) fn reserve_remote_track_ids_below(floor: TrackId) {
+    if floor >= 0 {
+        return;
+    }
+    let target = floor.saturating_sub(1);
+    let _ = NEXT_REMOTE_TRACK_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        (current > target).then_some(target)
+    });
+}
+
 fn validate_remote_playback_track(remote: &RemoteTrack) -> Result<()> {
     if !remote.playable {
         bail!("远程 Track 标记为不可播放");

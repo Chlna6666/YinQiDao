@@ -207,6 +207,7 @@ pub(crate) struct OnlinePlaylistQueue {
 pub struct MusicApp {
     pub(crate) config_store: ConfigStore,
     pub(crate) config: AppConfig,
+    online_cache: crate::online_cache::OnlineCache,
     pub(crate) library: Option<Library>,
     pub(crate) engine: Option<Arc<AudioEngine>>,
     pub(crate) tracks: Vec<Track>,
@@ -845,14 +846,50 @@ impl MusicApp {
         let config_store = ConfigStore::discover()
             .unwrap_or_else(|_| ConfigStore::from_path(PathBuf::from("config.toml")));
         let config = config_store.load().unwrap_or_default();
-        let artwork_cache = config_store
-            .path()
-            .parent()
-            .and_then(|parent| ArtworkCache::new(parent.join("artwork-cache")).ok());
-        let playback_cache = config_store
-            .path()
-            .parent()
-            .and_then(|parent| PlaybackAssetCache::new(parent.join("playback-cache")).ok());
+        let online_cache = if cfg!(test) {
+            crate::online_cache::OnlineCache::disabled()
+        } else {
+            config_store
+                .path()
+                .parent()
+                .map(crate::online_cache::OnlineCache::load)
+                .unwrap_or_else(crate::online_cache::OnlineCache::disabled)
+        };
+        let cached_online = online_cache.state();
+        let initial_user_playlists = cached_online
+            .user_playlists
+            .iter()
+            .map(|entry| (entry.route.clone(), entry.playlist.clone()))
+            .collect::<Vec<_>>();
+        let initial_playlist_views = cached_online
+            .playlist_views
+            .iter()
+            .map(|entry| {
+                (
+                    entry.key.clone(),
+                    OnlinePlaylistViewData {
+                        title: entry.view.title.clone(),
+                        subtitle: entry.view.subtitle.clone(),
+                        cover_url: entry.view.cover_url.clone(),
+                        tracks: entry.view.tracks.clone(),
+                        loading: false,
+                        route: entry.view.route.clone(),
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let initial_playlist_view_order = cached_online
+            .playlist_views
+            .iter()
+            .map(|entry| entry.key.clone())
+            .collect::<VecDeque<_>>();
+        let cached_recent = cached_online.recent.clone();
+        let artwork_cache = config_store.path().parent().and_then(|parent| {
+            ArtworkCache::new(parent.join("cache").join("app").join("artwork")).ok()
+        });
+        let playback_cache = config_store.path().parent().and_then(|parent| {
+            PlaybackAssetCache::new(parent.join("cache").join("app").join("playback")).ok()
+        });
         let library = config_store
             .path()
             .parent()
@@ -907,6 +944,16 @@ impl MusicApp {
             if let Some(saved) = &config.last_played_track {
                 initial_track = Some(Track::from(saved.clone()));
             }
+        }
+        if let Some(floor) = config
+            .queue
+            .iter()
+            .copied()
+            .chain(config.current_track)
+            .filter(|id| *id < 0)
+            .min()
+        {
+            crate::plugin::streaming::reserve_remote_track_ids_below(floor);
         }
         let mut initial_online_cache = HashMap::new();
         let mut initial_online_playback_meta = HashMap::new();
@@ -1020,9 +1067,10 @@ impl MusicApp {
                 }
             }
         }
-        Self {
+        let mut app = Self {
             config_store,
             config,
+            online_cache,
             library,
             engine,
             tracks,
@@ -1144,11 +1192,11 @@ impl MusicApp {
             sessions_restored: false,
             has_online_plugins: false,
             online_authenticated: false,
-            online_daily_tracks: Vec::new().into(),
-            online_playlists: Vec::new(),
-            online_user_playlists: Vec::new(),
-            online_new_tracks: Vec::new(),
-            online_route: None,
+            online_daily_tracks: cached_online.daily_tracks.clone().into(),
+            online_playlists: cached_online.recommended_playlists.clone(),
+            online_user_playlists: initial_user_playlists,
+            online_new_tracks: cached_online.new_tracks.clone(),
+            online_route: cached_online.route.clone(),
             online_recommendations_loading: false,
             online_search_results: Vec::new(),
             online_search_loading: false,
@@ -1175,9 +1223,9 @@ impl MusicApp {
             online_like_loading_accounts: HashSet::new(),
             online_like_session_generation: 0,
             toast_stack: None,
-            online_playlist_cache: HashMap::new(),
+            online_playlist_cache: initial_playlist_views,
             online_playlist_request_generation: 0,
-            online_playlist_cache_order: VecDeque::new(),
+            online_playlist_cache_order: initial_playlist_view_order,
             online_track_cache: initial_online_cache,
             online_remote_tracks: initial_online_remote_tracks,
             home_page: None,
@@ -1190,7 +1238,38 @@ impl MusicApp {
             sidebar_created_playlists_collapsed: false,
             sidebar_collected_playlists_collapsed: false,
             search_input: None,
+        };
+        app.hydrate_recent_cache(cached_recent);
+        app
+    }
+
+    fn hydrate_recent_cache(&mut self, recent: Vec<crate::online_cache::CachedRecentTrack>) {
+        for entry in recent {
+            match entry {
+                crate::online_cache::CachedRecentTrack::Local(saved) => {
+                    if let Some(track) = self
+                        .tracks
+                        .iter()
+                        .find(|track| {
+                            track.id == saved.id || track.path.to_string_lossy() == saved.path
+                        })
+                        .cloned()
+                    {
+                        self.push_recent_id(track.id);
+                    }
+                }
+                crate::online_cache::CachedRecentTrack::Online { route, remote } => {
+                    let track = self.ensure_track_for_remote(&route, &remote);
+                    self.push_recent_id(track.id);
+                }
+            }
         }
+    }
+
+    fn push_recent_id(&mut self, track_id: TrackId) {
+        self.recent_plays.retain(|id| *id != track_id);
+        self.recent_plays.insert(0, track_id);
+        self.recent_plays.truncate(100);
     }
 
     pub(crate) fn has_enabled_online_plugins(&self) -> bool {
@@ -1241,9 +1320,11 @@ impl MusicApp {
         if was_authenticated && !is_auth {
             self.cancel_online_preload_tasks();
             self.online_audio_cache.clear();
+            self.online_cache.clear();
         }
 
         if !has_plugins {
+            self.online_cache.clear();
             self.cancel_online_play_request();
             self.cancel_online_preload_tasks();
             self.online_audio_cache.clear();
@@ -1716,9 +1797,6 @@ impl MusicApp {
         route: &crate::plugin::abi::PluginRoute,
         source: &crate::plugin::abi::SourceTrackRef,
     ) -> bool {
-        if !self.platform_likes_ready(route) {
-            return false;
-        }
         let key = super::favorite_sync::key(route, &source.source_id);
         if let Some(liked) = self.online_like_optimistic.get(&key) {
             return *liked;
@@ -1733,9 +1811,6 @@ impl MusicApp {
         &self,
         route: &crate::plugin::abi::PluginRoute,
     ) -> HashSet<String> {
-        if !self.platform_likes_ready(route) {
-            return HashSet::new();
-        }
         let mut ids: HashSet<String> = self
             .config
             .online_liked_sources
@@ -1764,14 +1839,10 @@ impl MusicApp {
 
     pub(crate) fn track_liked_state(&self, track: &Track) -> Option<bool> {
         if let Some((route, source, _)) = self.online_playback_meta.get(&track.id) {
-            return self
-                .platform_likes_ready(route)
-                .then(|| self.is_online_track_liked(route, source));
+            return Some(self.is_online_track_liked(route, source));
         }
         if let Some((route, remote)) = self.online_remote_tracks.get(&track.id) {
-            return self
-                .platform_likes_ready(route)
-                .then(|| self.is_online_track_liked(route, &remote.source));
+            return Some(self.is_online_track_liked(route, &remote.source));
         }
         (track.id >= 0).then(|| self.is_local_track_liked(track))
     }
@@ -1845,22 +1916,6 @@ impl MusicApp {
 
     pub(crate) fn current_liked_state(&self) -> Option<bool> {
         let track = self.snapshot.current_track.as_ref()?;
-        let route = self
-            .online_playback_meta
-            .get(&track.id)
-            .map(|(route, _, _)| route)
-            .or_else(|| {
-                self.online_remote_tracks
-                    .get(&track.id)
-                    .map(|(route, _)| route)
-            });
-        if let Some(route) = route
-            && !self
-                .online_like_loaded_accounts
-                .contains(&super::favorite_sync::scope(route))
-        {
-            return None;
-        }
         self.track_liked_state(track)
     }
 
@@ -2453,6 +2508,16 @@ impl MusicApp {
 
     /// 在线歌单视图缓存写入：FIFO 上限驱逐，防止会话内无界增长。
     fn cache_online_playlist_view(&mut self, key: String, data: OnlinePlaylistViewData) {
+        self.online_cache.cache_playlist_view(
+            key.clone(),
+            crate::online_cache::CachedPlaylistView {
+                title: data.title.clone(),
+                subtitle: data.subtitle.clone(),
+                cover_url: data.cover_url.clone(),
+                tracks: data.tracks.clone(),
+                route: data.route.clone(),
+            },
+        );
         if !self.online_playlist_cache.contains_key(&key) {
             self.online_playlist_cache_order.push_back(key.clone());
         }
@@ -2798,6 +2863,7 @@ impl MusicApp {
         });
         self.recent_plays.insert(0, track_id);
         self.recent_plays.truncate(100);
+        self.online_cache.record_local(track);
     }
 
     pub(crate) fn handle_track_ended(&mut self, cx: &mut Context<Self>) {
@@ -3076,6 +3142,17 @@ impl MusicApp {
             cx.notify();
             return;
         };
+
+        if track_id < 0 {
+            if let Some((route, remote)) = self.online_remote_tracks.get(&track_id).cloned() {
+                self.play_online_remote_track(route, remote, cx);
+                return;
+            }
+            if let Some(track) = self.online_track_cache.get(&track_id).cloned() {
+                self.play_prepared_remote_track(track, cx);
+                return;
+            }
+        }
 
         if !self.queue_matches_tracks {
             let queue = self.library_track_ids.clone();
@@ -3831,13 +3908,15 @@ impl MusicApp {
     }
 
     fn persist_online_playback_assets(
-        &self,
+        &mut self,
         track: &Track,
         route: &crate::plugin::abi::PluginRoute,
         source: &crate::plugin::abi::SourceTrackRef,
         remote: &crate::plugin::abi::RemoteTrack,
         cover_url: Option<&str>,
     ) {
+        self.online_cache
+            .record_online(route.clone(), remote.clone());
         let Some(cache) = self.playback_cache.clone() else {
             return;
         };
@@ -4642,12 +4721,21 @@ impl MusicApp {
             .online_route
             .clone()
             .unwrap_or_else(|| crate::ui::home::fallback_online_route(self));
+        let cached_tracks = self
+            .config
+            .online_liked_tracks
+            .iter()
+            .filter(|saved| same_online_route(&saved.route, &route))
+            .map(|saved| saved.track.clone())
+            .collect::<Vec<_>>();
         self.show_online_playlist_detail(
             OnlinePlaylistViewData {
                 title: "我喜欢的音乐".into(),
                 subtitle: format!("{} 平台账号收藏", route.provider_id),
-                cover_url: None,
-                tracks: Vec::new(),
+                cover_url: cached_tracks
+                    .first()
+                    .and_then(|track| track.cover_url.clone()),
+                tracks: cached_tracks,
                 loading: true,
                 route: route.clone(),
             },
@@ -5352,6 +5440,13 @@ impl MusicApp {
                     }
                     crate::ui::image_cache::prefetch_urls(urls, cx);
 
+                    app.online_cache.set_catalog(
+                        route.clone(),
+                        daily_tracks.clone(),
+                        playlists.clone(),
+                        new_tracks.clone(),
+                        user_playlists.clone(),
+                    );
                     app.online_route = Some(route);
                     app.online_daily_tracks = daily_tracks.into();
                     app.online_playlists = playlists;
@@ -8155,6 +8250,75 @@ mod tests {
         assert!(stale_track_snapshot(Some(42), None));
         assert!(!stale_track_snapshot(Some(42), Some(42)));
         assert!(!stale_track_snapshot(None, Some(41)));
+    }
+
+    #[test]
+    fn cached_online_recent_tracks_are_rehydrated_with_fresh_ids() {
+        let mut app = MusicApp::new(false);
+        let route = crate::plugin::abi::PluginRoute {
+            plugin_id: "plugin".into(),
+            provider_id: "provider".into(),
+            account_id: "account".into(),
+            priority: 0,
+            is_default: true,
+        };
+        let remote = crate::plugin::abi::RemoteTrack {
+            source: crate::plugin::abi::SourceTrackRef {
+                provider_id: "provider".into(),
+                source_id: "cached-recent".into(),
+            },
+            title: "Cached recent".into(),
+            playable: true,
+            ..Default::default()
+        };
+        app.hydrate_recent_cache(vec![crate::online_cache::CachedRecentTrack::Online {
+            route,
+            remote,
+        }]);
+        assert_eq!(app.recent_plays.len(), 1);
+        assert!(app.online_remote_tracks.contains_key(&app.recent_plays[0]));
+    }
+
+    #[test]
+    fn persisted_online_like_is_visible_before_remote_verification() {
+        let mut app = MusicApp::new(false);
+        let route = crate::plugin::abi::PluginRoute {
+            plugin_id: "plugin".into(),
+            provider_id: "provider".into(),
+            account_id: "account".into(),
+            priority: 0,
+            is_default: true,
+        };
+        let source = crate::plugin::abi::SourceTrackRef {
+            provider_id: "provider".into(),
+            source_id: "liked-song".into(),
+        };
+        let track = Track::new(crate::model::TrackData {
+            id: -7,
+            path: PathBuf::from("remote://provider/liked-song"),
+            title: "Liked".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            year: None,
+            genre: None,
+            duration_ms: 60_000,
+            codec: "remote".into(),
+            sample_rate: 44_100,
+            channels: 2,
+            artwork_key: None,
+        });
+        app.online_playback_meta
+            .insert(track.id, (route.clone(), source.clone(), None));
+        app.config
+            .online_liked_sources
+            .insert(crate::settings::SavedLikedSource {
+                plugin_id: route.plugin_id.clone(),
+                provider_id: route.provider_id.clone(),
+                account_id: route.account_id.clone(),
+                source_id: source.source_id.clone(),
+            });
+        assert!(!app.platform_likes_ready(&route));
+        assert_eq!(app.track_liked_state(&track), Some(true));
     }
 
     #[test]
