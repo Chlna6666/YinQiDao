@@ -707,6 +707,9 @@ fn run_bridge(
                     let _ = ui_event_tx.send(AudioUiEvent::TrackTransitioned { track_id });
                 }
                 PlayerEvent::Error(error) => {
+                    // A failed seek must not leave the UI pinned at the
+                    // optimistic target after the decoder reports an error.
+                    snapshot.clear_optimistic_position_ms();
                     refresh_snapshot = true;
                     let _ = ui_event_tx.send(AudioUiEvent::Error(error.to_string()));
                 }

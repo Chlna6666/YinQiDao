@@ -629,8 +629,10 @@ pub struct AudioEngine {
     output_rate: u32,
     preloader: Arc<PreloadCoordinator>,
     preload_worker: Option<thread::JoinHandle<()>>,
-    _stream: Stream,
-    _worker: thread::JoinHandle<()>,
+    /// Dropped before joining the producer threads so a replaced device cannot
+    /// keep its old CPAL callback audible during shutdown.
+    stream: Option<Stream>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl AudioEngine {
@@ -760,8 +762,8 @@ impl AudioEngine {
             output_rate,
             preloader,
             preload_worker: Some(preload_worker),
-            _stream: stream,
-            _worker: worker,
+            stream: Some(stream),
+            worker: Some(worker),
         })
     }
 
@@ -791,6 +793,10 @@ impl AudioEngine {
     }
 
     pub fn try_send(&self, command: PlayerCommand) -> bool {
+        let seek_position = match &command {
+            PlayerCommand::Seek(position) => Some(*position),
+            _ => None,
+        };
         match &command {
             PlayerCommand::Pause => {
                 self.paused.store(true, Ordering::Release);
@@ -804,14 +810,9 @@ impl AudioEngine {
                     snapshot.state = PlaybackState::Playing;
                 }
             }
-            PlayerCommand::Seek(position) => {
-                // Visible to the callback before the command reaches the worker,
-                // so a shortfall caused by the flush is tagged with this seek.
-                self.seek_generation.fetch_add(1, Ordering::Release);
-                self.set_audible_position_immediately(*position);
-                if let Ok(mut snapshot) = self.snapshot.write() {
-                    snapshot.position_ms = position.as_millis() as u64;
-                }
+            PlayerCommand::Seek(_) => {
+                // Applied after the bounded queue accepts the command; a
+                // rejected seek must not flush PCM or move the audible clock.
             }
             PlayerCommand::PlayTrack(track_id) => {
                 self.reset_transport_for_switch(true);
@@ -860,7 +861,17 @@ impl AudioEngine {
             }
             _ => {}
         }
-        self.command_queue.push(command, can_coalesce_commands)
+        let accepted = self.command_queue.push(command, can_coalesce_commands);
+        if accepted && let Some(position) = seek_position {
+            // Visible to the callback before the worker processes the command,
+            // so a shortfall caused by the flush is tagged with this seek.
+            self.seek_generation.fetch_add(1, Ordering::Release);
+            self.set_audible_position_immediately(position);
+            if let Ok(mut snapshot) = self.snapshot.write() {
+                snapshot.position_ms = position.as_millis() as u64;
+            }
+        }
+        accepted
     }
 
     pub fn drain_events(&self) -> Vec<PlayerEvent> {
@@ -949,10 +960,6 @@ impl AudioEngine {
         for device in devices {
             let name = device.name().unwrap_or_else(|_| "未命名设备".into());
             let config = device.default_output_config().ok();
-            let ranges = device
-                .supported_output_configs()
-                .map(|ranges| ranges.collect::<Vec<_>>())
-                .unwrap_or_default();
             let sample_rate = config
                 .as_ref()
                 .map_or(48_000, |value| value.sample_rate().0);
@@ -961,24 +968,35 @@ impl AudioEngine {
                 || "unknown".into(),
                 |value| format!("{:?}", value.sample_format()),
             );
-            let min_sample_rate = ranges
-                .iter()
-                .map(|range| range.min_sample_rate().0)
-                .min()
-                .unwrap_or(sample_rate);
-            let max_sample_rate = ranges
-                .iter()
-                .map(|range| range.max_sample_rate().0)
-                .max()
-                .unwrap_or(sample_rate);
-            let max_channels = ranges
-                .iter()
-                .map(|range| range.channels())
-                .max()
-                .unwrap_or(channels);
-            let float_output = ranges
-                .iter()
-                .any(|range| matches!(range.sample_format(), SampleFormat::F32));
+            // Fold the capability ranges in one pass instead of collecting a
+            // temporary Vec for each device during startup enumeration.
+            let mut min_sample_rate = u32::MAX;
+            let mut max_sample_rate = 0;
+            let mut max_channels = 0;
+            let mut float_output = false;
+            if let Ok(ranges) = device.supported_output_configs() {
+                for range in ranges {
+                    min_sample_rate = min_sample_rate.min(range.min_sample_rate().0);
+                    max_sample_rate = max_sample_rate.max(range.max_sample_rate().0);
+                    max_channels = max_channels.max(range.channels());
+                    float_output |= matches!(range.sample_format(), SampleFormat::F32);
+                }
+            }
+            let min_sample_rate = if min_sample_rate != u32::MAX {
+                min_sample_rate
+            } else {
+                sample_rate
+            };
+            let max_sample_rate = if max_sample_rate != 0 {
+                max_sample_rate
+            } else {
+                sample_rate
+            };
+            let max_channels = if max_channels != 0 {
+                max_channels
+            } else {
+                channels
+            };
             tracing::info!(
                 device = %name,
                 default_sample_rate = sample_rate,
@@ -1008,9 +1026,18 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        // Stop the device callback first. Keeping the stream alive while the
+        // preloader/decoder join would let the replaced device keep playing.
+        drop(self.stream.take());
         self.command_queue.close();
         self.preloader.close();
         if let Some(worker) = self.preload_worker.take() {
+            let _ = worker.join();
+        }
+        // The decode worker observes the closed command queue and exits; joining
+        // here prevents a detached decoder from retaining a progressive session
+        // or cache lease after the device/engine is replaced.
+        if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
@@ -1169,7 +1196,16 @@ impl AudioWorker {
             }
             match self.decode_next() {
                 Ok(true) => {}
-                Ok(false) => self.finish_track(),
+                Ok(false) => {
+                    // `push_processed_samples` reports a closed command queue as
+                    // `Ok(false)`. That is shutdown, not end-of-track: advancing
+                    // here would open a new decoder while `AudioEngine::drop`
+                    // is joining this thread.
+                    if self.command_queue.is_closed() {
+                        break;
+                    }
+                    self.finish_track();
+                }
                 Err(DecodeError::Buffering) => {
                     if self.state != PlaybackState::Buffering {
                         self.state = PlaybackState::Buffering;
@@ -1224,14 +1260,29 @@ impl AudioWorker {
             PlayerCommand::Seek(position) => {
                 self.cancel_transition_runtime();
                 self.prefetched_chunk = None;
-                if let Some(decoder) = &mut self.decoder {
+                let previous_position = self
+                    .decoder
+                    .as_ref()
+                    .map(DecoderStream::position)
+                    .unwrap_or_default();
+                if self.decoder.is_some() {
                     self.decode_generation = self.decode_generation.wrapping_add(1);
-                    if let Err(error) = decoder.seek(position) {
-                        self.emit(PlayerEvent::Error(error.into()));
-                    } else {
+                }
+                let seek_result = self.decoder.as_mut().map(|decoder| decoder.seek(position));
+                match seek_result {
+                    Some(Ok(())) => {
                         self.synchronize_audible_position(position);
                         self.emit(PlayerEvent::PositionChanged(position));
                     }
+                    Some(Err(error)) => {
+                        // The seek target was published optimistically; restore
+                        // the decoder's actual position so the UI does not stay
+                        // pinned to a failed seek.
+                        self.synchronize_audible_position(previous_position);
+                        self.emit(PlayerEvent::PositionChanged(previous_position));
+                        self.emit(PlayerEvent::Error(error.into()));
+                    }
+                    None => {}
                 }
             }
             PlayerCommand::PlayTrack(track_id) => {
@@ -1995,6 +2046,9 @@ impl AudioWorker {
     }
 
     fn finish_track(&mut self) {
+        if self.command_queue.is_closed() {
+            return;
+        }
         self.emit(PlayerEvent::TrackEnded);
         match self.repeat {
             RepeatMode::One => {
