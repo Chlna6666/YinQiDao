@@ -150,6 +150,19 @@ impl LyricPlaybackStackHandoff {
     fn finished(self, now: Instant) -> bool {
         now.saturating_duration_since(self.started_at) >= self.duration()
     }
+
+    /// Distance and duration still owed by the retained compositor animation
+    /// when the next paint happens after the audio-aligned handoff started.
+    #[inline]
+    fn remaining_motion(self, now: Instant) -> (Duration, f32) {
+        let elapsed = now
+            .saturating_duration_since(self.started_at)
+            .min(self.duration());
+        (
+            self.duration().saturating_sub(elapsed),
+            self.to_scroll_px - self.scroll_px(now),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -1453,16 +1466,20 @@ impl Render for StageLyricsView {
         }
 
         let stack = if let Some(handoff) = handoff {
-            let initial_offset = handoff.to_scroll_px - handoff.from_scroll_px;
-            let animation = Animation::from_spec(
-                AnimationSpec::new(LYRIC_STACK_SCROLL_DURATION).ease(lyric_stack_easing()),
-            )
-            .with_property(AnimationProperty::translation_opacity(
-                point(px(0.0), px(initial_offset)),
-                point(px(0.0), px(0.0)),
-                1.0,
-                1.0,
-            ));
+            // The retained compositor animation starts on this paint, which may
+            // be later than the audio-aligned handoff start. Sample the handoff
+            // at the current frame and animate only the remaining distance and
+            // duration; otherwise every late wake restarts a full 560 ms slide
+            // and the step scroll falls behind the next lyric cue.
+            let (remaining, initial_offset) = handoff.remaining_motion(frame_now);
+            let animation =
+                Animation::from_spec(AnimationSpec::new(remaining).ease(lyric_stack_easing()))
+                    .with_property(AnimationProperty::translation_opacity(
+                        point(px(0.0), px(initial_offset)),
+                        point(px(0.0), px(0.0)),
+                        1.0,
+                        1.0,
+                    ));
             stack
                 .with_animation(
                     ElementId::NamedInteger(
@@ -2734,6 +2751,27 @@ mod tests {
         }
         assert_eq!(motion.scroll_px(now), prefix[1]);
         assert_eq!(motion.scroll_px(now + motion.duration()), prefix[2]);
+    }
+
+    #[test]
+    fn late_paint_animates_only_the_remaining_scroll_motion() {
+        let now = Instant::now();
+        let motion = LyricPlaybackStackHandoff {
+            from_scroll_px: 0.0,
+            to_scroll_px: 100.0,
+            first_index: 0,
+            last_index: 3,
+            started_at: now,
+            duration: Duration::from_millis(560),
+        };
+        let late = now + Duration::from_millis(280);
+        let (remaining, offset) = motion.remaining_motion(late);
+        assert!(remaining > Duration::ZERO && remaining < motion.duration());
+        assert!((offset - (motion.to_scroll_px - motion.scroll_px(late))).abs() < 0.001);
+        assert!(offset > 0.0 && offset < motion.to_scroll_px);
+        let (remaining, offset) = motion.remaining_motion(now + motion.duration());
+        assert_eq!(remaining, Duration::ZERO);
+        assert!(offset.abs() < 0.001);
     }
 
     #[test]
