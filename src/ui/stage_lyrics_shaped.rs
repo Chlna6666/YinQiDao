@@ -7,9 +7,9 @@
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 
 use gpui::{
-    App, AvailableSpace, Bounds, Element, ElementId, FontId, GlobalElementId, GlyphId, Hsla,
-    IntoElement, LayoutId, Pixels, SharedString, Style, TextRun, Window, div, point, prelude::*,
-    px, size,
+    App, AvailableSpace, Bounds, Element, ElementId, FontId, GlobalElementId, GlyphTransform,
+    IntoElement, LayoutId, Pixels, Radians, ShapedGlyph, ShapedGlyphPaint, SharedString, Style,
+    TextRun, Window, div, point, prelude::*, px, size,
 };
 
 use super::{
@@ -52,16 +52,14 @@ pub(super) enum LyricProgress {
     At(u64),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct GlyphRecord {
     font_id: FontId,
-    glyph_id: GlyphId,
+    shaped: ShapedGlyph,
     byte_index: usize,
     x: f32,
     y: f32,
     advance: f32,
-    font_size: f32,
-    is_cjk: bool,
     line_index: usize,
 }
 
@@ -245,6 +243,8 @@ impl Element for ShapedLyricElement {
         let layout = &paint.shaped;
         let origin = bounds.origin;
         let baseline_offset = ((layout.line_height - layout.ascent) / 2.0).max(0.0) + layout.ascent;
+        let mut main_glyphs = Vec::with_capacity(layout.glyphs.len());
+        let mut glow_glyphs = Vec::new();
         for (glyph_index, glyph) in layout.glyphs.iter().enumerate() {
             let glyph_word = paint
                 .glyph_words
@@ -261,31 +261,44 @@ impl Element for ShapedLyricElement {
             );
             let alpha = self.style.inactive_alpha
                 + (self.style.active_alpha - self.style.inactive_alpha) * highlight;
-            let color: Hsla = dark::white(alpha);
-            let x = glyph.x - glyph.advance * (scale - 1.0) * 0.5;
-            let baseline = px(glyph.y + baseline_offset - lift);
-            let font_size = px(glyph.font_size * scale);
+            let baseline = origin
+                + point(
+                    px(glyph.x + f32::from(glyph.shaped.render_offset.x)),
+                    px(glyph.y + baseline_offset + f32::from(glyph.shaped.render_offset.y)),
+                );
+            let pivot = point(px(0.0), px(-f32::from(glyph.shaped.font_size) * 0.35));
+            let mut entry =
+                ShapedGlyphPaint::new(glyph.font_id, &glyph.shaped, baseline, dark::white(alpha));
+            if scale != 1.0 || lift != 0.0 {
+                entry = entry.transform(GlyphTransform {
+                    pivot,
+                    translation: point(px(0.0), px(-lift)),
+                    scale,
+                    rotation: Radians(0.0),
+                });
+            }
             if glow > 0.01 && self.animate {
-                let glow_color: Hsla = dark::white((glow * 0.16).clamp(0.0, 0.28));
+                let glow_color = dark::white(1.0);
                 for (dx, dy) in [(-1.1, 0.0), (1.1, 0.0), (0.0, -1.1), (0.0, 1.1)] {
-                    let _ = window.paint_glyph(
-                        origin + point(px(x + dx), baseline + px(dy)),
-                        glyph.font_id,
-                        glyph.glyph_id,
-                        font_size,
-                        glow_color,
-                        glyph.is_cjk,
+                    glow_glyphs.push(
+                        ShapedGlyphPaint::new(glyph.font_id, &glyph.shaped, baseline, glow_color)
+                            .opacity((glow * 0.16).clamp(0.0, 0.28))
+                            .transform(GlyphTransform {
+                                pivot,
+                                translation: point(px(dx), px(-lift + dy)),
+                                scale,
+                                rotation: Radians(0.0),
+                            }),
                     );
                 }
             }
-            let _ = window.paint_glyph(
-                origin + point(px(x), baseline),
-                glyph.font_id,
-                glyph.glyph_id,
-                font_size,
-                color,
-                glyph.is_cjk,
-            );
+            main_glyphs.push(entry);
+        }
+        if !glow_glyphs.is_empty() {
+            let _ = window.paint_shaped_glyphs(&glow_glyphs);
+        }
+        if !main_glyphs.is_empty() {
+            let _ = window.paint_shaped_glyphs(&main_glyphs);
         }
     }
 }
@@ -391,13 +404,11 @@ fn shape_layout(
                 previous_x = f32::from(glyph.position.x);
                 glyphs.push(GlyphRecord {
                     font_id: run.font_id,
-                    glyph_id: glyph.id,
+                    shaped: glyph.clone(),
                     byte_index: byte_offset + glyph.index,
                     x,
                     y: (line_offset + wrap_line) as f32 * f32::from(line_height),
                     advance: advance.max(0.0),
-                    font_size: f32::from(glyph.font_size),
-                    is_cjk: glyph.is_cjk,
                     line_index: line_offset + wrap_line,
                 });
             }
@@ -409,7 +420,7 @@ fn shape_layout(
     for index in 0..glyphs.len() {
         let current_x = glyphs[index].x;
         let current_line = glyphs[index].line_index;
-        let fallback = (glyphs[index].font_size * 0.5).max(1.0);
+        let fallback = (f32::from(glyphs[index].shaped.font_size) * 0.5).max(1.0);
         let advance = glyphs
             .get(index + 1)
             .filter(|next| next.line_index == current_line)
@@ -649,6 +660,7 @@ fn quantize(value: Pixels) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::GlyphId;
 
     fn word(start: usize, end: usize) -> WordGeometry {
         WordGeometry {
@@ -665,13 +677,19 @@ mod tests {
     fn glyph(byte: usize, x: f32, advance: f32) -> GlyphRecord {
         GlyphRecord {
             font_id: FontId(0),
-            glyph_id: GlyphId::from_native(0),
+            shaped: ShapedGlyph {
+                id: GlyphId::from_native(0),
+                position: point(px(x), px(0.0)),
+                render_offset: point(px(0.0), px(0.0)),
+                font_size: px(28.0),
+                index: byte,
+                is_emoji: false,
+                is_cjk: false,
+            },
             byte_index: byte,
             x,
             y: 0.0,
             advance,
-            font_size: 28.0,
-            is_cjk: false,
             line_index: 0,
         }
     }
