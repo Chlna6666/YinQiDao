@@ -4,6 +4,8 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -28,6 +30,9 @@ use super::{
 };
 
 const AV3A_PCM_FRAMES_PER_CHUNK: usize = 1024;
+/// Keep decoder diagnostics useful without letting an error storm grow the
+/// shared stderr buffer without bound.
+const AV3A_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Error)]
 pub enum DecodeError {
@@ -82,6 +87,10 @@ struct Av3aProcessBackend {
     channels: u16,
     child: Child,
     stdout: ChildStdout,
+    /// Filled by a dedicated drain thread so a verbose child can never block
+    /// on a full stderr pipe while the parent is waiting on stdout.
+    stderr: Arc<Mutex<String>>,
+    stderr_reader: Option<JoinHandle<()>>,
     pending_bytes: Vec<u8>,
     eof: bool,
 }
@@ -94,7 +103,7 @@ impl Av3aProcessBackend {
         channels: u16,
         position: Duration,
     ) -> Result<Self, DecodeError> {
-        let (child, stdout) =
+        let (child, stdout, stderr, stderr_reader) =
             spawn_av3a_process(&executable, path, position).map_err(|source| {
                 DecodeError::Open {
                     path: path.to_path_buf(),
@@ -108,6 +117,8 @@ impl Av3aProcessBackend {
             channels: channels.max(1),
             child,
             stdout,
+            stderr,
+            stderr_reader: Some(stderr_reader),
             pending_bytes: Vec::with_capacity(
                 AV3A_PCM_FRAMES_PER_CHUNK
                     .saturating_mul(usize::from(channels.max(1)))
@@ -118,9 +129,8 @@ impl Av3aProcessBackend {
     }
 
     fn restart(&mut self, position: Duration) -> Result<(), DecodeError> {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let (child, stdout) =
+        self.stop_child();
+        let (child, stdout, stderr, stderr_reader) =
             spawn_av3a_process(&self.executable, &self.path, position).map_err(|error| {
                 DecodeError::Seek {
                     path: self.path.clone(),
@@ -129,9 +139,19 @@ impl Av3aProcessBackend {
             })?;
         self.child = child;
         self.stdout = stdout;
+        self.stderr = stderr;
+        self.stderr_reader = Some(stderr_reader);
         self.pending_bytes.clear();
         self.eof = false;
         Ok(())
+    }
+
+    fn stop_child(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
     }
 
     fn next_chunk_into(&mut self, samples: &mut Vec<f32>) -> Result<bool, DecodeError> {
@@ -159,11 +179,15 @@ impl Av3aProcessBackend {
                     reason: format!("等待 AV3A 解码进程失败: {error}"),
                 })?;
                 if !status.success() {
-                    let mut stderr = String::new();
-                    if let Some(mut stream) = self.child.stderr.take() {
-                        let _ = stream.read_to_string(&mut stderr);
+                    if let Some(reader) = self.stderr_reader.take() {
+                        let _ = reader.join();
                     }
-                    let detail = stderr.trim();
+                    let stderr = self
+                        .stderr
+                        .lock()
+                        .map(|stderr| stderr.trim().to_owned())
+                        .unwrap_or_default();
+                    let detail = stderr.as_str();
                     return Err(DecodeError::Decode {
                         path: self.path.clone(),
                         reason: if detail.is_empty() {
@@ -202,8 +226,7 @@ impl Av3aProcessBackend {
 
 impl Drop for Av3aProcessBackend {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop_child();
     }
 }
 
@@ -688,11 +711,12 @@ fn resolve_av3a_decoder() -> Option<OsString> {
     Some(OsString::from("ffmpeg"))
 }
 
+#[allow(clippy::type_complexity)]
 fn spawn_av3a_process(
     executable: &OsString,
     path: &Path,
     position: Duration,
-) -> io::Result<(Child, ChildStdout)> {
+) -> io::Result<(Child, ChildStdout, Arc<Mutex<String>>, JoinHandle<()>)> {
     let mut command = Command::new(executable);
     command
         .arg("-hide_banner")
@@ -722,11 +746,41 @@ fn spawn_av3a_process(
         .stderr(Stdio::piped());
 
     let mut child = command.spawn()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("AV3A decoder stdout pipe unavailable"))?;
-    Ok((child, stdout))
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("AV3A decoder stdout pipe unavailable"));
+    };
+    let Some(mut stderr_pipe) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("AV3A decoder stderr pipe unavailable"));
+    };
+    let stderr = Arc::new(Mutex::new(String::new()));
+    let stderr_target = stderr.clone();
+    let stderr_reader = thread::Builder::new()
+        .name("yinqidao-av3a-stderr".into())
+        .spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            loop {
+                match stderr_pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let Ok(mut captured) = stderr_target.lock() else {
+                            break;
+                        };
+                        let remaining = AV3A_STDERR_CAPTURE_BYTES.saturating_sub(captured.len());
+                        if remaining > 0 {
+                            captured
+                                .push_str(&String::from_utf8_lossy(&chunk[..read.min(remaining)]));
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        })?;
+    Ok((child, stdout, stderr, stderr_reader))
 }
 
 #[cfg(test)]
@@ -757,8 +811,15 @@ fn decoded_to_f32_into(
     let channels = spec.channels().count() as u16;
     let sample_rate = spec.rate();
     let spatial_layout_hint = symphonia_spatial_layout_hint(Some(spec.channels()));
-    samples.clear();
-    samples.resize(decoded.samples_interleaved(), 0.0);
+    let sample_count = decoded.samples_interleaved();
+    if samples.len() < sample_count {
+        // Grow with initialization only when the reusable buffer is smaller
+        // than this packet; equal/shrinking packets avoid zeroing the tail
+        // that the interleaved copy immediately overwrites.
+        samples.resize(sample_count, 0.0);
+    } else {
+        samples.truncate(sample_count);
+    }
     decoded.copy_to_slice_interleaved(samples);
     (sample_rate, channels, spatial_layout_hint)
 }
