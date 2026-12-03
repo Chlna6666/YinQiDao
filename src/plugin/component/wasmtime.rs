@@ -148,6 +148,60 @@ impl wit_host::Host for PluginStoreData {
             .map_err(|error| error.to_string()))
     }
 
+    async fn cache_get(
+        &mut self,
+        scope: wit_host::SecretScope,
+        key: String,
+    ) -> wasmtime::Result<Result<Option<Vec<u8>>, String>> {
+        Ok(self
+            .host
+            .services()
+            .cache_get(
+                self.host.plugin_id(),
+                &scope.provider_id,
+                scope.account_id.as_deref(),
+                &key,
+            )
+            .map_err(|error| error.to_string()))
+    }
+
+    async fn cache_set(
+        &mut self,
+        scope: wit_host::SecretScope,
+        key: String,
+        value: Vec<u8>,
+    ) -> wasmtime::Result<Result<bool, String>> {
+        Ok(self
+            .host
+            .services()
+            .cache_set(
+                self.host.plugin_id(),
+                &scope.provider_id,
+                scope.account_id.as_deref(),
+                &key,
+                &value,
+            )
+            .map(|()| true)
+            .map_err(|error| error.to_string()))
+    }
+
+    async fn cache_delete(
+        &mut self,
+        scope: wit_host::SecretScope,
+        key: String,
+    ) -> wasmtime::Result<Result<bool, String>> {
+        Ok(self
+            .host
+            .services()
+            .cache_delete(
+                self.host.plugin_id(),
+                &scope.provider_id,
+                scope.account_id.as_deref(),
+                &key,
+            )
+            .map_err(|error| error.to_string()))
+    }
+
     async fn now_ms(&mut self) -> wasmtime::Result<u64> {
         Ok(self.host.services().now_ms())
     }

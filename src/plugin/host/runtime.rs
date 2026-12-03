@@ -8,6 +8,7 @@ use std::{
 use anyhow::{Result, anyhow, bail};
 
 use crate::{
+    plugin::host::cache::PluginDataCache,
     plugin_host::PluginCatalog,
     plugin_http::{PluginHttpExecutor, PluginHttpRequest, PluginHttpResponse},
     plugin_permissions::PluginPermissionState,
@@ -218,6 +219,7 @@ pub struct PluginHostServices {
     permissions: Arc<RwLock<PluginPermissionState>>,
     http: PluginHttpExecutor,
     secrets: Arc<dyn PluginSecretStore>,
+    cache: Arc<PluginDataCache>,
     health: Arc<Mutex<RuntimeHealthState>>,
 }
 
@@ -227,6 +229,7 @@ impl PluginHostServices {
         permissions: Arc<RwLock<PluginPermissionState>>,
         http: PluginHttpExecutor,
         secrets: Arc<dyn PluginSecretStore>,
+        cache: Arc<PluginDataCache>,
         limits: PluginRuntimeLimits,
     ) -> Self {
         Self {
@@ -234,6 +237,7 @@ impl PluginHostServices {
             permissions,
             http,
             secrets,
+            cache,
             health: Arc::new(Mutex::new(RuntimeHealthState::new(limits))),
         }
     }
@@ -504,6 +508,38 @@ impl PluginHostServices {
         self.secrets.delete(&slot)
     }
 
+    pub fn cache_get(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        account_id: Option<&str>,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        self.cache.get(plugin_id, provider_id, account_id, key)
+    }
+
+    pub fn cache_set(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        account_id: Option<&str>,
+        key: &str,
+        value: &[u8],
+    ) -> Result<()> {
+        self.cache
+            .set(plugin_id, provider_id, account_id, key, value)
+    }
+
+    pub fn cache_delete(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        account_id: Option<&str>,
+        key: &str,
+    ) -> Result<bool> {
+        self.cache.delete(plugin_id, provider_id, account_id, key)
+    }
+
     /// Host cleanup is allowed after the package disappeared from the live catalog. This function is
     /// not exposed to the guest; package management owns the plugin id passed here.
     pub fn revoke_all_plugin_secrets(&self, plugin_id: &str) -> Result<usize> {
@@ -642,6 +678,7 @@ pub fn initialize(
     catalog: PluginCatalog,
     permissions: Arc<RwLock<PluginPermissionState>>,
     secrets: Arc<dyn PluginSecretStore>,
+    cache: Arc<PluginDataCache>,
 ) -> Arc<PluginHostServices> {
     PLUGIN_RUNTIME
         .get_or_init(|| {
@@ -650,6 +687,7 @@ pub fn initialize(
                 permissions,
                 PluginHttpExecutor::default(),
                 secrets,
+                cache,
                 PluginRuntimeLimits::default(),
             ))
         })

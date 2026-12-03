@@ -1391,6 +1391,9 @@ mod tests {
                 permissions,
                 PluginHttpExecutor::default(),
                 secrets,
+                Arc::new(crate::plugin::host::cache::PluginDataCache::new(
+                    root.join("cache").join("plugins"),
+                )),
                 PluginRuntimeLimits::default(),
             ));
             let policy = PluginEnginePolicy::default();

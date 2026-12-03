@@ -109,6 +109,7 @@ pub(crate) fn initialize(base_dir: &Path) -> Result<()> {
     let secret_store = host::secrets::initialize(std::sync::Arc::new(
         host::secrets::ProtectedFileSecretStore::new(base_dir.join("plugin-secrets.dat"))?,
     ));
+    let plugin_data_cache = host::cache::initialize(base_dir.join("cache").join("plugins"));
     let secret_backend = host::secrets::PluginSecretStore::backend_name(secret_store.as_ref());
     let secret_protection = host::secrets::PluginSecretStore::protection(secret_store.as_ref());
     let sessions = host::sessions::initialize(&plugin_host, secret_protection);
@@ -135,6 +136,7 @@ pub(crate) fn initialize(base_dir: &Path) -> Result<()> {
             catalog.clone(),
             permissions.clone(),
             secret_store.clone(),
+            plugin_data_cache,
         )),
         _ => None,
     };
