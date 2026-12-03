@@ -6112,6 +6112,7 @@ impl MusicApp {
             return;
         }
         self.artwork_loader_active = true;
+        let batch_ids: Vec<TrackId> = batch.iter().map(|track| track.id).collect();
         let task = Tokio::spawn_result(cx, async move {
             tokio::task::spawn_blocking(move || {
                 let results: Vec<_> = batch
@@ -6139,16 +6140,34 @@ impl MusicApp {
             .map_err(|e| anyhow::anyhow!("{e}"))
         });
         cx.spawn(async move |this, cx| -> Result<()> {
-            let (loaded, missing) = task.await?;
+            let result = task.await;
             this.update(cx, |this, cx| {
-                for id in &missing {
-                    this.artwork_loading.remove(id);
-                    this.artwork_missing.insert(*id);
-                    this.artwork_ready.insert(*id);
-                }
-                for (id, art) in loaded {
-                    this.artwork_loading.remove(&id);
-                    this.set_artwork_parts(id, art.png, Some(art.blurred_png), Some(art.palette));
+                match result {
+                    Ok((loaded, missing)) => {
+                        for id in &missing {
+                            this.artwork_loading.remove(id);
+                            this.artwork_missing.insert(*id);
+                            this.artwork_ready.insert(*id);
+                        }
+                        for (id, art) in loaded {
+                            this.artwork_loading.remove(&id);
+                            this.set_artwork_parts(
+                                id,
+                                art.png,
+                                Some(art.blurred_png),
+                                Some(art.palette),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        // A decode/JoinError must not leave the session-wide
+                        // in-flight flag stuck. Release the whole batch so a
+                        // later render or maintenance tick can retry it.
+                        tracing::warn!(error = %error, "封面批量加载任务异常，释放本批占位");
+                        for id in &batch_ids {
+                            this.artwork_loading.remove(id);
+                        }
+                    }
                 }
                 this.artwork_loader_active = false;
                 // 队列仍有需求就继续下一批；无需求且整库已处理则在此停住。

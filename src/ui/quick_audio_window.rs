@@ -5,9 +5,9 @@
 use super::{settings, shell::MusicApp, theme};
 use anyhow::Result;
 use gpui::{
-    AppContext, Bounds, Context, Entity, Global, IntoElement, Render, Subscription, WeakEntity,
-    Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions, div, prelude::*, px,
-    size,
+    AnyWindowHandle, AppContext, Bounds, Context, Entity, Global, IntoElement, Render,
+    Subscription, WeakEntity, Window, WindowBounds, WindowControlArea, WindowHandle, WindowOptions,
+    div, prelude::*, px, size,
 };
 
 #[derive(Default)]
@@ -61,8 +61,8 @@ pub(super) fn open(parent: Entity<MusicApp>, cx: &mut Context<MusicApp>) -> Resu
         options.window_decorations = Some(gpui::WindowDecorations::Client);
         options.titlebar = None;
     }
-    let window = cx.open_window(options, move |_, cx| {
-        cx.new(|cx| QuickAudioView::new(parent, cx))
+    let window = cx.open_window(options, move |window, cx| {
+        cx.new(|cx| QuickAudioView::new(parent, window, cx))
     })?;
     cx.update_global(|state: &mut QuickAudioWindowState, _| {
         state.window = Some(window);
@@ -77,14 +77,22 @@ struct QuickAudioView {
 }
 
 impl QuickAudioView {
-    fn new(parent: Entity<MusicApp>, cx: &mut Context<Self>) -> Self {
+    fn new(parent: Entity<MusicApp>, window: &Window, cx: &mut Context<Self>) -> Self {
         let parent_observer = cx.observe(&parent, |_this, _parent, cx| {
             cx.notify();
         });
-        let release_subscription = cx.on_release(|_, cx| {
+        let release_subscription = cx.on_release_in(window, move |_, window, cx| {
             if cx.has_global::<QuickAudioWindowState>() {
+                let released = window.window_handle();
                 cx.update_global(|state: &mut QuickAudioWindowState, _| {
-                    state.window = None;
+                    // A newer quick-audio window may already be tracked; its
+                    // release must not clear the newer handle.
+                    if state
+                        .window
+                        .is_some_and(|tracked| AnyWindowHandle::from(tracked) == released)
+                    {
+                        state.window = None;
+                    }
                 });
             }
         });
