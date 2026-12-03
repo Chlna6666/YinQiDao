@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     f32::consts::FRAC_PI_2,
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -49,6 +50,10 @@ const PCM_RING_BUFFER_MS: usize = 500;
 const PCM_PRODUCER_BATCH_SAMPLES: usize = 1024;
 /// A fixed-size callback-local scratch, never heap allocate on the audio thread.
 const PCM_CALLBACK_BLOCK_FRAMES: usize = 256;
+/// Keep at least one worker decode chunk plus one device period queued when a
+/// crossfade hands off. The previous 20 ms window could consume the tail before
+/// the next AVS3/spatial block finished decoding.
+const CROSSFADE_HANDOFF_PREROLL_MS: u64 = 40;
 /// Callback-to-bridge diagnostic queue. The realtime callback only performs a
 /// bounded try-push of a Copy event; the bridge owns formatting and logging.
 const UNDERRUN_EVENT_CAPACITY: usize = 64;
@@ -158,6 +163,7 @@ struct PreloadedChunk {
 
 struct PreloadedTrack {
     track_id: TrackId,
+    path: PathBuf,
     decoder: DecoderStream,
     first_chunk: Option<PreloadedChunk>,
     smart_cue: SmartCue,
@@ -245,11 +251,11 @@ impl PreloadCoordinator {
         }
     }
 
-    fn take(&self, track_id: TrackId) -> Option<PreloadedTrack> {
+    fn take(&self, track_id: TrackId, path: &std::path::Path) -> Option<PreloadedTrack> {
         let mut ready = self.ready.lock().ok()?;
         if ready
             .as_ref()
-            .is_some_and(|ready| ready.track_id == track_id)
+            .is_some_and(|ready| ready.track_id == track_id && ready.path == path)
         {
             ready.take()
         } else {
@@ -351,6 +357,7 @@ impl PreloadCoordinator {
             {
                 *ready = Some(PreloadedTrack {
                     track_id: request.track.id,
+                    path: request.track.path.clone(),
                     decoder,
                     first_chunk,
                     smart_cue,
@@ -1582,7 +1589,7 @@ impl AudioWorker {
         self.emit(PlayerEvent::PositionChanged(Duration::ZERO));
         self.emit(PlayerEvent::StateChanged(self.state));
 
-        let prepared = self.preloader.take(track_id);
+        let prepared = self.preloader.take(track_id, &track.path);
         let opened = if let Some(preloaded) = prepared {
             if preloaded.smart_cue.position.is_zero() {
                 self.prefetched_chunk = preloaded.first_chunk;
@@ -1747,7 +1754,9 @@ impl AudioWorker {
             && self.crossfade.is_some()
             && self.state == PlaybackState::Playing
         {
-            let preroll_frames = (u64::from(self.output_rate.max(1)) * 20 / 1_000).max(1) as usize;
+            let preroll_frames = (u64::from(self.output_rate.max(1)) * CROSSFADE_HANDOFF_PREROLL_MS
+                / 1_000)
+                .max(1) as usize;
             let target_samples = frames_after_boundary
                 .saturating_add(preroll_frames)
                 .saturating_mul(2);
@@ -1854,15 +1863,15 @@ impl AudioWorker {
             return Ok(());
         }
 
-        let Some(preloaded) = self.preloader.take(next_track_id) else {
-            return Ok(());
-        };
         let next_track = self
             .tracks
             .read()
             .ok()
             .and_then(|tracks| tracks.get(&next_track_id).cloned());
         let Some(next_track) = next_track else {
+            return Ok(());
+        };
+        let Some(preloaded) = self.preloader.take(next_track_id, &next_track.path) else {
             return Ok(());
         };
         let cue_ms = preloaded.smart_cue.position.as_millis() as u64;
@@ -2049,7 +2058,6 @@ impl AudioWorker {
         if self.command_queue.is_closed() {
             return;
         }
-        self.emit(PlayerEvent::TrackEnded);
         match self.repeat {
             RepeatMode::One => {
                 if let Some(track_id) = self.current_track {
@@ -2070,6 +2078,10 @@ impl AudioWorker {
                 }
             }
         }
+        // Publish after the automatic advance. The UI receives this event with
+        // an engine snapshot that already names the next track, so it can align
+        // queue state without sending a second PlayTrack that flushes the tail.
+        self.emit(PlayerEvent::TrackEnded);
     }
 
     fn next_track(&mut self) {

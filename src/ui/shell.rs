@@ -494,6 +494,23 @@ fn next_queue_index(current: Option<usize>, len: usize, repeat: RepeatMode) -> O
     }
 }
 
+/// Local natural-end target that the engine can auto-open itself. Remote ids and
+/// shuffle are excluded because those still require the UI materializer.
+fn natural_end_local_target(
+    queue: &[TrackId],
+    current: Option<TrackId>,
+    repeat: RepeatMode,
+    shuffle: bool,
+) -> Option<TrackId> {
+    if shuffle || queue.is_empty() {
+        return None;
+    }
+    let current = current.and_then(|id| queue.iter().position(|candidate| *candidate == id));
+    next_queue_index(current, queue.len(), repeat)
+        .and_then(|index| queue.get(index).copied())
+        .filter(|id| *id >= 0)
+}
+
 fn previous_queue_index(current: Option<usize>, len: usize, repeat: RepeatMode) -> Option<usize> {
     if len == 0 {
         return None;
@@ -2815,6 +2832,44 @@ impl MusicApp {
                     self.play_online_remote_track(route, track, cx);
                     return;
                 }
+            }
+        }
+
+        // Non-crossfade natural end is already advanced inside the engine. If
+        // the live snapshot names the same next track, only align UI state;
+        // sending PlayTrack here would flush the incoming ring and discard the
+        // tail that the engine deliberately preserved.
+        if let Some(engine) = self.engine.as_ref()
+            && let Some(target_id) = natural_end_local_target(
+                &self.config.queue,
+                self.config.current_track,
+                self.config.repeat,
+                self.config.shuffle,
+            )
+        {
+            let live = engine.snapshot();
+            if live
+                .current_track
+                .as_ref()
+                .is_some_and(|track| track.id == target_id)
+                && matches!(
+                    live.state,
+                    PlaybackState::Loading
+                        | PlaybackState::Playing
+                        | PlaybackState::Paused
+                        | PlaybackState::Buffering
+                )
+            {
+                engine.sync_snapshot(&mut self.snapshot);
+                self.config.current_track = Some(target_id);
+                self.position_ms = self.snapshot.position_ms;
+                self.pending_track_ack_id = None;
+                if let Some(track) = self.snapshot.current_track.clone() {
+                    self.record_recent_play(&track);
+                }
+                self.bump_ui_content_revision();
+                self.notify_current_content_surface(cx);
+                return;
             }
         }
 
@@ -8609,6 +8664,31 @@ mod transport_queue_tests {
         assert_eq!(next_queue_index(Some(1), 3, RepeatMode::Off), Some(2));
         assert_eq!(next_queue_index(None, 3, RepeatMode::Off), Some(0));
         assert_eq!(next_queue_index(None, 0, RepeatMode::All), None);
+    }
+
+    #[test]
+    fn natural_end_target_ignores_shuffle_and_remote_ids() {
+        let queue = [10, 11, 12];
+        assert_eq!(
+            natural_end_local_target(&queue, Some(10), RepeatMode::Off, false),
+            Some(11)
+        );
+        assert_eq!(
+            natural_end_local_target(&queue, Some(12), RepeatMode::All, false),
+            Some(10)
+        );
+        assert_eq!(
+            natural_end_local_target(&queue, Some(10), RepeatMode::One, false),
+            Some(10)
+        );
+        assert_eq!(
+            natural_end_local_target(&queue, Some(10), RepeatMode::All, true),
+            None
+        );
+        assert_eq!(
+            natural_end_local_target(&[-1, -2], Some(-1), RepeatMode::All, false),
+            None
+        );
     }
 
     #[test]

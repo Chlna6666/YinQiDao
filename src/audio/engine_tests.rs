@@ -567,6 +567,7 @@ fn crossfade_completion_emits_transition_with_handoff_progress() {
     let mut crossfade = CrossfadeState::new(
         PreloadedTrack {
             track_id: 2,
+            path: path.clone(),
             decoder,
             first_chunk: None,
             smart_cue: SmartCue::default(),
