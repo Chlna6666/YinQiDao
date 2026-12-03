@@ -80,6 +80,16 @@ impl Track {
         self
     }
 
+    /// Clone only immutable metadata, deliberately dropping any playback
+    /// backing/lease. UI caches use this so displaying a remote track cannot
+    /// pin a progressive session or finalized cache bucket indefinitely.
+    pub(crate) fn without_playback_backing(&self) -> Self {
+        Self {
+            data: self.data.clone(),
+            playback_backing: None,
+        }
+    }
+
     #[inline]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.data, &other.data)
@@ -439,6 +449,28 @@ mod tests {
         drop(backed);
         assert_eq!(drops.load(Ordering::Acquire), 0);
         drop(cloned);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn metadata_clone_drops_playback_backing() {
+        #[derive(Debug)]
+        struct DropProbe(Arc<AtomicUsize>);
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let backed = track().with_playback_backing(DropProbe(drops.clone()));
+        let metadata = backed.without_playback_backing();
+        assert!(!metadata.has_playback_backing());
+        assert_eq!(metadata.id, backed.id);
+        drop(backed);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+        drop(metadata);
         assert_eq!(drops.load(Ordering::Acquire), 1);
     }
 

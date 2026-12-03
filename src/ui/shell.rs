@@ -3795,7 +3795,12 @@ impl MusicApp {
             return false;
         }
 
-        self.online_track_cache.insert(track_id, track.clone());
+        // Playback already handed a backed clone to the engine/transient
+        // control plane. Keep only metadata here; otherwise recent/queue UI
+        // entries pin every progressive session and cache lease for the
+        // process lifetime.
+        self.online_track_cache
+            .insert(track_id, track.without_playback_backing());
         if let Some((generation, position_ms)) = self.pending_quality_resume.take()
             && generation == self.online_play_request_generation
         {
