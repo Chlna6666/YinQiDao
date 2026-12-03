@@ -3,6 +3,8 @@ struct EffectUniforms {
     params: mat4x4<f32>,
     bounds: vec4<f32>,
     viewport_time: vec4<f32>,
+    // (diffusion radius px, reserved x3). Host material params occupy 272 bytes.
+    fluid: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> effect: EffectUniforms;
 
@@ -109,16 +111,19 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
     // drives this window at 120/240 Hz. Wrapping bounds long-running f32 phase precision.
     let time = fract(raw_time / 21600.0) * 21600.0;
     let dim = input.params3.w;
+    // The settings radius drives low-frequency diffusion: larger values enlarge
+    // the FBM cells, reduce warp contrast and blend toward the broad palette axis.
+    let softness = clamp(max(effect.fluid.x, 0.0) / 48.0, 0.0, 1.0);
+    let broad = mix(dominant, secondary, 0.5);
 
-    // Stage prewarm and drawer motion only need the final color field to be visually coherent.
-    // Keep using this exact shader/pipeline so backend compilation is warmed, but avoid the expensive
-    // procedural FBM field until the stage is fully settled. This makes drawer frames bandwidth/
-    // composition bound instead of spending dozens of hash operations per pixel.
+    // Stage prewarm and static mode use a stable two-color field.
     if motion < 0.5 {
         let axis = clamp(input.uv.x * 0.68 + (1.0 - input.uv.y) * 0.32, 0.0, 1.0);
-        var color = mix(dominant, secondary, smoothstep(0.06, 0.94, axis));
+        let soft_axis = mix(axis, 0.5, softness * 0.35);
+        var color = mix(dominant, secondary, smoothstep(0.06, 0.94, soft_axis));
         let halo = 1.0 - smoothstep(0.08, 0.74, distance(input.uv, vec2<f32>(0.43, 0.42)));
         color = mix(color, tertiary, halo * 0.20);
+        color = mix(color, broad, softness * 0.16);
         let centered = (input.uv - vec2<f32>(0.5)) * vec2<f32>(0.86, 1.06);
         let vignette = smoothstep(0.27, 0.77, length(centered));
         let dark_mix = clamp(dim * 0.46 + vignette * 0.18, 0.08, 0.46);
@@ -128,6 +133,7 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
 
     let aspect = input.bounds_size.x / max(input.bounds_size.y, 1.0);
     var p = (input.uv - vec2<f32>(0.5)) * vec2<f32>(aspect, 1.0) * 2.35;
+    p *= mix(1.0, 0.70, softness);
 
     let t = time * 0.42 * motion;
     p = rotate2(p, (sin(time * 0.16 + seed * 6.28318) * 0.24) * motion);
@@ -137,7 +143,7 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
         fbm(p * 1.03 + drift, seed + 0.11),
         fbm(p * 1.03 - drift * 0.81 + vec2<f32>(5.2, 1.3), seed + 0.37),
     ) - vec2<f32>(0.5);
-    let warped = p + q * 2.14;
+    let warped = p + q * 2.14 * mix(1.0, 0.58, softness);
     let flow = value_noise(
         warped * 0.82 + vec2<f32>(-t * 0.31, t * 0.27),
         seed + 0.71,
@@ -162,6 +168,7 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
     let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
     color = mix(vec3<f32>(luminance), color, 1.34);
     color *= 0.87 + (flow - 0.5) * 0.24;
+    color = mix(color, broad, softness * 0.22);
 
     let centered = (input.uv - vec2<f32>(0.5)) * vec2<f32>(0.86, 1.06);
     let vignette = smoothstep(0.27, 0.77, length(centered));

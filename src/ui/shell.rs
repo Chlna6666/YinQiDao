@@ -3459,6 +3459,24 @@ impl MusicApp {
         cx.notify();
     }
 
+    fn refresh_stage_visual_config(&mut self, cx: &mut Context<Self>) {
+        let Some(fluid) = self.fluid_background.clone() else {
+            return;
+        };
+        let track_id = self
+            .snapshot
+            .current_track
+            .as_ref()
+            .map_or(0, |track| track.id);
+        let palette = self.artwork_palettes.get(&track_id).cloned();
+        let stage_visible = self.stage_open || self.stage_progress > 0.001;
+        let dynamic = self.config.dynamic_blur;
+        let blur_radius = self.config.blur_radius;
+        fluid.update(cx, |view, cx| {
+            view.sync(track_id, palette, dynamic, blur_radius, stage_visible, cx);
+        });
+    }
+
     pub(crate) fn toggle_blur(&mut self, cx: &mut Context<Self>) {
         self.config.dynamic_blur = !self.config.dynamic_blur;
         if self.config.dynamic_blur
@@ -3468,6 +3486,7 @@ impl MusicApp {
             self.config.blur_radius = 16.0;
         }
         self.save_config();
+        self.refresh_stage_visual_config(cx);
         cx.notify();
     }
 
@@ -3481,6 +3500,7 @@ impl MusicApp {
             16.0
         };
         self.save_config();
+        self.refresh_stage_visual_config(cx);
         cx.notify();
     }
 
@@ -5660,7 +5680,9 @@ impl MusicApp {
             .as_ref()
             .map_or(0, |track| track.id);
         let palette = self.artwork_palettes.get(&track_id).cloned();
-        let stage_visible = self.stage_open && !self.stage_animating;
+        // Keep the ambient field alive for as long as the Stage occupies any
+        // visible progress, including drawer motion and a paused transport.
+        let stage_visible = self.stage_open || self.stage_progress > 0.001;
         let playing = self.snapshot.state == PlaybackState::Playing;
         fluid.update(cx, |view, cx| {
             view.sync(
@@ -5696,7 +5718,7 @@ impl MusicApp {
                 .as_ref()
                 .map_or(0, |track| track.id);
             let palette = self.artwork_palettes.get(&track_id).cloned();
-            let stage_visible = self.stage_open && !self.stage_animating;
+            let stage_visible = self.stage_open || self.stage_progress > 0.001;
             fluid.update(cx, |view, cx| {
                 view.sync(
                     track_id,
@@ -6709,10 +6731,9 @@ impl Render for MusicApp {
                 .as_ref()
                 .map_or(0, |track| track.id);
             let fluid_palette = self.artwork_palettes.get(&fluid_track_id).cloned();
-            // Do not run a full-screen shader RAF while the whole stage is itself moving. The
-            // retained drawer animation replays the already painted stage; fluid resumes once the
-            // drawer settles.
-            let fluid_active = self.stage_open && !self.stage_animating;
+            // Keep the ambient field alive whenever any Stage progress is
+            // visible. Transport state and drawer motion must not freeze it.
+            let fluid_active = self.stage_open || self.stage_progress > 0.001;
             let fluid_dynamic = self.config.dynamic_blur;
             fluid_background.update(cx, |view, cx| {
                 view.sync(

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use gpui::{Context, IntoElement, Render, Window, div, prelude::*, rgb};
+use gpui::{Context, IntoElement, Render, Timer, Window, div, prelude::*, rgb};
 
 use crate::artwork::ArtworkPalette;
 
@@ -61,6 +61,9 @@ pub(crate) struct AppleFluidView {
     playing: bool,
     animation_seconds: f32,
     running_since: Option<Instant>,
+    frame_interval: Duration,
+    minimized: bool,
+    timer_started: bool,
     effect_id: u64,
 }
 
@@ -90,6 +93,9 @@ impl AppleFluidView {
             playing: false,
             animation_seconds: 0.0,
             running_since: None,
+            frame_interval: Duration::from_micros(16_667),
+            minimized: false,
+            timer_started: false,
             effect_id: next_shader_effect_id(),
         }
     }
@@ -134,12 +140,35 @@ impl AppleFluidView {
         self.playing = playing;
         cx.notify();
     }
-}
 
-// The renderer extension is time-dependent, but that flag alone doesn't guarantee
-// a new present when the rest of the application is idle. Keep a bounded local
-// frame clock for the visible Stage whenever the dynamic design is selected.
-const FLUID_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+    fn start_clock(&mut self, interval: Duration, cx: &mut Context<Self>) {
+        if self.timer_started {
+            return;
+        }
+        self.timer_started = true;
+        let interval = interval.max(Duration::from_micros(1_000));
+        cx.spawn(async move |this, cx| {
+            loop {
+                Timer::after(interval).await;
+                let Ok(active) = this.update(cx, |this, cx| {
+                    let active = this.stage_visible && this.dynamic && !this.minimized;
+                    if active {
+                        cx.notify();
+                    } else {
+                        this.timer_started = false;
+                    }
+                    active
+                }) else {
+                    break;
+                };
+                if !active {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
 
 #[inline]
 fn fluid_should_animate(stage_visible: bool, dynamic: bool, minimized: bool) -> bool {
@@ -154,14 +183,21 @@ impl Render for AppleFluidView {
         // Mixing the two made a live background appear frozen until another
         // window event repainted the fluid snapshot.
         let now = Instant::now();
-        let running = fluid_should_animate(self.stage_visible, self.dynamic, window.is_minimized());
+        self.minimized = window.is_minimized();
+        let running = fluid_should_animate(self.stage_visible, self.dynamic, self.minimized);
+        if let Some(interval) = window
+            .refresh_interval(cx)
+            .filter(|interval| !interval.is_zero())
+        {
+            self.frame_interval = interval;
+        }
 
         if running {
             // The ambient field is intentionally independent of transport and
-            // audio analysis: a visible Stage keeps its random mesh moving even
-            // while paused. Invalidate only this retained surface; never poll
-            // or rebuild MusicApp at 60 Hz.
-            window.request_invalidation_at(now + FLUID_FRAME_INTERVAL, cx);
+            // audio analysis: a visible Stage keeps its random field moving even
+            // while paused. Drive the retained view at the display's own cadence,
+            // not a fixed 60 Hz poll.
+            self.start_clock(self.frame_interval, cx);
             if self.running_since.is_none() {
                 self.running_since = Some(now);
             }
@@ -172,7 +208,7 @@ impl Render for AppleFluidView {
         // The native GPUI renderer extension samples the presentation clock and
         // changes one 512-byte uniform block, without repainting the view tree.
         let effect = shader_effect_canvas(
-            ShaderKind::MeshGradient,
+            ShaderKind::Fluid,
             self.effect_id,
             apple_fluid_params(
                 self.track_id,
@@ -218,6 +254,7 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn fluid_clock_runs_without_transport_state() {
@@ -238,8 +275,6 @@ mod tests {
 
     #[test]
     fn fluid_clock_continues_across_focus_and_preserves_pause_phase() {
-        use std::time::Duration;
-
         let mut fluid = AppleFluidView::new();
         let started_at = Instant::now();
         fluid.animation_seconds = 12.0;
@@ -281,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn blur_radius_reaches_the_mesh_uniforms() {
+    fn blur_radius_reaches_the_fluid_uniforms() {
         let sharp = apple_fluid_params(7, None, 12.5, true, false, 4.0);
         let soft = apple_fluid_params(7, None, 12.5, true, false, 24.0);
         assert_ne!(sharp, soft);
