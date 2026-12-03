@@ -2332,19 +2332,19 @@ fn karaoke_words_overlay(
         .text_size(px(28.0))
         .font_weight(gpui::FontWeight::SEMIBOLD);
 
-    for (index, word) in line.words.iter().enumerate() {
+    for (index, source_word) in line.words.iter().enumerate() {
         let progress = match karaoke_state {
             KaraokeLineState::Static | KaraokeLineState::Past => 1.0,
             KaraokeLineState::Future => 0.0,
             KaraokeLineState::Active => match current_word {
                 Some(current) if index < current => 1.0,
-                Some(current) if index == current => word_reveal_progress(word, position_ms),
+                Some(current) if index == current => word_reveal_progress(source_word, position_ms),
                 _ => 0.0,
             },
         };
 
-        overlay = overlay.child(karaoke_word(
-            word,
+        let rendered = karaoke_word(
+            source_word,
             index,
             line.words.get(index + 1).map(|next| next.timestamp_ms),
             progress,
@@ -2353,10 +2353,38 @@ fn karaoke_words_overlay(
             index + 1 == line.words.len(),
             karaoke_epoch,
             animate,
-        ));
+        );
+        // Long notes scale their glyphs up to 6%. Reserve that room in flex
+        // layout before the note starts, otherwise the enlarged word paints
+        // over its neighbour or loses its top/bottom edge to the row capture.
+        let reserve = sustained_word_layout_reserve(source_word);
+        overlay = overlay.child(reserve_or_word(reserve, rendered));
     }
 
     overlay
+}
+
+fn reserve_or_word(reserve: f32, word: gpui::AnyElement) -> gpui::AnyElement {
+    if reserve <= 0.0 {
+        return word;
+    }
+    div()
+        .flex_none()
+        .mx(px(reserve))
+        .my(px(1.0))
+        .child(word)
+        .into_any_element()
+}
+
+fn sustained_word_layout_reserve(word: &StageLyricWord) -> f32 {
+    if !should_emphasize_sustained_word(word) {
+        return 0.0;
+    }
+    // The word root scales to at most 1.06 around its centre. Roughly 3% of
+    // its width is needed on each side; the character-count estimate is
+    // deliberately conservative for CJK and still small for Latin words.
+    let estimated_width = word.text.chars().count() as f32 * 18.0;
+    (estimated_width * 0.03).clamp(1.0, 6.0)
 }
 
 fn stage_primary_lyric(
@@ -3142,6 +3170,30 @@ mod tests {
 
         assert!(!should_emphasize_sustained_word(&short));
         assert!(should_emphasize_sustained_word(&long));
+    }
+
+    #[test]
+    fn long_note_layout_reserve_is_precomputed_and_bounded() {
+        let short = StageLyricWord {
+            timestamp_ms: 1_000,
+            duration_ms: Some(900),
+            byte_start: 0,
+            byte_end: 1,
+            text: SharedString::from("啊"),
+        };
+        let long = StageLyricWord {
+            duration_ms: Some(1_800),
+            ..short.clone()
+        };
+        let wide = StageLyricWord {
+            text: SharedString::from("持续很久的歌词需要预留空间"),
+            ..long.clone()
+        };
+
+        assert_eq!(sustained_word_layout_reserve(&short), 0.0);
+        assert!(sustained_word_layout_reserve(&long) > 0.0);
+        assert!(sustained_word_layout_reserve(&wide) > sustained_word_layout_reserve(&long));
+        assert!(sustained_word_layout_reserve(&wide) <= 6.0);
     }
 
     #[test]
