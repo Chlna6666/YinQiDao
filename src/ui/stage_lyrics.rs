@@ -342,8 +342,8 @@ impl StageKaraokeLineView {
             });
         let mut animated_delay: Option<Duration> = None;
         if let Some(active) = active_enhanced_word_index(&self.line, self.position_ms) {
-            // Drive both the newly expanding glyph and the previous glyph's
-            // post-highlight settle; no full-row polling while they hold.
+            // Drive the newly expanding glyph only. Completed long notes hold
+            // their peak and need no release frames before the line scrolls.
             for index in [Some(active), active.checked_sub(1), active.checked_sub(2)]
                 .into_iter()
                 .flatten()
@@ -358,12 +358,6 @@ impl StageKaraokeLineView {
                 let visual = bounded_sustained_word(word, next_start);
                 if let Some(delay) =
                     sustained_glyph_transition_frame_delay(word, &visual, self.position_ms)
-                {
-                    animated_delay =
-                        Some(animated_delay.map_or(delay, |current| current.min(delay)));
-                }
-                if let Some(delay) =
-                    sustained_release_frame_delay(word, next_start, self.position_ms)
                 {
                     animated_delay =
                         Some(animated_delay.map_or(delay, |current| current.min(delay)));
@@ -2022,7 +2016,7 @@ fn karaoke_sustained_glyphs(
     word: &StageLyricWord,
     progress: f32,
     is_last_word: bool,
-    release_factor: f32,
+    hold_factor: f32,
 ) -> gpui::AnyElement {
     let glyph_count = sustained_glyph_count(word.text.as_str());
     // Text geometry stays fixed: only compositor paint transforms change.
@@ -2059,7 +2053,7 @@ fn karaoke_sustained_glyphs(
             .whitespace_nowrap()
             .text_color(dark::white(brightness))
             .child(character)
-            .scale(1.0 + (peak_scale - 1.0) * focus * release_factor.clamp(0.0, 1.0))
+            .scale(1.0 + (peak_scale - 1.0) * focus * hold_factor.clamp(0.0, 1.0))
             .transform_origin(TransformOrigin::new(0.5, 0.65));
         line = line.child(glyph);
         if content {
@@ -2229,8 +2223,15 @@ fn karaoke_word(
         && playback_animating
         && word_reveal_remaining_duration(word, position_ms).is_some();
     let visual_word = bounded_sustained_word(word, next_word_start_ms);
-    let release_factor = sustained_word_release(word, next_word_start_ms, position_ms);
-    let emphasize = should_emphasize_sustained_word(word) && release_factor > 0.0;
+    // Once a long note starts, keep its enlarged glyphs until the whole line
+    // scrolls away. Releasing the scale back to 1.0 before the next cue made the
+    // word visibly shrink while neighbouring text reflowed.
+    let hold_factor = if position_ms >= word.timestamp_ms {
+        1.0
+    } else {
+        0.0
+    };
+    let emphasize = should_emphasize_sustained_word(word) && hold_factor > 0.0;
     // Long Latin/CJK syllables are rendered as independent character zooms,
     // while still wrapping as one authored word. Words that mix in punctuation
     // always use the per-glyph path so symbols never scale with the note.
@@ -2243,7 +2244,7 @@ fn karaoke_word(
     // lifetime. Swapping from a word Text node to per-character flex only when
     // the note starts re-shaped the word and shifted every neighbour.
     if should_emphasize_sustained_word(word) && per_glyph {
-        return karaoke_sustained_glyphs(word, progress, is_last_word, release_factor);
+        return karaoke_sustained_glyphs(word, progress, is_last_word, hold_factor);
     }
     // Never replace the animated glyph at precisely 100% reveal. Keep its
     // transform and glow until the post-completion settling tail finishes.
@@ -2283,16 +2284,16 @@ fn karaoke_word(
             scale: 1.0,
             ..SustainedWordEmphasis::default()
         }
-    } else if visual_word.duration_ms == word.duration_ms {
-        sustained_word_emphasis(word, position_ms, true, is_last_word)
+    } else if is_current_word {
+        if visual_word.duration_ms == word.duration_ms {
+            sustained_word_emphasis(word, position_ms, true, is_last_word)
+        } else {
+            sustained_visual_emphasis(word, &visual_word, position_ms, is_last_word)
+        }
     } else {
-        sustained_visual_emphasis(word, &visual_word, position_ms, is_last_word)
-    };
-    let emphasis = SustainedWordEmphasis {
-        glow_alpha: emphasis.glow_alpha * release_factor,
-        glow_blur_px: emphasis.glow_blur_px,
-        scale: 1.0 + (emphasis.scale - 1.0) * release_factor,
-        lift_px: emphasis.lift_px * release_factor,
+        // The note has been sung. Keep its peak instead of running the old
+        // 240 ms shrink-back tail.
+        sustained_word_peak_emphasis(word, is_last_word)
     };
     let mut root = div().relative().flex_none().whitespace_nowrap();
     if emphasize {
