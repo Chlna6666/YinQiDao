@@ -243,6 +243,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub current_track: Option<TrackId>,
     #[serde(default)]
+    pub search_history: Vec<String>,
+    #[serde(default)]
     pub last_played_track: Option<SavedTrackInfo>,
     #[serde(default)]
     pub position_ms: u64,
@@ -361,6 +363,7 @@ impl AppConfigV1 {
             sidebar_my_pinned: default_sidebar_my_pinned(),
             sidebar_my_collapsed: default_sidebar_my_collapsed(),
             current_track: self.current_track,
+            search_history: Vec::new(),
             last_played_track: None,
             position_ms: self.position_ms,
             dynamic_blur: self.dynamic_blur,
@@ -441,6 +444,7 @@ impl Default for AppConfig {
             sidebar_my_pinned: default_sidebar_my_pinned(),
             sidebar_my_collapsed: default_sidebar_my_collapsed(),
             current_track: None,
+            search_history: Vec::new(),
             last_played_track: None,
             position_ms: 0,
             dynamic_blur: default_dynamic_blur(),
@@ -606,6 +610,7 @@ mod tests {
         config.desktop_lyrics.active_color = 0x3a_8d_ff;
         config.desktop_lyrics.font_size = 34.0;
         config.lyrics_shortcuts.enabled = true;
+        config.search_history = vec!["alpha".into(), "beta".into()];
         store.save(&config).expect("save");
 
         let restored = store.load().expect("load");
@@ -624,6 +629,7 @@ mod tests {
         assert_eq!(restored.desktop_lyrics.active_color, 0x3a_8d_ff);
         assert_eq!(restored.desktop_lyrics.font_size, 34.0);
         assert!(restored.lyrics_shortcuts.enabled);
+        assert_eq!(restored.search_history, vec!["alpha", "beta"]);
         fs::remove_file(path).expect("cleanup");
     }
 

@@ -5237,14 +5237,7 @@ impl MusicApp {
             std::rc::Rc::new(move |val: String, _window, cx| {
                 if let Some(parent) = parent_commit.upgrade() {
                     parent.update(cx, |this, cx| {
-                        this.search = val.clone();
-                        this.trigger_online_search(val, cx);
-                        if this.page != AppPage::Library {
-                            this.page = AppPage::Library;
-                            cx.notify();
-                        } else {
-                            this.notify_library_surface(cx);
-                        }
+                        this.apply_search_query(val, cx);
                     });
                 }
             });
@@ -5280,6 +5273,40 @@ impl MusicApp {
         });
         self.search_input = Some(input.clone());
         input
+    }
+
+    fn remember_search(&mut self, query: &str) {
+        let query = query.trim();
+        if query.is_empty() || query.len() > 256 {
+            return;
+        }
+        self.config
+            .search_history
+            .retain(|existing| !existing.eq_ignore_ascii_case(query));
+        self.config.search_history.insert(0, query.to_string());
+        self.config.search_history.truncate(20);
+        self.save_config();
+    }
+
+    pub(crate) fn apply_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search = query.clone();
+        if let Some(input) = &self.search_input {
+            input.update(cx, |input, cx| input.set_value(query.clone(), cx));
+        }
+        self.remember_search(&query);
+        self.trigger_online_search(query, cx);
+        if self.page != AppPage::Library {
+            self.page = AppPage::Library;
+            cx.notify();
+        } else {
+            self.notify_library_surface(cx);
+        }
+    }
+
+    pub(crate) fn clear_search_history(&mut self, cx: &mut Context<Self>) {
+        self.config.search_history.clear();
+        self.save_config();
+        cx.notify();
     }
 
     pub(crate) fn clear_search(&mut self, cx: &mut Context<Self>) {
@@ -7029,7 +7056,7 @@ impl Render for MusicApp {
                         .flex()
                         .flex_1()
                         .min_h(px(0.0))
-                        .child(sidebar(self, search_input, cx))
+                        .child(sidebar(self, search_input, window, cx))
                         .child(
                             div()
                                 .flex_1()
@@ -7366,6 +7393,84 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
         .into_any_element()
 }
 
+fn search_history_dropdown(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyElement {
+    let history = app.config.search_history.clone();
+    div()
+        .w_full()
+        .p_3()
+        .rounded_xl()
+        .bg(theme::BG_CARD)
+        .border_1()
+        .border_color(theme::BORDER_CARD)
+        .shadow_sm()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme::TEXT_TERTIARY)
+                        .child("搜索历史记录"),
+                )
+                .child(
+                    div()
+                        .id("sidebar-search-history-clear")
+                        .px_1()
+                        .py_0p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(theme::TEXT_SECONDARY)
+                        .hover(|style| style.text_color(theme::TEXT_PRIMARY))
+                        .transition(theme::press_transition())
+                        .child("清理")
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.clear_search_history(cx);
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(history.into_iter().map(|query| {
+                    let apply = query.clone();
+                    div()
+                        .id(SharedString::from(format!(
+                            "sidebar-search-history-{query}"
+                        )))
+                        .px_3()
+                        .py_1p5()
+                        .rounded_full()
+                        .bg(theme::bg_hover())
+                        .text_xs()
+                        .text_color(theme::TEXT_PRIMARY)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::accent_red_muted()))
+                        .transition(theme::press_transition())
+                        .child(query)
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.apply_search_query(apply.clone(), cx);
+                            }),
+                        )
+                        .into_any_element()
+                })),
+        )
+        .into_any_element()
+}
+
 const SIDEBAR_MY_MODULES: [SidebarMyModule; 5] = [
     SidebarMyModule::OnlineLiked,
     SidebarMyModule::PlayerFavorites,
@@ -7576,9 +7681,13 @@ fn sidebar_my_module_item(
 fn sidebar(
     app: &MusicApp,
     search_input: Entity<crate::ui::components::input::HostTextInput>,
+    window: &Window,
     cx: &mut Context<MusicApp>,
 ) -> impl IntoElement {
     let track_count = app.tracks.len();
+    let search_focused = search_input.read(cx).focus_handle(cx).is_focused(window);
+    let show_search_history =
+        search_focused && app.search.trim().is_empty() && !app.config.search_history.is_empty();
 
     let (my_section, created_section, collected_section, music_library_section) = if app
         .has_online_plugins
@@ -7888,7 +7997,8 @@ fn sidebar(
                         } else {
                             None
                         }),
-                ),
+                )
+                .children(show_search_history.then(|| search_history_dropdown(app, cx))),
         )
         .child(
             div()
@@ -8393,6 +8503,15 @@ mod tests {
         }]);
         assert_eq!(app.recent_plays.len(), 1);
         assert!(app.online_remote_tracks.contains_key(&app.recent_plays[0]));
+    }
+
+    #[test]
+    fn search_history_deduplicates_and_keeps_newest_first() {
+        let mut app = MusicApp::new(false);
+        app.remember_search("alpha");
+        app.remember_search("beta");
+        app.remember_search("ALPHA");
+        assert_eq!(app.config.search_history, vec!["ALPHA", "beta"]);
     }
 
     #[test]
