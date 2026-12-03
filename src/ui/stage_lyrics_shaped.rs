@@ -13,8 +13,8 @@ use gpui::{
 };
 
 use super::{
-    StageLyricWord, dark, smoothstep01, sustained_glyph_focus, sustained_word_emphasis,
-    word_reveal_progress,
+    StageLyricWord, dark, should_emphasize_sustained_word, smoothstep01, sustained_glyph_focus,
+    sustained_word_emphasis, word_reveal_progress,
 };
 
 const HIGHLIGHT_FEATHER: f32 = 0.10;
@@ -524,11 +524,31 @@ fn glyph_visual(
         .map(|next| next.timestamp_ms);
     let is_current = next_start.is_none_or(|next| position_ms < next);
     let is_last_word = word_index + 1 == source_words.len();
-    let visual_word = match next_start {
-        Some(next_start) => super::bounded_sustained_word(source_word, Some(next_start)),
-        None => source_word.clone(),
+    let (base_scale, base_lift, base_glow) = if word_is_rapid(source_words, word_index) {
+        (1.0, 0.0, 0.0)
+    } else if should_emphasize_sustained_word(source_word) {
+        if is_current {
+            let visual_word = match next_start {
+                Some(next_start) => super::bounded_sustained_word(source_word, Some(next_start)),
+                None => source_word.clone(),
+            };
+            let emphasis = sustained_word_emphasis(&visual_word, position_ms, true, is_last_word);
+            (emphasis.scale, emphasis.lift_px, emphasis.glow_alpha)
+        } else {
+            // After the next onset the completed note releases from its peak
+            // as a group instead of snapping back to neutral.
+            let release = super::sustained_word_release(source_word, next_start, position_ms);
+            let peak = super::sustained_word_peak_emphasis(source_word, is_last_word);
+            (
+                1.0 + (peak.scale - 1.0) * release,
+                peak.lift_px * release,
+                peak.glow_alpha * release,
+            )
+        }
+    } else {
+        let accent = word_accent_envelope(source_words, word_index, position_ms);
+        (1.0 + 0.035 * accent, 0.65 * accent, 0.10 * accent)
     };
-    let emphasis = sustained_word_emphasis(&visual_word, position_ms, is_current, is_last_word);
     let focus = sustained_glyph_focus(
         word_progress,
         glyph_word.glyph_in_word,
@@ -536,11 +556,65 @@ fn glyph_visual(
     );
     // Quantize raster sizes so a continuously animating scale cannot grow
     // the glyph atlas without bound while remaining visually continuous.
-    let scale = (1.0 + (emphasis.scale.clamp(1.0, 1.15) - 1.0) * focus) * 50.0;
+    let scale = (1.0 + (base_scale.clamp(1.0, 1.15) - 1.0) * focus) * 50.0;
     let scale = (scale.round() / 50.0).max(1.0);
-    let lift = emphasis.lift_px.max(0.0) * focus;
-    let glow = emphasis.glow_alpha.max(0.0) * focus;
+    let lift = base_lift.max(0.0) * focus;
+    let glow = base_glow.max(0.0) * focus;
     (highlight, scale, lift, glow)
+}
+
+fn word_is_rapid(words: &[StageLyricWord], index: usize) -> bool {
+    let Some(word) = words.get(index) else {
+        return false;
+    };
+    let Some(duration) = word.duration_ms.filter(|duration| *duration > 0) else {
+        return false;
+    };
+    if duration > 180 {
+        return false;
+    }
+    words
+        .get(index + 1)
+        .is_some_and(|next| next.timestamp_ms.saturating_sub(word.timestamp_ms) <= 240)
+}
+
+/// A short syllable carrying a clear onset is a rhythmic accent. This is
+/// authored-time driven; it never pretends to know pitch or loudness.
+fn word_accent_envelope(words: &[StageLyricWord], index: usize, position_ms: u64) -> f32 {
+    let Some(word) = words.get(index) else {
+        return 0.0;
+    };
+    let Some(duration) = word
+        .duration_ms
+        .filter(|duration| (80..=320).contains(duration))
+    else {
+        return 0.0;
+    };
+    if position_ms < word.timestamp_ms {
+        return 0.0;
+    }
+    let previous = index.checked_sub(1).and_then(|index| words.get(index));
+    let gap = previous.map_or(0, |previous| {
+        let previous_end = previous
+            .timestamp_ms
+            .saturating_add(previous.duration_ms.unwrap_or(0));
+        word.timestamp_ms.saturating_sub(previous_end)
+    });
+    let contrast = previous
+        .and_then(|previous| previous.duration_ms)
+        .is_some_and(|previous| previous >= duration.saturating_mul(2));
+    if gap < 120 && !contrast {
+        return 0.0;
+    }
+    let attack = 70u64.min(duration).max(1);
+    let end = word.timestamp_ms.saturating_add(duration);
+    let attack_env = smoothstep01((position_ms - word.timestamp_ms) as f32 / attack as f32);
+    let release_env = if position_ms <= end {
+        1.0
+    } else {
+        1.0 - smoothstep01(((position_ms - end) as f32 / 160.0).min(1.0))
+    };
+    (attack_env * release_env).clamp(0.0, 1.0)
 }
 
 fn glyph_highlight(
@@ -658,6 +732,72 @@ mod tests {
             false,
         );
         assert!(later.0 > 0.9);
+    }
+
+    fn source_word(at: u64, duration: u64, byte_start: usize) -> StageLyricWord {
+        StageLyricWord {
+            timestamp_ms: at,
+            duration_ms: Some(duration),
+            byte_start,
+            byte_end: byte_start + 4,
+            text: SharedString::from("word"),
+        }
+    }
+
+    #[test]
+    fn rapid_words_suppress_transient_emphasis() {
+        let words = [
+            source_word(0, 120, 0),
+            source_word(120, 120, 5),
+            source_word(240, 120, 10),
+        ];
+        assert!(word_is_rapid(&words, 0));
+        assert!(word_is_rapid(&words, 1));
+
+        let long = [source_word(0, 500, 0), source_word(520, 500, 5)];
+        assert!(!word_is_rapid(&long, 0));
+    }
+
+    #[test]
+    fn short_onset_after_contrast_gets_a_quick_accent() {
+        let words = [source_word(0, 800, 0), source_word(1_000, 200, 5)];
+        assert_eq!(word_accent_envelope(&words, 1, 999), 0.0);
+        assert!(word_accent_envelope(&words, 1, 1_100) > 0.9);
+        assert!(word_accent_envelope(&words, 1, 1_320) < 0.5);
+        assert_eq!(word_accent_envelope(&words, 1, 1_400), 0.0);
+    }
+
+    #[test]
+    fn sustained_word_releases_after_the_next_onset() {
+        let words = [source_word(0, 2_000, 0), source_word(2_000, 200, 5)];
+        let glyphs = [
+            glyph(0, 0.0, 25.0),
+            glyph(1, 25.0, 25.0),
+            glyph(2, 50.0, 25.0),
+            glyph(3, 75.0, 25.0),
+        ];
+        let (geometry, glyph_words) = build_word_geometry(&glyphs, &words);
+        let releasing = glyph_visual(
+            &geometry,
+            &words,
+            &glyphs[0],
+            glyph_words[0],
+            LyricProgress::At(2_100),
+            true,
+        );
+        assert!(releasing.1 > 1.0);
+        assert!(releasing.3 > 0.0);
+
+        let settled = glyph_visual(
+            &geometry,
+            &words,
+            &glyphs[0],
+            glyph_words[0],
+            LyricProgress::At(2_300),
+            true,
+        );
+        assert_eq!(settled.1, 1.0);
+        assert_eq!(settled.3, 0.0);
     }
 
     #[test]
