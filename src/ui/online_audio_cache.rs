@@ -251,7 +251,12 @@ impl OnlineAudioCache {
                 let frontend = crate::plugin::frontend::global()
                     .ok_or_else(|| anyhow!("插件前端尚未初始化"))?;
                 let response = frontend
-                    .prepare_remote_track_for_route(&route, &remote, quality.as_deref())
+                    .prepare_remote_track_for_route(
+                        &route,
+                        &remote,
+                        quality.as_deref(),
+                        !background,
+                    )
                     .await?;
                 let crate::plugin::frontend::PluginSingleResult {
                     value,

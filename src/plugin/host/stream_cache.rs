@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use md5::{Digest, Md5};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot};
 
 use crate::audio::progressive::{self, ProgressiveSession};
 
@@ -90,6 +90,7 @@ pub struct PluginStreamCache {
     cache_ttl: Duration,
     http: PluginHttpExecutor,
     download_gate: Arc<Semaphore>,
+    foreground_waiters: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 type EarlyResponse = Result<PluginMaterializedStream, String>;
@@ -179,6 +180,7 @@ impl PluginStreamCache {
         route: PluginRoute,
         request: StreamRequest,
         descriptor: StreamDescriptor,
+        foreground: bool,
     ) -> Result<PluginMaterializedStream> {
         let force_full_download = std::env::var_os("YINQIDAO_FORCE_FULL_STREAM_DOWNLOAD")
             .is_some_and(|value| !value.is_empty() && value != "0");
@@ -200,7 +202,7 @@ impl PluginStreamCache {
         // normal progressive path.
         if force_full_download {
             return self
-                .materialize(runtime.as_ref(), &route, &request, &descriptor)
+                .materialize(runtime.as_ref(), &route, &request, &descriptor, foreground)
                 .await;
         }
 
@@ -209,7 +211,7 @@ impl PluginStreamCache {
             "mp3" | "flac" | "ogg" | "opus" | "wav" | "aac"
         ) {
             return self
-                .materialize(runtime.as_ref(), &route, &request, &descriptor)
+                .materialize(runtime.as_ref(), &route, &request, &descriptor, foreground)
                 .await;
         }
 
@@ -228,6 +230,7 @@ impl PluginStreamCache {
                     &route,
                     &request,
                     &descriptor,
+                    foreground,
                     Some(worker_notice.clone()),
                 )
                 .await;
@@ -288,7 +291,61 @@ impl PluginStreamCache {
             cache_ttl: DEFAULT_CACHE_TTL,
             http: PluginHttpExecutor::default(),
             download_gate: Arc::new(Semaphore::new(recommended_download_concurrency())),
+            foreground_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    /// A foreground playback request jumps ahead of queued speculative
+    /// prefetches. Active downloads are never preempted; the gate only prevents
+    /// a background waiter from taking the next free slot while playback waits.
+    async fn acquire_download_permit(
+        &self,
+        foreground: bool,
+        cancellation_epoch: u64,
+    ) -> Result<OwnedSemaphorePermit> {
+        if foreground {
+            self.foreground_waiters
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        let result = async {
+            loop {
+                if progressive::cancelled_since(cancellation_epoch) {
+                    bail!("插件音频下载已因账号/插件状态变化取消");
+                }
+                if !foreground
+                    && self
+                        .foreground_waiters
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        > 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    continue;
+                }
+                match self.download_gate.clone().try_acquire_owned() {
+                    Ok(permit) => return Ok(permit),
+                    Err(TryAcquireError::Closed) => {
+                        bail!("插件 stream download gate 已关闭")
+                    }
+                    Err(TryAcquireError::NoPermits) if foreground => {
+                        return self
+                            .download_gate
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|_| anyhow!("插件 stream download gate 已关闭"));
+                    }
+                    Err(TryAcquireError::NoPermits) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            }
+        }
+        .await;
+        if foreground {
+            self.foreground_waiters
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        result
     }
 
     pub fn root(&self) -> &Path {
@@ -308,8 +365,9 @@ impl PluginStreamCache {
         route: &PluginRoute,
         request: &StreamRequest,
         descriptor: &StreamDescriptor,
+        foreground: bool,
     ) -> Result<PluginMaterializedStream> {
-        self.materialize_impl(runtime, route, request, descriptor, None)
+        self.materialize_impl(runtime, route, request, descriptor, foreground, None)
             .await
     }
 
@@ -319,6 +377,7 @@ impl PluginStreamCache {
         route: &PluginRoute,
         request: &StreamRequest,
         descriptor: &StreamDescriptor,
+        foreground: bool,
         early: Option<EarlyReady>,
     ) -> Result<PluginMaterializedStream> {
         let identity = cache_identity(route, request, descriptor)?;
@@ -338,11 +397,8 @@ impl PluginStreamCache {
         // callers re-check the cache after acquiring the permit so a just-finished peer avoids a
         // duplicate transfer.
         let _download_permit = self
-            .download_gate
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| anyhow!("插件 stream download gate 已关闭"))?;
+            .acquire_download_permit(foreground, cancellation_epoch)
+            .await?;
         if progressive::cancelled_since(cancellation_epoch) {
             bail!("插件音频下载已因账号/插件状态变化取消");
         }

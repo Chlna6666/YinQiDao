@@ -252,6 +252,7 @@ impl PluginServiceFrontend {
         &self,
         metadata_route: &PluginRoute,
         request: &StreamRequest,
+        foreground: bool,
     ) -> Result<PluginSingleResult<PluginPlaybackSource>> {
         // The process-local mutation generation closes the in-flight hot-update race around the guest
         // descriptor call. The persistent package revision below separately scopes disk-cache reuse
@@ -334,6 +335,7 @@ impl PluginServiceFrontend {
                 route.clone(),
                 cache_request.clone(),
                 descriptor.clone(),
+                foreground,
             )
             .await
         {
@@ -420,6 +422,7 @@ impl PluginServiceFrontend {
         metadata_route: &PluginRoute,
         remote: &RemoteTrack,
         quality: Option<&str>,
+        foreground: bool,
     ) -> Result<PluginSingleResult<PluginPreparedTrack>> {
         validate_remote_playback_track(remote)?;
         let request = StreamRequest {
@@ -427,7 +430,7 @@ impl PluginServiceFrontend {
             quality: quality.map(str::to_owned),
         };
         let materialized = self
-            .materialize_stream_for_route(metadata_route, &request)
+            .materialize_stream_for_route(metadata_route, &request, foreground)
             .await?;
         let PluginSingleResult {
             value,
@@ -485,7 +488,7 @@ impl PluginServiceFrontend {
         quality: Option<&str>,
     ) -> Result<PluginSingleResult<PluginStartedPlayback>> {
         let prepared = self
-            .prepare_remote_track_for_route(metadata_route, remote, quality)
+            .prepare_remote_track_for_route(metadata_route, remote, quality, true)
             .await?;
         let PluginSingleResult {
             value,
