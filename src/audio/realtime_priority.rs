@@ -1,10 +1,12 @@
 //! Best-effort Windows multimedia scheduling for the non-realtime decoder thread.
 //!
 //! The WASAPI/CPAL callback belongs to its own backend thread. Only the PCM
-//! producer gets an MMCSS task lease here; never boost the UI, network,
-//! background preload or whole process, and never use REALTIME_PRIORITY_CLASS.
+//! producer gets an MMCSS task lease here; the speculative preloader is lowered
+//! below normal so Smart Cue analysis cannot compete with current playback.
+//! Never boost the UI, network or whole process, and never use
+//! REALTIME_PRIORITY_CLASS.
 #[cfg(windows)]
-#[allow(unsafe_code)] // SAFETY: only the documented avrt MMCSS FFI surface below.
+#[allow(unsafe_code)] // SAFETY: only documented avrt/kernel32 FFI below.
 mod platform {
     use core::ffi::c_void;
 
@@ -15,6 +17,25 @@ mod platform {
             task_index: *mut u32,
         ) -> *mut c_void;
         fn AvRevertMmThreadCharacteristics(handle: *mut c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+    }
+
+    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+
+    /// Keep speculative decode/Smart Cue work behind the current PCM producer.
+    pub(crate) fn lower_background_audio_thread() {
+        // SAFETY: GetCurrentThread returns the documented pseudo-handle for the
+        // calling thread; SetThreadPriority accepts it for priority changes.
+        let changed =
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        if changed == 0 {
+            tracing::debug!("音频预加载线程优先级下调失败，继续使用默认优先级");
+        }
     }
 
     pub(crate) struct AudioDecodePriority {
@@ -56,7 +77,7 @@ mod platform {
 }
 
 #[cfg(windows)]
-pub(crate) use platform::AudioDecodePriority;
+pub(crate) use platform::{AudioDecodePriority, lower_background_audio_thread};
 
 #[cfg(not(windows))]
 pub(super) struct AudioDecodePriority;
@@ -68,3 +89,7 @@ impl AudioDecodePriority {
         Self
     }
 }
+
+#[cfg(not(windows))]
+#[inline]
+pub(crate) fn lower_background_audio_thread() {}

@@ -136,8 +136,16 @@ impl From<DecodeError> for PlaybackError {
 pub struct OutputDeviceInfo {
     pub id: DeviceId,
     pub name: String,
+    /// Device default stream format.
     pub sample_rate: u32,
     pub channels: u16,
+    pub sample_format: String,
+    /// Capability envelope from every reported output format. This identifies
+    /// pro/multichannel interfaces without guessing from the product name.
+    pub min_sample_rate: u32,
+    pub max_sample_rate: u32,
+    pub max_channels: u16,
+    pub float_output: bool,
 }
 
 struct PreloadedChunk {
@@ -262,6 +270,7 @@ impl PreloadCoordinator {
     }
 
     fn run(&self) {
+        super::realtime_priority::lower_background_audio_thread();
         loop {
             let mut request = {
                 let Ok(mut slot) = self.request.lock() else {
@@ -649,6 +658,15 @@ impl AudioEngine {
             .default_output_config()
             .context("读取默认音频输出配置失败")?;
         let output_rate = supported.sample_rate().0;
+        tracing::info!(
+            output_rate,
+            channels = supported.channels(),
+            sample_format = ?supported.sample_format(),
+            mixed_buffer = ?supported.buffer_size(),
+            simd_backend = ?yinqidao_audio_simd::best_backend(),
+            decode_ring_ms = PCM_RING_BUFFER_MS,
+            "音频输出初始化"
+        );
         let command_queue = Arc::new(CommandQueue::new());
         let (event_tx, event_rx) = bounded::<PlayerEvent>(256);
         let tracks = Arc::new(RwLock::new(HashMap::new()));
@@ -931,13 +949,57 @@ impl AudioEngine {
         for device in devices {
             let name = device.name().unwrap_or_else(|_| "未命名设备".into());
             let config = device.default_output_config().ok();
+            let ranges = device
+                .supported_output_configs()
+                .map(|ranges| ranges.collect::<Vec<_>>())
+                .unwrap_or_default();
+            let sample_rate = config
+                .as_ref()
+                .map_or(48_000, |value| value.sample_rate().0);
+            let channels = config.as_ref().map_or(2, SupportedStreamConfig::channels);
+            let sample_format = config.as_ref().map_or_else(
+                || "unknown".into(),
+                |value| format!("{:?}", value.sample_format()),
+            );
+            let min_sample_rate = ranges
+                .iter()
+                .map(|range| range.min_sample_rate().0)
+                .min()
+                .unwrap_or(sample_rate);
+            let max_sample_rate = ranges
+                .iter()
+                .map(|range| range.max_sample_rate().0)
+                .max()
+                .unwrap_or(sample_rate);
+            let max_channels = ranges
+                .iter()
+                .map(|range| range.channels())
+                .max()
+                .unwrap_or(channels);
+            let float_output = ranges
+                .iter()
+                .any(|range| matches!(range.sample_format(), SampleFormat::F32));
+            tracing::info!(
+                device = %name,
+                default_sample_rate = sample_rate,
+                default_channels = channels,
+                sample_format = %sample_format,
+                min_sample_rate,
+                max_sample_rate,
+                max_channels,
+                float_output,
+                "音频输出设备能力"
+            );
             result.push(OutputDeviceInfo {
                 id: name.clone(),
                 name,
-                sample_rate: config
-                    .as_ref()
-                    .map_or(48_000, |value| value.sample_rate().0),
-                channels: config.as_ref().map_or(2, SupportedStreamConfig::channels),
+                sample_rate,
+                channels,
+                sample_format,
+                min_sample_rate,
+                max_sample_rate,
+                max_channels,
+                float_output,
             });
         }
         Ok(result)

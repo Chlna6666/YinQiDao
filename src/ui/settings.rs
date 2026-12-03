@@ -209,8 +209,16 @@ fn audio_device_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoEl
                                     .child(device.name.clone()),
                             )
                             .child(div().text_xs().text_color(TEXT_TERTIARY).child(format!(
-                                "{} Hz · {} 声道",
-                                device.sample_rate, device.channels
+                                "{} Hz · {} 声道 · {} · 最高 {} Hz / {} 声道",
+                                device.sample_rate,
+                                device.channels,
+                                if device.float_output {
+                                    "F32"
+                                } else {
+                                    device.sample_format.as_str()
+                                },
+                                device.max_sample_rate,
+                                device.max_channels
                             ))),
                     )
                     .child(value_badge(if active { "使用中" } else { "切换" }))
