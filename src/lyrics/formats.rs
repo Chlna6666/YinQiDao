@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use super::{LyricLine, LyricWord, parse_lrc};
+use super::{
+    LyricBackground, LyricLine, LyricLineKind, LyricPitch, LyricPitchPoint, LyricWord, parse_lrc,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SyncedLyricsFormat {
@@ -82,8 +84,8 @@ fn parse_qrc(input: &str) -> Vec<LyricLine> {
         lines.push(LyricLine {
             timestamp_ms: line_start,
             text,
-            translation: None,
             words: words.into(),
+            ..LyricLine::default()
         });
     }
     lines.sort_by_key(|line| line.timestamp_ms);
@@ -104,8 +106,8 @@ fn parse_yrc(input: &str) -> Vec<LyricLine> {
         lines.push(LyricLine {
             timestamp_ms: line_start,
             text,
-            translation: None,
             words: words.into(),
+            ..LyricLine::default()
         });
     }
     lines.sort_by_key(|line| line.timestamp_ms);
@@ -218,51 +220,145 @@ fn parse_ttml(input: &str) -> Vec<LyricLine> {
     let mut cursor = 0usize;
 
     while let Some(open) = find_open_tag(input, cursor, "p") {
-        let Some(close) = find_matching_close(input, open.end, "p") else {
-            break;
+        let self_closing = input[open.start + 1..open.end]
+            .trim_end_matches('>')
+            .trim_end()
+            .ends_with('/');
+        let (inner, close_end) = if self_closing {
+            ("", open.end)
+        } else {
+            let Some(close) = find_matching_close(input, open.end, "p") else {
+                break;
+            };
+            (&input[open.end..close.start], close.end)
         };
-        let inner = &input[open.end..close.start];
         let key = xml_attr(open.attrs, "key").map(str::to_owned);
         let inline_translation = find_role_text(inner, "x-translation");
-        let words = parse_ttml_words(inner);
-        let text = if words.is_empty() {
+        let agent = xml_attr(open.attrs, "agent").map(str::to_owned);
+        let begin = xml_attr(open.attrs, "begin").and_then(parse_ttml_time);
+        let end = ttml_end_ms(open.attrs, begin);
+        let role = xml_attr(open.attrs, "role").unwrap_or_default();
+        let song_part = xml_attr(open.attrs, "song-part").unwrap_or_default();
+        let instrumental = matches!(role, "x-instrumental" | "instrumental")
+            || song_part.eq_ignore_ascii_case("instrumental");
+        let segments = parse_ttml_words(inner);
+        let background = parse_ttml_backgrounds(inner, begin, end, agent.as_deref());
+        let text = if segments.is_empty() {
             xml_text_excluding_auxiliary(inner)
         } else {
-            words
+            segments
                 .iter()
-                .map(|word| word.text.as_str())
+                .map(|segment| segment.word.text.as_str())
                 .collect::<String>()
         };
-        if text.trim().is_empty() {
-            cursor = close.end;
+        if text.trim().is_empty() && background.is_empty() && !instrumental {
+            cursor = close_end;
             continue;
         }
 
-        let timestamp_ms = xml_attr(open.attrs, "begin")
-            .and_then(parse_ttml_time)
-            .or_else(|| words.first().map(|word| word.timestamp_ms));
+        let timestamp_ms = begin
+            .or_else(|| segments.first().map(|segment| segment.word.timestamp_ms))
+            .or_else(|| background.first().map(|background| background.timestamp_ms));
         let Some(timestamp_ms) = timestamp_ms else {
-            cursor = close.end;
+            cursor = close_end;
             continue;
         };
         let translation = inline_translation.or_else(|| {
             key.as_deref()
                 .and_then(|key| metadata_translations.get(key).cloned())
         });
+        let words = if instrumental {
+            Vec::new()
+        } else {
+            segments
+                .iter()
+                .map(|segment| segment.word.clone())
+                .collect::<Vec<_>>()
+        };
+        let pitch = if instrumental {
+            Vec::new()
+        } else {
+            segments
+                .iter()
+                .map(|segment| segment.pitch.clone())
+                .collect::<Vec<_>>()
+        };
         lines.push(LyricLine {
             timestamp_ms,
-            text,
+            end_ms: end,
+            text: if instrumental { String::new() } else { text },
             translation,
             words: words.into(),
+            pitch: pitch.into(),
+            kind: if instrumental {
+                LyricLineKind::Instrumental
+            } else {
+                LyricLineKind::Lyrics
+            },
+            agent,
+            background: if instrumental {
+                Arc::from([])
+            } else {
+                background.into()
+            },
         });
-        cursor = close.end;
+        cursor = close_end;
     }
 
     lines.sort_by_key(|line| line.timestamp_ms);
+    let line_count = lines.len();
+    for index in 0..line_count {
+        let next_start = lines.get(index + 1).map(|line| line.timestamp_ms);
+        let authored_end = lines[index].end_ms;
+        let background_end = lines[index]
+            .background
+            .iter()
+            .filter_map(|background| background.end_ms)
+            .max();
+        let word_end = lines[index].words.last().map(|word| {
+            word.timestamp_ms
+                .saturating_add(word.duration_ms.unwrap_or(0))
+        });
+        let fallback = authored_end
+            .or(background_end)
+            .or(word_end.filter(|end| *end > lines[index].timestamp_ms))
+            .or(next_start);
+        lines[index].end_ms = fallback.filter(|end| *end > lines[index].timestamp_ms);
+        let line_end = lines[index].end_ms;
+        if lines[index]
+            .background
+            .iter()
+            .any(|background| background.end_ms.is_none())
+        {
+            let backgrounds = lines[index]
+                .background
+                .iter()
+                .cloned()
+                .map(|mut background| {
+                    if background.end_ms.is_none() {
+                        let word_end = background.words.last().map(|word| {
+                            word.timestamp_ms
+                                .saturating_add(word.duration_ms.unwrap_or(0))
+                        });
+                        background.end_ms = word_end
+                            .filter(|end| *end > background.timestamp_ms)
+                            .or(line_end);
+                    }
+                    background
+                })
+                .collect::<Vec<_>>();
+            lines[index].background = backgrounds.into();
+        }
+    }
     lines
 }
 
-fn parse_ttml_words(input: &str) -> Vec<LyricWord> {
+struct TtmlSegment {
+    word: LyricWord,
+    pitch: Option<LyricPitch>,
+}
+
+fn parse_ttml_words(input: &str) -> Vec<TtmlSegment> {
     let mut words = Vec::new();
     let mut cursor = 0usize;
     while let Some(open) = find_open_tag(input, cursor, "span") {
@@ -278,26 +374,225 @@ fn parse_ttml_words(input: &str) -> Vec<LyricWord> {
         {
             let text = xml_text_excluding_auxiliary(&input[open.end..close.start]);
             if !text.is_empty() {
-                let duration_ms = xml_attr(open.attrs, "dur")
-                    .and_then(parse_ttml_time)
-                    .filter(|duration| *duration > 0)
-                    .or_else(|| {
-                        xml_attr(open.attrs, "end")
-                            .and_then(parse_ttml_time)
-                            .map(|end| end.saturating_sub(timestamp_ms))
-                            .filter(|duration| *duration > 0)
-                    });
-                words.push(LyricWord {
-                    timestamp_ms,
-                    duration_ms,
-                    text,
+                let duration_ms = ttml_end_ms(open.attrs, Some(timestamp_ms))
+                    .map(|end| end.saturating_sub(timestamp_ms))
+                    .filter(|duration| *duration > 0);
+                words.push(TtmlSegment {
+                    word: LyricWord {
+                        timestamp_ms,
+                        duration_ms,
+                        text,
+                    },
+                    pitch: parse_ttml_pitch(open.attrs),
                 });
             }
         }
         cursor = close.end;
     }
-    words.sort_by_key(|word| word.timestamp_ms);
+    words.sort_by_key(|segment| segment.word.timestamp_ms);
     words
+}
+
+fn parse_ttml_backgrounds(
+    input: &str,
+    line_start: Option<u64>,
+    line_end: Option<u64>,
+    line_agent: Option<&str>,
+) -> Vec<LyricBackground> {
+    let mut backgrounds = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(open) = find_open_tag(input, cursor, "span") {
+        let Some(close) = find_matching_close(input, open.end, "span") else {
+            break;
+        };
+        if xml_attr(open.attrs, "role") != Some("x-bg") {
+            cursor = close.end;
+            continue;
+        }
+
+        let inner = &input[open.end..close.start];
+        let timestamp_ms = xml_attr(open.attrs, "begin")
+            .and_then(parse_ttml_time)
+            .or(line_start);
+        let Some(timestamp_ms) = timestamp_ms else {
+            cursor = close.end;
+            continue;
+        };
+        let end_ms = ttml_end_ms(open.attrs, Some(timestamp_ms))
+            .or(line_end)
+            .filter(|end| *end > timestamp_ms);
+        let segments = parse_ttml_words(inner);
+        let text = if segments.is_empty() {
+            xml_text_excluding_auxiliary(inner)
+        } else {
+            segments
+                .iter()
+                .map(|segment| segment.word.text.as_str())
+                .collect::<String>()
+        };
+        if text.trim().is_empty() {
+            cursor = close.end;
+            continue;
+        }
+        let (words, pitch) = if segments.is_empty() {
+            let word = LyricWord {
+                timestamp_ms,
+                duration_ms: end_ms.map(|end| end.saturating_sub(timestamp_ms)),
+                text: text.clone(),
+            };
+            (vec![word], vec![parse_ttml_pitch(open.attrs)])
+        } else {
+            (
+                segments
+                    .iter()
+                    .map(|segment| segment.word.clone())
+                    .collect(),
+                segments
+                    .iter()
+                    .map(|segment| segment.pitch.clone())
+                    .collect(),
+            )
+        };
+        backgrounds.push(LyricBackground {
+            timestamp_ms,
+            end_ms,
+            text,
+            translation: find_role_text(inner, "x-translation"),
+            words: words.into(),
+            pitch: pitch.into(),
+            agent: xml_attr(open.attrs, "agent")
+                .map(str::to_owned)
+                .or_else(|| line_agent.map(str::to_owned)),
+        });
+        cursor = close.end;
+    }
+    backgrounds.sort_by_key(|background| background.timestamp_ms);
+    backgrounds
+}
+
+fn ttml_end_ms(attrs: &str, start: Option<u64>) -> Option<u64> {
+    let start = start?;
+    xml_attr(attrs, "dur")
+        .and_then(parse_ttml_time)
+        .filter(|duration| *duration > 0)
+        .map(|duration| start.saturating_add(duration))
+        .or_else(|| {
+            xml_attr(attrs, "end")
+                .and_then(parse_ttml_time)
+                .filter(|end| *end > start)
+        })
+}
+
+fn parse_ttml_pitch(attrs: &str) -> Option<LyricPitch> {
+    ["pitch", "midi", "f0"]
+        .iter()
+        .find_map(|name| xml_attr(attrs, name).and_then(parse_pitch_value))
+}
+
+fn parse_pitch_value(value: &str) -> Option<LyricPitch> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if value.contains(':') {
+        let mut points = Vec::new();
+        for part in value.split([',', ';']) {
+            let (offset, pitch) = part.trim().split_once(':')?;
+            let offset_ms = offset.trim().parse::<u32>().ok()?;
+            let midi_centi = parse_pitch_contour_scalar(pitch)?;
+            points.push(LyricPitchPoint {
+                offset_ms,
+                midi_centi,
+            });
+        }
+        if !points.is_empty() {
+            points.sort_by_key(|point| point.offset_ms);
+            return Some(LyricPitch {
+                points: points.into(),
+            });
+        }
+    }
+    parse_pitch_scalar(value).map(LyricPitch::from_midi_centi)
+}
+
+fn parse_pitch_contour_scalar(value: &str) -> Option<i32> {
+    let value = value.trim();
+    if value.to_ascii_lowercase().ends_with("hz") || parse_note_name(value).is_some() {
+        return parse_pitch_scalar(value);
+    }
+    if let Ok(numeric) = value.parse::<f64>()
+        && numeric.is_finite()
+        && (128.0..=15_000.0).contains(&numeric)
+    {
+        return Some(numeric.round() as i32);
+    }
+    parse_pitch_scalar(value)
+}
+
+fn parse_pitch_scalar(value: &str) -> Option<i32> {
+    let value = value.trim();
+    let lowered = value.to_ascii_lowercase();
+    if let Some(hz) = lowered
+        .strip_suffix("hz")
+        .and_then(|value| value.parse::<f64>().ok())
+    {
+        return hz_to_midi_centi(hz);
+    }
+    if let Some(midi) = parse_note_name(value) {
+        return Some(midi);
+    }
+    let numeric = value.parse::<f64>().ok()?;
+    if !numeric.is_finite() {
+        return None;
+    }
+    if (0.0..=127.0).contains(&numeric) {
+        Some((numeric * 100.0).round() as i32)
+    } else {
+        hz_to_midi_centi(numeric)
+    }
+}
+
+fn hz_to_midi_centi(hz: f64) -> Option<i32> {
+    if !(20.0..=5_000.0).contains(&hz) {
+        return None;
+    }
+    let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+    Some((midi * 100.0).round() as i32)
+}
+
+fn parse_note_name(value: &str) -> Option<i32> {
+    let bytes = value.as_bytes();
+    let mut cursor = 0usize;
+    let base = match bytes.get(cursor)?.to_ascii_uppercase() {
+        b'C' => 0,
+        b'D' => 2,
+        b'E' => 4,
+        b'F' => 5,
+        b'G' => 7,
+        b'A' => 9,
+        b'B' => 11,
+        _ => return None,
+    };
+    cursor += 1;
+    let mut accidental = 0;
+    if let Some(byte) = bytes.get(cursor) {
+        match byte.to_ascii_uppercase() {
+            b'#' => {
+                accidental = 1;
+                cursor += 1;
+            }
+            b'B' => {
+                accidental = -1;
+                cursor += 1;
+            }
+            _ => {}
+        }
+    }
+    let octave = value.get(cursor..)?.parse::<i32>().ok()?;
+    if !(-1..=9).contains(&octave) {
+        return None;
+    }
+    Some(((octave + 1) * 12 + base + accidental) * 100)
 }
 
 fn parse_ttml_metadata_translations(input: &str) -> HashMap<String, String> {
@@ -676,6 +971,66 @@ mod tests {
         assert_eq!(lines[0].timestamp_ms, 12_300);
         assert_eq!(lines[0].text, "Hello world");
         assert_eq!(lines[0].translation.as_deref(), Some("你好世界"));
+    }
+
+    #[test]
+    fn parses_ttml_background_vocals_with_independent_timing() {
+        let input = r#"<tt><body><div><p begin="10s" end="15s" ttm:agent="v2"><span begin="10s" end="10.5s">Hello</span><span begin="10.5s" end="11s">world</span><span ttm:role="x-bg" begin="11s" end="12.4s" ttm:agent="v1"><span begin="11s" end="11.6s">(ooh</span><span begin="11.6s" end="12.4s">ooh)</span><span ttm:role="x-translation">哦哦</span></span></p></div></body></tt>"#;
+        let lines = parse_synced_lyrics(input);
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert_eq!(line.text, "Helloworld");
+        assert_eq!(line.agent.as_deref(), Some("v2"));
+        assert_eq!(line.end_ms, Some(15_000));
+        assert_eq!(line.background.len(), 1);
+        let background = &line.background[0];
+        assert_eq!(background.timestamp_ms, 11_000);
+        assert_eq!(background.end_ms, Some(12_400));
+        assert_eq!(background.text, "(oohooh)");
+        assert_eq!(background.translation.as_deref(), Some("哦哦"));
+        assert_eq!(background.agent.as_deref(), Some("v1"));
+        assert_eq!(background.words.len(), 2);
+        assert_eq!(background.words[0].duration_ms, Some(600));
+        assert_eq!(background.words[1].timestamp_ms, 11_600);
+    }
+
+    #[test]
+    fn parses_ttml_instrumental_markers_and_line_end() {
+        let input = r#"<tt><body><div><p begin="2s" end="3s"><span begin="2s" end="3s">Sing</span></p><p begin="3s" end="8s" ttm:role="x-instrumental"/></div></body></tt>"#;
+        let lines = parse_synced_lyrics(input);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].end_ms, Some(3_000));
+        assert_eq!(lines[1].kind, LyricLineKind::Instrumental);
+        assert_eq!(lines[1].timestamp_ms, 3_000);
+        assert_eq!(lines[1].end_ms, Some(8_000));
+        assert!(lines[1].text.is_empty());
+    }
+
+    #[test]
+    fn parses_source_pitch_without_inventing_it() {
+        let input = r#"<tt><body><div><p begin="1s" end="4s"><span begin="1s" end="2s" pitch="440Hz">La</span><span begin="2s" end="3s" pitch="C5">la</span><span begin="3s" end="4s" pitch="0:6900,500:7000">la</span><span begin="3s" end="4s">plain</span></p></div></body></tt>"#;
+        let lines = parse_synced_lyrics(input);
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert_eq!(line.words.len(), 4);
+        assert_eq!(
+            line.pitch[0]
+                .as_ref()
+                .and_then(LyricPitch::first_midi_centi),
+            Some(6_900)
+        );
+        assert_eq!(
+            line.pitch[1]
+                .as_ref()
+                .and_then(LyricPitch::first_midi_centi),
+            Some(7_200)
+        );
+        let contour = line.pitch[2].as_ref().expect("contour");
+        assert_eq!(contour.points.len(), 2);
+        assert_eq!(contour.points[1].offset_ms, 500);
+        assert_eq!(contour.points[1].midi_centi, 7_000);
+        assert_eq!(contour.peak_midi_centi(), Some(7_000));
+        assert!(line.pitch[3].is_none());
     }
 
     #[test]

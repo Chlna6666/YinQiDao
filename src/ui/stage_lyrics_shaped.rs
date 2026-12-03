@@ -45,6 +45,17 @@ pub(super) const AUXILIARY_STYLE: ShapedTextStyle = ShapedTextStyle {
     inactive_alpha: 0.52,
 };
 
+/// Background/harmony vocals are source-authored text, not a dimmed duplicate
+/// of the lead line. Keep them visually subordinate but still independently
+/// timed and highlighted.
+pub(super) const BACKGROUND_STYLE: ShapedTextStyle = ShapedTextStyle {
+    font_size: 16.0,
+    line_height: 22.0,
+    weight: gpui::FontWeight::NORMAL,
+    active_alpha: 0.66,
+    inactive_alpha: 0.38,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum LyricProgress {
     Complete,
@@ -97,6 +108,9 @@ pub struct PaintLyricLayout {
     shaped: Arc<ShapedLyricLayout>,
     words: Vec<WordGeometry>,
     glyph_words: Vec<GlyphWord>,
+    /// Per-word high-note weight derived from source-authored pitch. Empty when
+    /// the lyrics source carried no pitch data.
+    high_notes: Vec<f32>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -118,6 +132,7 @@ thread_local! {
 pub(super) struct ShapedLyricElement {
     text: SharedString,
     words: Arc<[StageLyricWord]>,
+    pitch: Arc<[Option<i32>]>,
     progress: LyricProgress,
     animate: bool,
     style: ShapedTextStyle,
@@ -129,22 +144,45 @@ pub(super) fn element(
     progress: LyricProgress,
     animate: bool,
 ) -> impl IntoElement {
-    text_element(text, words, progress, animate, PRIMARY_STYLE)
+    element_with_pitch(text, words, Arc::from([]), progress, animate, PRIMARY_STYLE)
+}
+
+pub(super) fn element_with_pitch(
+    text: SharedString,
+    words: Arc<[StageLyricWord]>,
+    pitch: Arc<[Option<i32>]>,
+    progress: LyricProgress,
+    animate: bool,
+    style: ShapedTextStyle,
+) -> impl IntoElement {
+    text_element(text, words, pitch, progress, animate, style)
 }
 
 pub(super) fn auxiliary_element(text: SharedString, progress: LyricProgress) -> impl IntoElement {
     text_element(
         text,
         Arc::<[StageLyricWord]>::from([]),
+        Arc::from([]),
         progress,
         false,
         AUXILIARY_STYLE,
     )
 }
 
+pub(super) fn background_element(
+    text: SharedString,
+    words: Arc<[StageLyricWord]>,
+    pitch: Arc<[Option<i32>]>,
+    progress: LyricProgress,
+    animate: bool,
+) -> impl IntoElement {
+    text_element(text, words, pitch, progress, animate, BACKGROUND_STYLE)
+}
+
 fn text_element(
     text: SharedString,
     words: Arc<[StageLyricWord]>,
+    pitch: Arc<[Option<i32>]>,
     progress: LyricProgress,
     animate: bool,
     style: ShapedTextStyle,
@@ -158,6 +196,7 @@ fn text_element(
         .child(ShapedLyricElement {
             text,
             words,
+            pitch,
             progress,
             animate,
             style,
@@ -220,10 +259,12 @@ impl Element for ShapedLyricElement {
         let width = f32::from(bounds.size.width).max(1.0);
         let shaped = layout_for(&self.text, px(width), self.style, window);
         let (words, glyph_words) = build_word_geometry(&shaped.glyphs, &self.words);
+        let high_notes = high_note_emphasis(&self.pitch);
         Some(PaintLyricLayout {
             shaped,
             words,
             glyph_words,
+            high_notes,
         })
     }
 
@@ -254,6 +295,7 @@ impl Element for ShapedLyricElement {
             let (highlight, scale, lift, glow) = glyph_visual(
                 &paint.words,
                 &self.words,
+                &paint.high_notes,
                 glyph,
                 glyph_word,
                 self.progress,
@@ -495,9 +537,32 @@ fn build_word_geometry(
     (word_geometry, glyph_words)
 }
 
+/// Convert source pitch into a bounded high-note weight relative to the
+/// current line's median. No pitch data produces no effect; the renderer never
+/// estimates pitch from audio or text.
+fn high_note_emphasis(pitch: &[Option<i32>]) -> Vec<f32> {
+    let mut values = pitch.iter().flatten().copied().collect::<Vec<_>>();
+    if values.is_empty() {
+        return Vec::new();
+    }
+    values.sort_unstable();
+    let median = values[values.len() / 2];
+    pitch
+        .iter()
+        .map(|value| {
+            let Some(midi_centi) = value else {
+                return 0.0;
+            };
+            let semitones = (midi_centi.saturating_sub(median)) as f32 / 100.0;
+            ((semitones - 1.0) / 12.0).clamp(0.0, 1.0)
+        })
+        .collect()
+}
+
 fn glyph_visual(
     word_geometry: &[WordGeometry],
     source_words: &[StageLyricWord],
+    high_notes: &[f32],
     glyph: &GlyphRecord,
     glyph_word: GlyphWord,
     progress: LyricProgress,
@@ -535,7 +600,8 @@ fn glyph_visual(
         .map(|next| next.timestamp_ms);
     let is_current = next_start.is_none_or(|next| position_ms < next);
     let is_last_word = word_index + 1 == source_words.len();
-    let (base_scale, base_lift, base_glow) = if word_is_rapid(source_words, word_index) {
+    let rapid = word_is_rapid(source_words, word_index);
+    let (mut base_scale, mut base_lift, mut base_glow) = if rapid {
         (1.0, 0.0, 0.0)
     } else if should_emphasize_sustained_word(source_word) {
         if is_current {
@@ -560,6 +626,15 @@ fn glyph_visual(
         let accent = word_accent_envelope(source_words, word_index, position_ms);
         (1.0 + 0.035 * accent, 0.65 * accent, 0.10 * accent)
     };
+    if !rapid && is_current {
+        let high_note = high_notes.get(word_index).copied().unwrap_or(0.0);
+        // High notes lift slightly and carry a little more glow. The amount is
+        // bounded so a real register jump remains legible instead of turning
+        // into a second, competing animation.
+        base_scale += 0.04 * high_note;
+        base_lift += 1.0 * high_note;
+        base_glow += 0.08 * high_note;
+    }
     let focus = sustained_glyph_focus(
         word_progress,
         glyph_word.glyph_in_word,
@@ -734,6 +809,7 @@ mod tests {
         let current = glyph_visual(
             &geometry,
             &second_words,
+            &[],
             &glyphs[0],
             glyph_words[0],
             LyricProgress::At(100_000),
@@ -744,6 +820,7 @@ mod tests {
         let later = glyph_visual(
             &geometry,
             &second_words,
+            &[],
             &glyphs[0],
             glyph_words[0],
             LyricProgress::At(100_500),
@@ -763,6 +840,17 @@ mod tests {
     }
 
     #[test]
+    fn high_notes_come_only_from_source_pitch() {
+        assert!(high_note_emphasis(&[]).is_empty());
+        assert!(high_note_emphasis(&[None, None]).is_empty());
+        let relative = high_note_emphasis(&[Some(6_000), Some(6_400), Some(7_200)]);
+        assert_eq!(relative.len(), 3);
+        assert_eq!(relative[0], 0.0);
+        assert_eq!(relative[1], 0.0);
+        assert!((relative[2] - 7.0 / 12.0).abs() < 0.001);
+    }
+
+    #[test]
     fn rapid_words_suppress_transient_emphasis() {
         let words = [
             source_word(0, 120, 0),
@@ -774,6 +862,40 @@ mod tests {
 
         let long = [source_word(0, 500, 0), source_word(520, 500, 5)];
         assert!(!word_is_rapid(&long, 0));
+    }
+
+    #[test]
+    fn authored_high_note_adds_bounded_lift_and_glow() {
+        let words = [source_word(0, 1_000, 0)];
+        let glyphs = [
+            glyph(0, 0.0, 25.0),
+            glyph(1, 25.0, 25.0),
+            glyph(2, 50.0, 25.0),
+            glyph(3, 75.0, 25.0),
+        ];
+        let (geometry, glyph_words) = build_word_geometry(&glyphs, &words);
+        let neutral = glyph_visual(
+            &geometry,
+            &words,
+            &[0.0],
+            &glyphs[0],
+            glyph_words[0],
+            LyricProgress::At(200),
+            true,
+        );
+        let high = glyph_visual(
+            &geometry,
+            &words,
+            &[1.0],
+            &glyphs[0],
+            glyph_words[0],
+            LyricProgress::At(200),
+            true,
+        );
+        assert!(high.1 > neutral.1);
+        assert!(high.2 > neutral.2);
+        assert!(high.3 > neutral.3);
+        assert!(high.1 <= 1.15);
     }
 
     #[test]
@@ -798,6 +920,7 @@ mod tests {
         let releasing = glyph_visual(
             &geometry,
             &words,
+            &[],
             &glyphs[0],
             glyph_words[0],
             LyricProgress::At(2_100),
@@ -809,6 +932,7 @@ mod tests {
         let settled = glyph_visual(
             &geometry,
             &words,
+            &[],
             &glyphs[0],
             glyph_words[0],
             LyricProgress::At(2_300),

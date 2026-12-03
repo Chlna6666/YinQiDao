@@ -28,14 +28,82 @@ pub struct LyricWord {
     pub text: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LyricLineKind {
+    #[default]
+    Lyrics,
+    /// An authored timed span without words, such as an interlude marker in TTML. It occupies the
+    /// timeline but never renders lyric text.
+    Instrumental,
+}
+
+/// Source-provided pitch for one authored segment.
+///
+/// Pitch is stored as fixed-point MIDI note numbers (`midi * 100`) so the lyric model stays
+/// deterministic and `Eq`. The points are offsets relative to the owning word's timestamp. A
+/// missing pitch entry means the source did not provide pitch data; consumers must not invent one
+/// from text length, timing or an FFT of the mixed song.
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LyricPitch {
+    pub points: Arc<[LyricPitchPoint]>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LyricPitchPoint {
+    pub offset_ms: u32,
+    pub midi_centi: i32,
+}
+
+impl LyricPitch {
+    pub fn from_midi_centi(midi_centi: i32) -> Self {
+        Self {
+            points: Arc::from([LyricPitchPoint {
+                offset_ms: 0,
+                midi_centi,
+            }]),
+        }
+    }
+
+    pub fn first_midi_centi(&self) -> Option<i32> {
+        self.points.first().map(|point| point.midi_centi)
+    }
+
+    /// Highest authored pitch in this segment. A contour's peak is the useful
+    /// value for high-note emphasis; the renderer does not flatten it to onset.
+    pub fn peak_midi_centi(&self) -> Option<i32> {
+        self.points.iter().map(|point| point.midi_centi).max()
+    }
+}
+
+/// A background-vocal fragment nested inside a lead line (`ttm:role="x-bg"` in TTML).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LyricBackground {
+    pub timestamp_ms: u64,
+    pub end_ms: Option<u64>,
+    pub text: String,
+    pub translation: Option<String>,
+    pub words: Arc<[LyricWord]>,
+    /// Parallel to `words`; `None` when the source did not author pitch for that segment.
+    pub pitch: Arc<[Option<LyricPitch>]>,
+    pub agent: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LyricLine {
     pub timestamp_ms: u64,
+    pub end_ms: Option<u64>,
     pub text: String,
     pub translation: Option<String>,
     /// Authored word/syllable timing from Enhanced LRC, QRC, YRC or TTML. A line-only source leaves
     /// this empty; consumers must never manufacture word timing from character count.
     pub words: Arc<[LyricWord]>,
+    /// Parallel to `words`; source-authored pitch only.
+    pub pitch: Arc<[Option<LyricPitch>]>,
+    pub kind: LyricLineKind,
+    /// TTML `ttm:agent`, used by duet/multi-voice timelines.
+    pub agent: Option<String>,
+    /// Nested background/harmony fragments with independent timing.
+    pub background: Arc<[LyricBackground]>,
 }
 
 impl LyricsDocument {
@@ -85,6 +153,12 @@ impl LyricsDocument {
             line.translation
                 .as_deref()
                 .is_some_and(|translation| !translation.trim().is_empty())
+                || line.background.iter().any(|background| {
+                    background
+                        .translation
+                        .as_deref()
+                        .is_some_and(|translation| !translation.trim().is_empty())
+                })
         })
     }
 }
@@ -267,8 +341,8 @@ pub fn parse_lrc(input: &str) -> Vec<LyricLine> {
             lines.push(LyricLine {
                 timestamp_ms: apply_offset(raw_ts, global_offset),
                 text: text.clone(),
-                translation: None,
                 words: words.clone(),
+                ..LyricLine::default()
             });
         }
     }

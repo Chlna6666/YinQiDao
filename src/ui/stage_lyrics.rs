@@ -12,7 +12,7 @@ use lucide_gpui::icon;
 
 use crate::{
     audio::AudioEngine,
-    lyrics::LyricLine,
+    lyrics::{LyricLine, LyricLineKind, LyricPitch},
     model::{PlaybackState, TrackId},
 };
 
@@ -169,11 +169,27 @@ struct StageLyricWord {
 }
 
 #[derive(Clone)]
-struct StageLyricLine {
+struct StageLyricBackground {
     timestamp_ms: u64,
+    end_ms: Option<u64>,
     text: SharedString,
     translation: Option<SharedString>,
     words: Arc<[StageLyricWord]>,
+    pitch: Arc<[Option<i32>]>,
+}
+
+#[derive(Clone)]
+struct StageLyricLine {
+    timestamp_ms: u64,
+    end_ms: Option<u64>,
+    text: SharedString,
+    translation: Option<SharedString>,
+    words: Arc<[StageLyricWord]>,
+    /// Source-authored MIDI cents per word, when the lyrics format carried pitch.
+    pitch: Arc<[Option<i32>]>,
+    background: Arc<[StageLyricBackground]>,
+    kind: LyricLineKind,
+    agent: Option<SharedString>,
     enhanced_complete: bool,
     time_label: SharedString,
 }
@@ -182,9 +198,14 @@ impl StageLyricLine {
     fn from_plain(text: &str) -> Self {
         Self {
             timestamp_ms: 0,
+            end_ms: None,
             text: SharedString::from(text.to_owned()),
             translation: None,
             words: Arc::from([]),
+            pitch: Arc::from([]),
+            background: Arc::from([]),
+            kind: LyricLineKind::Lyrics,
+            agent: None,
             enhanced_complete: false,
             time_label: SharedString::new_static(""),
         }
@@ -192,38 +213,37 @@ impl StageLyricLine {
 
     fn from_source(line: &LyricLine) -> Self {
         let enhanced_complete = enhanced_words_cover_primary_text(line);
-        // Providers occasionally concatenate English timed tokens without
-        // spaces. Normalize once for both static text and karaoke rendering.
-        let mut display_text = String::new();
-        let mut words = Vec::with_capacity(line.words.len());
-        for (index, word) in line.words.iter().enumerate() {
-            let byte_start = display_text.len();
-            let segment = if enhanced_complete {
-                display_word_segment(&line.words, index)
-            } else {
-                word.text.clone()
-            };
-            display_text.push_str(&segment);
-            let byte_end = display_text.len();
-            let duration_ms = word
-                .duration_ms
-                .filter(|duration| *duration > 0)
-                .or_else(|| {
-                    line.words.get(index + 1).and_then(|next| {
-                        let duration = next.timestamp_ms.saturating_sub(word.timestamp_ms);
-                        (duration > 0).then_some(duration)
-                    })
-                });
-            words.push(StageLyricWord {
-                timestamp_ms: word.timestamp_ms,
-                duration_ms,
-                byte_start,
-                byte_end,
-                text: SharedString::from(segment),
-            });
-        }
+        let (display_text, words) =
+            stage_text_and_words(&line.text, &line.words, enhanced_complete);
+        let background = line
+            .background
+            .iter()
+            .map(|background| {
+                let enhanced_complete = words_cover_text(&background.text, &background.words);
+                let (text, words) =
+                    stage_text_and_words(&background.text, &background.words, enhanced_complete);
+                StageLyricBackground {
+                    timestamp_ms: background.timestamp_ms,
+                    end_ms: background.end_ms,
+                    text: text.into(),
+                    translation: background
+                        .translation
+                        .as_deref()
+                        .filter(|translation| !translation.trim().is_empty())
+                        .map(|translation| SharedString::from(translation.to_owned())),
+                    words: words.into(),
+                    pitch: background
+                        .pitch
+                        .iter()
+                        .map(|pitch| pitch.as_ref().and_then(LyricPitch::peak_midi_centi))
+                        .collect::<Vec<_>>()
+                        .into(),
+                }
+            })
+            .collect::<Vec<_>>();
         Self {
             timestamp_ms: line.timestamp_ms,
+            end_ms: line.end_ms,
             text: SharedString::from(if enhanced_complete {
                 display_text
             } else {
@@ -235,10 +255,62 @@ impl StageLyricLine {
                 .filter(|translation| !translation.trim().is_empty())
                 .map(|translation| SharedString::from(translation.to_owned())),
             words: words.into(),
+            pitch: line
+                .pitch
+                .iter()
+                .map(|pitch| pitch.as_ref().and_then(LyricPitch::peak_midi_centi))
+                .collect::<Vec<_>>()
+                .into(),
+            background: background.into(),
+            kind: line.kind,
+            agent: line.agent.clone().map(SharedString::from),
             enhanced_complete,
             time_label: SharedString::from(format_lyric_time(line.timestamp_ms)),
         }
     }
+}
+
+fn stage_text_and_words(
+    text: &str,
+    source_words: &[crate::lyrics::LyricWord],
+    enhanced_complete: bool,
+) -> (String, Vec<StageLyricWord>) {
+    // Providers occasionally concatenate English timed tokens without spaces.
+    // Normalize once for both static text and karaoke rendering.
+    let mut display_text = String::new();
+    let mut words = Vec::with_capacity(source_words.len());
+    for (index, word) in source_words.iter().enumerate() {
+        let byte_start = display_text.len();
+        let segment = if enhanced_complete {
+            display_word_segment(source_words, index)
+        } else {
+            word.text.clone()
+        };
+        display_text.push_str(&segment);
+        let byte_end = display_text.len();
+        let duration_ms = word
+            .duration_ms
+            .filter(|duration| *duration > 0)
+            .or_else(|| {
+                source_words.get(index + 1).and_then(|next| {
+                    let duration = next.timestamp_ms.saturating_sub(word.timestamp_ms);
+                    (duration > 0).then_some(duration)
+                })
+            });
+        words.push(StageLyricWord {
+            timestamp_ms: word.timestamp_ms,
+            duration_ms,
+            byte_start,
+            byte_end,
+            text: SharedString::from(segment),
+        });
+    }
+    let display_text = if enhanced_complete {
+        display_text
+    } else {
+        text.to_owned()
+    };
+    (display_text, words)
 }
 
 /// Restore missing English word separators without changing source timestamps.
@@ -365,6 +437,27 @@ impl StageKaraokeLineView {
                 }
             }
         }
+        let mut boundary_delay = boundary_delay;
+        for background in self.line.background.iter() {
+            if let Some(timestamp) = next_word_timestamp(&background.words, self.position_ms) {
+                let delay = Duration::from_millis(
+                    timestamp
+                        .saturating_sub(self.position_ms)
+                        .max(TRANSPORT_MIN_SLEEP),
+                );
+                boundary_delay = Some(boundary_delay.map_or(delay, |current| current.min(delay)));
+            }
+            if let Some(active) = active_word_index(&background.words, self.position_ms)
+                && background.words.get(active).is_some_and(|word| {
+                    word.duration_ms.is_some_and(|duration| {
+                        duration > 0
+                            && self.position_ms < word.timestamp_ms.saturating_add(duration)
+                    })
+                })
+            {
+                animated_delay = Some(SUSTAINED_TRANSITION_FRAME_INTERVAL);
+            }
+        }
         match (boundary_delay, animated_delay) {
             (Some(boundary), Some(frame)) => Some(boundary.min(frame)),
             (Some(boundary), None) => Some(boundary),
@@ -382,12 +475,39 @@ impl Render for StageKaraokeLineView {
         }
 
         let animate = self.playback_state == PlaybackState::Playing && !self.scrubbing;
-        shaped::element(
-            self.line.text.clone(),
-            self.line.words.clone(),
-            shaped::LyricProgress::At(self.position_ms),
-            animate,
-        )
+        if self.line.kind == LyricLineKind::Instrumental && self.line.text.trim().is_empty() {
+            return interlude_dots(KaraokeLineState::Active).into_any_element();
+        }
+        let mut column = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(shaped::element_with_pitch(
+                self.line.text.clone(),
+                self.line.words.clone(),
+                self.line.pitch.clone(),
+                shaped::LyricProgress::At(self.position_ms),
+                animate,
+                shaped::PRIMARY_STYLE,
+            ));
+        for background in self.line.background.iter() {
+            column = column.child(shaped::background_element(
+                background.text.clone(),
+                background.words.clone(),
+                background.pitch.clone(),
+                shaped::LyricProgress::At(self.position_ms),
+                animate,
+            ));
+            if let Some(translation) = &background.translation {
+                column = column.child(shaped::auxiliary_element(
+                    translation.clone(),
+                    shaped::LyricProgress::At(self.position_ms),
+                ));
+            }
+        }
+        column.into_any_element()
     }
 }
 
@@ -1602,6 +1722,13 @@ fn lyric_text_layer(
     text_id: &'static str,
     index: usize,
 ) -> gpui::Stateful<gpui::Div> {
+    let has_active_overlay = active_karaoke_overlay.is_some();
+    let progress = match karaoke_state {
+        KaraokeLineState::Static | KaraokeLineState::Past | KaraokeLineState::Active => {
+            shaped::LyricProgress::Complete
+        }
+        KaraokeLineState::Future => shaped::LyricProgress::Pending,
+    };
     let mut text = div()
         .id(ElementId::named_usize(text_id, index))
         .w(px(content_width_px))
@@ -1625,13 +1752,34 @@ fn lyric_text_layer(
                 )),
         );
 
-    if let Some(translation) = &line.translation {
-        let progress = match karaoke_state {
-            KaraokeLineState::Static | KaraokeLineState::Past | KaraokeLineState::Active => {
-                shaped::LyricProgress::Complete
+    // The active row's overlay already contains independently timed
+    // background fragments; static rows must render them from source data.
+    if !has_active_overlay {
+        for background in line.background.iter() {
+            text = text.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(shaped::background_element(
+                        background.text.clone(),
+                        background.words.clone(),
+                        background.pitch.clone(),
+                        progress,
+                        false,
+                    )),
+            );
+            if let Some(translation) = &background.translation {
+                text = text.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .child(shaped::auxiliary_element(translation.clone(), progress)),
+                );
             }
-            KaraokeLineState::Future => shaped::LyricProgress::Pending,
-        };
+        }
+    }
+
+    if let Some(translation) = &line.translation {
         text = text.child(
             div()
                 .w_full()
@@ -1730,6 +1878,18 @@ fn active_enhanced_word_index(line: &StageLyricLine, position_ms: u64) -> Option
     line.words
         .partition_point(|word| word.timestamp_ms <= position_ms)
         .checked_sub(1)
+}
+
+fn active_word_index(words: &[StageLyricWord], position_ms: u64) -> Option<usize> {
+    words
+        .partition_point(|word| word.timestamp_ms <= position_ms)
+        .checked_sub(1)
+}
+
+fn next_word_timestamp(words: &[StageLyricWord], position_ms: u64) -> Option<u64> {
+    words
+        .get(words.partition_point(|word| word.timestamp_ms <= position_ms))
+        .map(|word| word.timestamp_ms)
 }
 
 fn next_enhanced_word_timestamp(line: &StageLyricLine, position_ms: u64) -> Option<u64> {
@@ -2080,13 +2240,44 @@ fn stage_primary_lyric(
             .into_any_element();
     }
 
+    if line.kind == LyricLineKind::Instrumental && line.text.trim().is_empty() {
+        return interlude_dots(karaoke_state).into_any_element();
+    }
+
     let progress = match karaoke_state {
         KaraokeLineState::Static | KaraokeLineState::Past | KaraokeLineState::Active => {
             shaped::LyricProgress::Complete
         }
         KaraokeLineState::Future => shaped::LyricProgress::Pending,
     };
-    shaped::element(line.text.clone(), line.words.clone(), progress, false).into_any_element()
+    shaped::element_with_pitch(
+        line.text.clone(),
+        line.words.clone(),
+        line.pitch.clone(),
+        progress,
+        false,
+        shaped::PRIMARY_STYLE,
+    )
+    .into_any_element()
+}
+
+/// An authored instrumental span renders as a quiet presence rather than an
+/// empty row that can be mistaken for missing lyrics.
+fn interlude_dots(state: KaraokeLineState) -> gpui::AnyElement {
+    let alpha = match state {
+        KaraokeLineState::Active => 0.78,
+        KaraokeLineState::Past => 0.42,
+        KaraokeLineState::Future => 0.22,
+        KaraokeLineState::Static => 0.34,
+    };
+    div()
+        .w_full()
+        .min_h(px(38.0))
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .children((0..3).map(move |_| div().size(px(5.0)).rounded_full().bg(dark::white(alpha))))
+        .into_any_element()
 }
 
 /// Convert high-resolution trackpad deltas into bounded logical rows.
@@ -2159,9 +2350,16 @@ fn estimated_lyric_row_height(line: &StageLyricLine, width: f32) -> f32 {
     let translation = line.translation.as_ref().map_or(0.0, |text| {
         approximate_lyric_lines(text.as_str(), width, 15.0) as f32 * 21.0 + 4.0
     });
+    let background = line.background.iter().fold(0.0, |total, background| {
+        let text = approximate_lyric_lines(background.text.as_str(), width, 16.0) as f32 * 22.0;
+        let translation = background.translation.as_ref().map_or(0.0, |text| {
+            approximate_lyric_lines(text.as_str(), width, 15.0) as f32 * 21.0 + 4.0
+        });
+        total + text + translation + 4.0
+    });
     // Keep measured/estimated rows in the same coordinate system. A
     // scaled karaoke leaf can be taller than its initial cached bounds.
-    (primary + translation + 52.0).max(PLAYBACK_STACK_DEFAULT_ROW_HEIGHT_PX)
+    (primary + background + translation + 52.0).max(PLAYBACK_STACK_DEFAULT_ROW_HEIGHT_PX)
 }
 
 /// Resolve the lyric column before measuring wrapped text. Current Taffy
@@ -2250,16 +2448,20 @@ fn playback_stack_viewport_profile(
 }
 
 fn enhanced_words_cover_primary_text(line: &LyricLine) -> bool {
-    if line.words.is_empty() || line.text.is_empty() {
+    words_cover_text(&line.text, &line.words)
+}
+
+fn words_cover_text(text: &str, words: &[crate::lyrics::LyricWord]) -> bool {
+    if words.is_empty() || text.is_empty() {
         return false;
     }
     // Timed provider syllables may omit spaces while the display transcript
     // includes them (or vice versa). Compare meaningful characters only;
     // never infer timing or allow mismatched punctuation/letters.
-    line.words
+    words
         .iter()
         .flat_map(|word| word.text.chars().filter(|ch| !ch.is_whitespace()))
-        .eq(line.text.chars().filter(|ch| !ch.is_whitespace()))
+        .eq(text.chars().filter(|ch| !ch.is_whitespace()))
 }
 
 fn format_lyric_time(ms: u64) -> String {
@@ -2294,8 +2496,8 @@ mod tests {
         let mut line = LyricLine {
             timestamp_ms: 0,
             text: "And all the dreams".to_owned(),
-            translation: None,
             words: words.into(),
+            ..LyricLine::default()
         };
         assert!(enhanced_words_cover_primary_text(&line));
         line.text = "And all the nights".to_owned();
@@ -2316,8 +2518,8 @@ mod tests {
         let line = LyricLine {
             timestamp_ms: 0,
             text: "andwe'llgetitright".to_owned(),
-            translation: None,
             words: words.into(),
+            ..LyricLine::default()
         };
         let stage = StageLyricLine::from_source(&line);
         assert_eq!(stage.text.as_ref(), "and we'll get it right");
@@ -2358,8 +2560,8 @@ mod tests {
         let line = LyricLine {
             timestamp_ms: 0,
             text: "a".repeat(words.len()),
-            translation: None,
             words: words.into(),
+            ..LyricLine::default()
         };
         assert!(StageLyricLine::from_source(&line).enhanced_complete);
     }
@@ -3075,7 +3277,6 @@ mod tests {
         let complete = LyricLine {
             timestamp_ms: 1_000,
             text: "你好 世界".into(),
-            translation: None,
             words: Arc::from([
                 LyricWord {
                     timestamp_ms: 1_000,
@@ -3088,18 +3289,19 @@ mod tests {
                     text: "世界".into(),
                 },
             ]),
+            ..LyricLine::default()
         };
         assert!(enhanced_words_cover_primary_text(&complete));
 
         let incomplete = LyricLine {
             timestamp_ms: 1_000,
             text: "前缀你好".into(),
-            translation: None,
             words: Arc::from([LyricWord {
                 timestamp_ms: 1_200,
                 duration_ms: None,
                 text: "你好".into(),
             }]),
+            ..LyricLine::default()
         };
         assert!(!enhanced_words_cover_primary_text(&incomplete));
     }
@@ -3109,7 +3311,6 @@ mod tests {
         let source = LyricLine {
             timestamp_ms: 1_000,
             text: "你好 世界".into(),
-            translation: None,
             words: Arc::from([
                 LyricWord {
                     timestamp_ms: 1_000,
@@ -3122,6 +3323,7 @@ mod tests {
                     text: "世界".into(),
                 },
             ]),
+            ..LyricLine::default()
         };
         let line = StageLyricLine::from_source(&source);
         assert_eq!(active_enhanced_word_index(&line, 999), None);
@@ -3145,8 +3347,13 @@ mod tests {
     fn karaoke_leaf_owns_word_boundaries_and_end_deadlines() {
         let line = StageLyricLine {
             timestamp_ms: 1_000,
+            end_ms: None,
             text: SharedString::from("啊好"),
             translation: None,
+            pitch: Arc::from([]),
+            background: Arc::from([]),
+            kind: LyricLineKind::Lyrics,
+            agent: None,
             words: Arc::from([
                 StageLyricWord {
                     timestamp_ms: 1_000,
@@ -3174,16 +3381,76 @@ mod tests {
     }
 
     #[test]
+    fn background_vocal_keeps_its_own_timing_and_row_space() {
+        let source = LyricLine {
+            timestamp_ms: 1_000,
+            end_ms: Some(4_000),
+            text: "Hello".into(),
+            words: Arc::from([LyricWord {
+                timestamp_ms: 1_000,
+                duration_ms: Some(1_000),
+                text: "Hello".into(),
+            }]),
+            background: Arc::from([crate::lyrics::LyricBackground {
+                timestamp_ms: 2_000,
+                end_ms: Some(3_000),
+                text: "(ooh)".into(),
+                translation: Some("哦".into()),
+                words: Arc::from([
+                    LyricWord {
+                        timestamp_ms: 2_000,
+                        duration_ms: Some(400),
+                        text: "(ooh".into(),
+                    },
+                    LyricWord {
+                        timestamp_ms: 2_400,
+                        duration_ms: Some(600),
+                        text: ")".into(),
+                    },
+                ]),
+                pitch: Arc::from([None, None]),
+                agent: Some("v1".into()),
+            }]),
+            ..LyricLine::default()
+        };
+        let line = StageLyricLine::from_source(&source);
+        assert_eq!(line.text.as_ref(), "Hello");
+        assert_eq!(line.words.len(), 1);
+        assert_eq!(line.background.len(), 1);
+        assert_eq!(line.background[0].text.as_ref(), "(ooh)");
+        assert_eq!(line.background[0].words.len(), 2);
+        assert_eq!(line.background[0].words[1].timestamp_ms, 2_400);
+        let bare = StageLyricLine::from_plain("Hello");
+        assert!(
+            estimated_lyric_row_height(&line, 495.0) > estimated_lyric_row_height(&bare, 495.0)
+        );
+    }
+
+    #[test]
+    fn instrumental_line_renders_as_interlude_not_missing_text() {
+        let source = LyricLine {
+            timestamp_ms: 5_000,
+            end_ms: Some(9_000),
+            kind: LyricLineKind::Instrumental,
+            ..LyricLine::default()
+        };
+        let line = StageLyricLine::from_source(&source);
+        assert_eq!(line.kind, LyricLineKind::Instrumental);
+        assert!(line.text.is_empty());
+        assert_eq!(line.end_ms, Some(9_000));
+    }
+
+    #[test]
     fn authored_word_duration_drives_continuous_reveal_progress() {
         let source = LyricLine {
             timestamp_ms: 1_000,
             text: "ABC".into(),
-            translation: None,
             words: Arc::from([LyricWord {
                 timestamp_ms: 1_000,
                 duration_ms: Some(300),
                 text: "ABC".into(),
             }]),
+            ..LyricLine::default()
         };
         let line = StageLyricLine::from_source(&source);
         let word = &line.words[0];
