@@ -93,6 +93,10 @@ fn fs_stage_spectrum(input: SpectrumVarying) -> @location(0) vec4<f32> {
         eased,
     );
     let ends = smoothstep(0.0, 0.09, input.uv.x) * smoothstep(1.0, 0.91, input.uv.x);
+    // Fade the stroke itself out before the group edges. Pinning the level to
+    // zero alone still painted a horizontal baseline along the bottom corners,
+    // which read as a stray border rather than part of the curve.
+    let edge_fade = smoothstep(0.0, 0.07, input.uv.x) * smoothstep(1.0, 0.93, input.uv.x);
     let level = clamp(raw_level * intensity * ends, 0.0, 1.0);
     let line_y = 1.0 - level;
     let half_px = clamp(bar_px * 0.12, 0.8, 2.5);
@@ -100,7 +104,7 @@ fn fs_stage_spectrum(input: SpectrumVarying) -> @location(0) vec4<f32> {
     let distance_to_line = abs(input.uv.y - line_y);
     let line = 1.0 - smoothstep(half_uv, half_uv + 0.05, distance_to_line);
     let glow = 1.0 - smoothstep(0.0, 0.10, distance_to_line);
-    let alpha = (line * 0.86 + glow * 0.12) * intensity;
+    let alpha = (line * 0.86 + glow * 0.12) * intensity * edge_fade;
     let color = mix(input.color, vec3<f32>(1.0), 0.14 + level * 0.30);
     return vec4<f32>(color * alpha, alpha);
 }
