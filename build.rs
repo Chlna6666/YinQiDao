@@ -30,6 +30,18 @@ fn main() {
                 .entry("vs_liquid_glass", ShaderStage::Vertex)
                 .entry("fs_liquid_glass", ShaderStage::Fragment),
         )
+        .shader(
+            Shader::new("stage_breath")
+                .wgsl_file("src/gpu/stage_breath.wgsl")
+                .entry("vs_stage_breath", ShaderStage::Vertex)
+                .entry("fs_stage_breath", ShaderStage::Fragment),
+        )
+        .shader(
+            Shader::new("stage_spectrum")
+                .wgsl_file("src/gpu/stage_spectrum.wgsl")
+                .entry("vs_stage_spectrum", ShaderStage::Vertex)
+                .entry("fs_stage_spectrum", ShaderStage::Fragment),
+        )
         .emit()
         .unwrap_or_else(|error| panic!("failed to compile YinQiDao native shaders: {error}"));
 

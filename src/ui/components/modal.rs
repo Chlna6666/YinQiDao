@@ -56,6 +56,7 @@ pub enum GlobalModal {
     ServiceAuth,
     ContextMenu(Box<ContextMenuData>),
     SidebarModules,
+    StageSettings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +161,9 @@ pub fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> Option<AnyElement> 
         Some(GlobalModal::ServiceAuth) => Some(render_service_auth_modal(cx)),
         Some(GlobalModal::ContextMenu(data)) => Some(render_context_menu_modal(data, cx)),
         Some(GlobalModal::SidebarModules) => Some(render_sidebar_modules_modal(app, cx)),
+        Some(GlobalModal::StageSettings) => {
+            Some(crate::ui::stage_settings_panel::render_modal(app, cx))
+        }
         None => None,
     }
 }

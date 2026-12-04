@@ -26,6 +26,7 @@ mod quick_audio_window;
 mod player_stage;
 #[path = "plugin/settings.rs"]
 pub(crate) mod plugin_settings;
+mod stage_audio_effects;
 mod stage_chrome;
 mod stage_controls;
 mod stage_lyrics;

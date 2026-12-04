@@ -15,7 +15,7 @@ use crate::{
 
 use super::{
     app_ui_events::{self, AppUiEvent},
-    player_legacy, stage_controls, stage_lyrics, stage_settings_panel,
+    player_legacy, stage_audio_effects, stage_controls, stage_lyrics, stage_settings_panel,
     shell::MusicApp,
     theme::{dark, SampledMotion, STAGE_BG, TEXT_WHITE, elegant_gradient_for, themed_icon},
 };
@@ -245,6 +245,7 @@ pub(super) fn sync_if_created(app: &MusicApp, cx: &mut Context<MusicApp>) {
             changed = true;
         }
         if changed {
+            stage.audio_effects.update(cx, |_, cx| cx.notify());
             cx.notify();
         }
     });
@@ -265,10 +266,10 @@ pub(super) fn render(
         artwork_len: artwork.as_ref().map_or(0, |bytes| bytes.len()),
     };
     let playing = app.snapshot.state == PlaybackState::Playing;
+    let visible = app.stage_open || app.stage_animating;
     let initial_chrome_motion = app.stage_chrome_motion;
     let initial_chrome_epoch = app.stage_chrome_epoch;
     let initial_stage_settings = app.config.stage.clone();
-    let initial_settings_open = app.stage_settings_open;
     let parent = cx.entity().downgrade();
 
     let ui_events = app_ui_events::bridge(cx);
@@ -280,6 +281,8 @@ pub(super) fn render(
             return view.clone();
         }
         let view_events = ui_events.clone();
+        let audio_effects =
+            cx.new(|_| stage_audio_effects::StageAudioEffectsView::new(parent.clone()));
         let view = cx.new(move |cx| {
             let ui_subscription = cx.subscribe(&view_events, |stage: &mut StagePlayerView, _bridge, event, cx| {
                 if let AppUiEvent::PlaybackStateChanged(state) = *event {
@@ -288,6 +291,7 @@ pub(super) fn render(
                         stage.playing = playing;
                         let fluid = stage.fluid_background.clone();
                         fluid.update(cx, |view, cx| view.set_playing(playing, cx));
+                        stage.audio_effects.update(cx, |_, cx| cx.notify());
                     }
                 }
             });
@@ -299,10 +303,11 @@ pub(super) fn render(
                 cover: StageCoverRenderData::default(),
                 key: StagePlayerRenderKey::default(),
                 playing: false,
+                visible,
                 chrome_layout: initial_chrome_motion,
                 chrome_epoch: initial_chrome_epoch,
                 stage_settings: initial_stage_settings,
-                settings_open: initial_settings_open,
+                audio_effects,
                 _ui_subscription: ui_subscription,
             }
         });
@@ -312,6 +317,7 @@ pub(super) fn render(
 
     stage.update(cx, |stage, cx| {
         let mut changed = false;
+        let mut effects_changed = false;
         let fluid_changed = stage.fluid_background != fluid_background;
         if stage.key != key {
             stage.key = key;
@@ -326,9 +332,14 @@ pub(super) fn render(
             changed = true;
         }
         if stage.playing != playing || fluid_changed {
+            effects_changed |= stage.playing != playing;
             stage.playing = playing;
             let fluid = stage.fluid_background.clone();
             fluid.update(cx, |view, cx| view.set_playing(playing, cx));
+        }
+        if stage.visible != visible {
+            stage.visible = visible;
+            effects_changed = true;
         }
         if stage.lyrics != lyrics {
             stage.lyrics = lyrics.clone();
@@ -346,10 +357,10 @@ pub(super) fn render(
         if stage.stage_settings != app.config.stage {
             stage.stage_settings = app.config.stage.clone();
             changed = true;
+            effects_changed = true;
         }
-        if stage.settings_open != app.stage_settings_open {
-            stage.settings_open = app.stage_settings_open;
-            changed = true;
+        if effects_changed {
+            stage.audio_effects.update(cx, |_, cx| cx.notify());
         }
         if changed {
             cx.notify();
@@ -363,6 +374,32 @@ pub(super) fn render(
     div().size_full().child(AnyView::from(stage)).into_any_element()
 }
 
+
+pub(super) fn stage_cover_bounds(
+    viewport_width: f32,
+    viewport_height: f32,
+    visible_progress: f32,
+) -> gpui::Bounds<gpui::Pixels> {
+    let layout = StageLayoutMetrics::compute(viewport_width, viewport_height, visible_progress);
+    let center_x = layout.gutter
+        + if layout.horizontal {
+            layout.artwork_column_width * 0.5
+        } else {
+            (viewport_width - 2.0 * layout.gutter).max(1.0) * 0.5
+        };
+    let cluster_height = layout.artwork_cluster_height();
+    let top = layout.content_top
+        + ((layout.content_height - cluster_height) * 0.5).max(0.0)
+        + layout.cover_visual_offset_y(visible_progress);
+    gpui::Bounds::new(
+        gpui::point(
+            px(center_x - layout.cover_size * 0.5),
+            px(top),
+        ),
+        gpui::size(px(layout.cover_size), px(layout.cover_size)),
+    )
+}
+
 struct StagePlayerView {
     parent: WeakEntity<MusicApp>,
     fluid_background: Entity<AppleFluidView>,
@@ -374,7 +411,8 @@ struct StagePlayerView {
     chrome_layout: StageChromeLayoutMotion,
     chrome_epoch: u64,
     stage_settings: StageSettings,
-    settings_open: bool,
+    visible: bool,
+    audio_effects: Entity<stage_audio_effects::StageAudioEffectsView>,
     _ui_subscription: Subscription,
 }
 
@@ -504,6 +542,7 @@ impl Render for StagePlayerView {
                 self.fluid_background.clone(),
                 self.stage_settings.background_brightness,
             ))
+            .child(AnyView::from(self.audio_effects.clone()))
             .child(
                 div()
                     .absolute()
@@ -515,10 +554,8 @@ impl Render for StagePlayerView {
                     .pb(px(layout.content_bottom))
                     .child(columns),
             )
-            .child(stage_settings_panel::render(
+            .child(stage_settings_panel::render_trigger(
                 self.parent.clone(),
-                &self.stage_settings,
-                self.settings_open,
                 visible_progress,
             ))
             .with_layout_animation_target(layout_animating)

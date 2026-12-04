@@ -68,6 +68,12 @@ pub struct StageSettings {
     pub lyrics: StageLyricsSettings,
     /// 0.40..=1.00; 1.0 keeps the fluid at its authored brightness.
     pub background_brightness: f32,
+    /// Low-frequency cover halo; mids/highs add a restrained brightness lift.
+    #[serde(default)]
+    pub cover_breath: bool,
+    /// Bottom low-to-high spectrum; lyrics are never displaced by it.
+    #[serde(default)]
+    pub bottom_spectrum: bool,
 }
 
 impl Default for StageSettings {
@@ -75,6 +81,8 @@ impl Default for StageSettings {
         Self {
             lyrics: StageLyricsSettings::default(),
             background_brightness: 1.0,
+            cover_breath: false,
+            bottom_spectrum: false,
         }
     }
 }

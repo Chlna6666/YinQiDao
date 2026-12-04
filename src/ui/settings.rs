@@ -959,7 +959,7 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
     }
     card(
         "沉浸式舞台",
-        "主界面与舞台内浮层共用同一份配置；调整立即生效并在下次打开时沿用",
+        "舞台设置弹窗与主界面共用同一份配置；调整立即生效并在下次打开时沿用",
         div()
             .flex()
             .flex_col()
@@ -999,6 +999,26 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
                 "stage-brightness-inc",
                 cx.listener(|this, _, _, cx| this.adjust_stage_brightness(-0.1, cx)),
                 cx.listener(|this, _, _, cx| this.adjust_stage_brightness(0.1, cx)),
+            ))
+            .child(toggle_row(
+                "封面呼吸",
+                "低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色",
+                "stage-cover-breath",
+                config.cover_breath,
+                cx.listener(|this, _, _, cx| {
+                    let enabled = !this.config.stage.cover_breath;
+                    this.set_stage_cover_breath(enabled, cx);
+                }),
+            ))
+            .child(toggle_row(
+                "底部频谱",
+                "舞台底部从左到右排列低频到高频，歌词不随节拍跳动",
+                "stage-bottom-spectrum",
+                config.bottom_spectrum,
+                cx.listener(|this, _, _, cx| {
+                    let enabled = !this.config.stage.bottom_spectrum;
+                    this.set_stage_bottom_spectrum(enabled, cx);
+                }),
             )),
     )
 }

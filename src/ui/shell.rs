@@ -327,7 +327,6 @@ pub struct MusicApp {
     pub(crate) stage_last_mouse_pos: Option<gpui::Point<gpui::Pixels>>,
     pub(crate) stage_controls_hovered: bool,
     pub(crate) stage_suppress_wake_until: Option<std::time::Instant>,
-    pub(crate) stage_settings_open: bool,
     /// Shared chrome transition, copied into each retained stage child.
     pub(crate) stage_chrome_motion: theme::SampledMotion,
     pub(crate) stage_chrome_epoch: u64,
@@ -1185,7 +1184,6 @@ impl MusicApp {
             stage_last_mouse_pos: None,
             stage_controls_hovered: false,
             stage_suppress_wake_until: None,
-            stage_settings_open: false,
             stage_chrome_motion: stage_chrome::fade_motion(false),
             stage_chrome_epoch: 0,
             transport_root_notify_pending: false,
@@ -2343,7 +2341,6 @@ impl MusicApp {
         self.stage_last_user_activity = std::time::Instant::now();
         self.stage_last_mouse_pos = None;
         self.stage_suppress_wake_until = None;
-        self.stage_settings_open = false;
         self.page = AppPage::Player;
         route::navigate_to(cx, AppPage::Player);
         cx.notify();
@@ -2363,23 +2360,10 @@ impl MusicApp {
             );
         }
         self.begin_stage_transition(false, cx);
+        crate::audio::visualizer::set_enabled(false);
         self.stage_last_mouse_pos = None;
         self.stage_suppress_wake_until = None;
-        self.stage_settings_open = false;
         cx.notify();
-    }
-
-    pub(crate) fn toggle_stage_settings(&mut self, cx: &mut Context<Self>) {
-        self.stage_settings_open = !self.stage_settings_open;
-        self.stage_last_user_activity = std::time::Instant::now();
-        cx.notify();
-    }
-
-    pub(crate) fn close_stage_settings(&mut self, cx: &mut Context<Self>) {
-        if self.stage_settings_open {
-            self.stage_settings_open = false;
-            cx.notify();
-        }
     }
 
     fn update_stage_settings(&mut self, cx: &mut Context<Self>) {
@@ -2409,6 +2393,16 @@ impl MusicApp {
         cx: &mut Context<Self>,
     ) {
         self.config.stage.lyrics.motion = motion;
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn set_stage_cover_breath(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.stage.cover_breath = enabled;
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn set_stage_bottom_spectrum(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.stage.bottom_spectrum = enabled;
         self.update_stage_settings(cx);
     }
 
@@ -2489,7 +2483,6 @@ impl MusicApp {
         self.stage_controls_hovered = false;
         self.stage_last_mouse_pos = Some(pointer_pos);
         self.stage_suppress_wake_until = Some(now);
-        self.stage_settings_open = false;
         if needs_notify {
             // This event is emitted by StageTitlebarView itself. Synchronously
             // calling sync_stage_chrome_surfaces would update the same titlebar
@@ -7190,9 +7183,11 @@ impl Render for MusicApp {
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
                     if key == "escape" {
-                        if this.stage_settings_open {
-                            this.stage_settings_open = false;
-                            cx.notify();
+                        if matches!(
+                            this.active_modal,
+                            Some(crate::ui::components::modal::GlobalModal::StageSettings)
+                        ) {
+                            this.close_modal(cx);
                         } else {
                             this.close_stage(cx);
                         }

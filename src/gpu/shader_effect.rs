@@ -37,6 +37,8 @@ pub(crate) enum ShaderKind {
     Fluid,
     MeshGradient,
     LiquidGlass,
+    StageBreath,
+    StageSpectrum,
 }
 
 impl ShaderKind {
@@ -45,6 +47,8 @@ impl ShaderKind {
             Self::Fluid => ("vs_shader_effect", "fs_apple_fluid_opaque"),
             Self::MeshGradient => ("vs_mesh_gradient", "fs_mesh_gradient"),
             Self::LiquidGlass => ("vs_liquid_glass", "fs_liquid_glass"),
+            Self::StageBreath => ("vs_stage_breath", "fs_stage_breath"),
+            Self::StageSpectrum => ("vs_stage_spectrum", "fs_stage_spectrum"),
         }
     }
 }
@@ -550,7 +554,9 @@ impl EffectRenderer {
                     context.color_format(),
                     match kind {
                         ShaderKind::Fluid | ShaderKind::MeshGradient => BlendMode::Replace,
-                        ShaderKind::LiquidGlass => BlendMode::PremultipliedAlpha,
+                        ShaderKind::LiquidGlass
+                        | ShaderKind::StageBreath
+                        | ShaderKind::StageSpectrum => BlendMode::PremultipliedAlpha,
                     },
                 )],
                 primitive_topology: PrimitiveTopology::TriangleList,
