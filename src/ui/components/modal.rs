@@ -424,11 +424,20 @@ fn sidebar_module_editor_row(
             })
         })
         .on_drop::<SidebarModuleDrag>(move |payload, _window, cx| {
-            let _ = drop_weak.update(cx, |app, cx| {
-                if let Some(draft) = app.sidebar_modules_draft.as_mut() {
-                    draft.move_module(payload.module, group, Some(module));
-                    cx.notify();
-                }
+            // Finish the drag event before removing/remounting the source row.
+            // Mutating the list inside the drop handler can unmount the row that
+            // owns the drag preview while GPUI is still releasing that binding,
+            // leaving stale preview entities on the following frame.
+            let source = payload.module;
+            let target = module;
+            let drop_weak = drop_weak.clone();
+            cx.defer(move |cx| {
+                let _ = drop_weak.update(cx, |app, cx| {
+                    if let Some(draft) = app.sidebar_modules_draft.as_mut() {
+                        draft.move_module(source, group, Some(target));
+                        cx.notify();
+                    }
+                });
             });
         })
         .child(
@@ -458,11 +467,15 @@ fn sidebar_module_editor_divider(weak: &WeakEntity<MusicApp>) -> AnyElement {
         .justify_center()
         .drag_over::<SidebarModuleDrag>(|style, _, _, _| style.bg(theme::accent_red_muted()))
         .on_drop::<SidebarModuleDrag>(move |payload, _window, cx| {
-            let _ = drop_weak.update(cx, |app, cx| {
-                if let Some(draft) = app.sidebar_modules_draft.as_mut() {
-                    draft.move_module_across_divider(payload.module);
-                    cx.notify();
-                }
+            let module = payload.module;
+            let drop_weak = drop_weak.clone();
+            cx.defer(move |cx| {
+                let _ = drop_weak.update(cx, |app, cx| {
+                    if let Some(draft) = app.sidebar_modules_draft.as_mut() {
+                        draft.move_module_across_divider(module);
+                        cx.notify();
+                    }
+                });
             });
         })
         .child(
