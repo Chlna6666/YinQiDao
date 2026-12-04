@@ -1724,27 +1724,12 @@ fn toggle_switch(
     active: bool,
     handler: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .w(px(46.0))
-        .h(px(26.0))
-        .p(px(3.0))
-        .rounded_full()
-        .cursor_pointer()
-        .bg(if active { ACCENT_RED } else { theme::BORDER_HAIRLINE })
-        .flex()
-        .when(active, |style| style.justify_end())
-        .when(!active, |style| style.justify_start())
-        .child(
-            div()
-                .size(px(20.0))
-                .rounded_full()
-                .bg(theme::BG_CARD)
-                .shadow_sm(),
-        )
-        .transition(press_transition())
-        .active(|style| style.scale(0.96))
-        .on_mouse_down(gpui::MouseButton::Left, handler)
+    crate::ui::components::switch::toggle_switch(
+        id,
+        active,
+        crate::ui::components::switch::SwitchStyle::light(),
+        handler,
+    )
 }
 
 fn toggle_row(

@@ -7,13 +7,38 @@ use lucide_gpui::icon;
 use crate::settings::{SpectrumAlignment, SpectrumStyle, StageLyricAlignment, StageLyricMotion};
 
 use super::{
-    components::{dialog::DialogTheme, modal::GlobalModal, tooltip::tooltip},
+    components::{
+        dialog::DialogTheme,
+        modal::GlobalModal,
+        switch::{SwitchStyle, toggle_switch},
+        tooltip::tooltip,
+    },
     shell::{MusicApp, app_listener},
     theme::{self, TEXT_WHITE, dark, themed_icon},
 };
 
 /// Bottom-right entry point. The settings are a dark, scrim-less popover so
 /// opening them never dims the stage or competes with the lyrics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum StageSettingsTab {
+    #[default]
+    Lyrics,
+    Background,
+    Audio,
+    Spectrum,
+    Color,
+}
+
+impl StageSettingsTab {
+    const ALL: [(Self, &'static str); 5] = [
+        (Self::Lyrics, "歌词"),
+        (Self::Background, "背景"),
+        (Self::Audio, "音频"),
+        (Self::Spectrum, "频谱"),
+        (Self::Color, "颜色"),
+    ];
+}
+
 pub(super) fn render_trigger(parent: WeakEntity<MusicApp>, visibility: f32) -> AnyElement {
     if visibility <= 0.01 {
         return div().into_any_element();
@@ -118,6 +143,170 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
     let dynamic_blur = app.config.dynamic_blur;
     let parent = cx.weak_entity();
     let dialog = DialogTheme::dark();
+    let tab = app.stage_settings_tab;
+
+    let content = match tab {
+        StageSettingsTab::Lyrics => panel_page()
+            .child(
+                panel_card()
+                    .child(value_row(
+                        "歌词字号",
+                        format!("{font_size:.0} px"),
+                        parent.clone(),
+                        |app, cx| app.adjust_stage_font_size(-2.0, cx),
+                        |app, cx| app.adjust_stage_font_size(2.0, cx),
+                    ))
+                    .child(choice_row(
+                        "歌词对齐",
+                        parent.clone(),
+                        [
+                            ("左对齐", StageLyricAlignment::Left),
+                            ("居中", StageLyricAlignment::Center),
+                        ],
+                        settings.lyrics.alignment,
+                        |app, value, cx| app.set_stage_alignment(value, cx),
+                    ))
+                    .child(choice_row(
+                        "歌词动效",
+                        parent,
+                        [
+                            ("完整", StageLyricMotion::Full),
+                            ("简化", StageLyricMotion::Simplified),
+                        ],
+                        settings.lyrics.motion,
+                        |app, value, cx| app.set_stage_motion(value, cx),
+                    )),
+            )
+            .into_any_element(),
+        StageSettingsTab::Background => panel_page()
+            .child(
+                panel_card()
+                    .child(value_row(
+                        "背景亮度",
+                        format!("{:.0}%", brightness * 100.0),
+                        parent.clone(),
+                        |app, cx| app.adjust_stage_brightness(-0.1, cx),
+                        |app, cx| app.adjust_stage_brightness(0.1, cx),
+                    ))
+                    .child(effect_toggle_row(
+                        "动态弥散背景",
+                        "开启后流体背景随时间流动，关闭后固定为静态封面渐变",
+                        "stage-dynamic-blur",
+                        dynamic_blur,
+                        cx.listener(|app, _, _, cx| app.toggle_blur(cx)),
+                    ))
+                    .child(value_row(
+                        "背景模糊",
+                        format!("{blur_radius:.0} px"),
+                        parent,
+                        |app, cx| app.adjust_blur_radius(-2.0, cx),
+                        |app, cx| app.adjust_blur_radius(2.0, cx),
+                    )),
+            )
+            .into_any_element(),
+        StageSettingsTab::Audio => panel_page()
+            .child(
+                panel_card()
+                    .child(effect_toggle_row(
+                        "封面呼吸",
+                        "低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色",
+                        "stage-cover-breath",
+                        settings.cover_breath,
+                        cx.listener(|app, _, _, cx| {
+                            let enabled = !app.config.stage.cover_breath;
+                            app.set_stage_cover_breath(enabled, cx);
+                        }),
+                    ))
+                    .child(effect_toggle_row(
+                        "底部频谱",
+                        "舞台底部低频到高频，位于模糊背景之上；默认关闭",
+                        "stage-bottom-spectrum",
+                        settings.bottom_spectrum,
+                        cx.listener(|app, _, _, cx| {
+                            let enabled = !app.config.stage.bottom_spectrum;
+                            app.set_stage_bottom_spectrum(enabled, cx);
+                        }),
+                    ))
+                    .child(effect_toggle_row(
+                        "底部光晕",
+                        "低矮柔边，只随低频在底部轻微起伏；与频谱共用颜色",
+                        "stage-bottom-glow",
+                        settings.bottom_glow,
+                        cx.listener(|app, _, _, cx| {
+                            let enabled = !app.config.stage.bottom_glow;
+                            app.set_stage_bottom_glow(enabled, cx);
+                        }),
+                    ))
+                    .child(value_row(
+                        "效果强度",
+                        format!("{:.0}%", intensity * 100.0),
+                        parent.clone(),
+                        |app, cx| app.adjust_stage_effect_intensity(-0.1, cx),
+                        |app, cx| app.adjust_stage_effect_intensity(0.1, cx),
+                    ))
+                    .child(value_row(
+                        "光晕高度",
+                        format!("{glow_height:.0} px"),
+                        parent,
+                        |app, cx| app.adjust_stage_glow_height(-8.0, cx),
+                        |app, cx| app.adjust_stage_glow_height(8.0, cx),
+                    )),
+            )
+            .into_any_element(),
+        StageSettingsTab::Spectrum => panel_page()
+            .child(
+                panel_card()
+                    .child(choice_row(
+                        "频谱样式",
+                        parent.clone(),
+                        [
+                            ("阶梯", SpectrumStyle::Bars),
+                            ("曲线", SpectrumStyle::Curve),
+                        ],
+                        settings.spectrum_style,
+                        |app, value, cx| app.set_stage_spectrum_style(value, cx),
+                    ))
+                    .child(choice_row(
+                        "频谱对齐",
+                        parent.clone(),
+                        [
+                            ("左", SpectrumAlignment::Left),
+                            ("居中", SpectrumAlignment::Center),
+                            ("右", SpectrumAlignment::Right),
+                        ],
+                        settings.spectrum_alignment,
+                        |app, value, cx| app.set_stage_spectrum_alignment(value, cx),
+                    ))
+                    .child(value_row(
+                        "频谱粗细",
+                        format!("{spectrum_bar_width:.0} px"),
+                        parent.clone(),
+                        |app, cx| app.adjust_stage_spectrum_bar_width(-2.0, cx),
+                        |app, cx| app.adjust_stage_spectrum_bar_width(2.0, cx),
+                    ))
+                    .child(value_row(
+                        "频谱条数",
+                        format!("{spectrum_bands} 条"),
+                        parent.clone(),
+                        |app, cx| app.adjust_stage_spectrum_bands(-8, cx),
+                        |app, cx| app.adjust_stage_spectrum_bands(8, cx),
+                    ))
+                    .child(value_row(
+                        "频谱高度",
+                        format!("{spectrum_height:.0} px"),
+                        parent,
+                        |app, cx| app.adjust_stage_spectrum_height(-8.0, cx),
+                        |app, cx| app.adjust_stage_spectrum_height(8.0, cx),
+                    )),
+            )
+            .into_any_element(),
+        StageSettingsTab::Color => panel_page()
+            .child(panel_card().child(audio_effect_color_row_dark(app, cx)))
+            .child(div().text_xs().text_color(dialog.text_tertiary).child(
+                "封面呼吸、底部频谱与底部光晕共用这一颜色；跟随封面时会从当前封面主色推导。",
+            ))
+            .into_any_element(),
+    };
 
     div()
         .id("stage-settings-backdrop")
@@ -137,9 +326,9 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
             div()
                 .id("stage-settings-panel")
                 .occlude()
-                .w(px(620.0))
+                .w(px(560.0))
                 .max_w_full()
-                .h(px(620.0))
+                .h(px(520.0))
                 .max_h_full()
                 .rounded_2xl()
                 .bg(dialog.surface)
@@ -175,7 +364,7 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                                     div()
                                         .text_xs()
                                         .text_color(dialog.text_tertiary)
-                                        .child("歌词、背景与音频动效即时预览；不暂停播放"),
+                                        .child("按 Tab 调整，修改即时预览；不暂停播放"),
                                 ),
                         )
                         .child(
@@ -192,6 +381,7 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                                 ),
                         ),
                 )
+                .child(tab_bar(tab, cx))
                 .child(
                     div()
                         .id("stage-settings-scroll")
@@ -200,223 +390,7 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                         .overflow_y_scroll()
                         .scrollbar_width(px(9.0))
                         .pr_1()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap_4()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(section_label("歌词"))
-                                        .child(
-                                            panel_card()
-                                                .child(value_row(
-                                                    "歌词字号",
-                                                    format!("{font_size:.0} px"),
-                                                    parent.clone(),
-                                                    |app, cx| {
-                                                        app.adjust_stage_font_size(-2.0, cx)
-                                                    },
-                                                    |app, cx| {
-                                                        app.adjust_stage_font_size(2.0, cx)
-                                                    },
-                                                ))
-                                                .child(choice_row(
-                                                    "歌词对齐",
-                                                    parent.clone(),
-                                                    [
-                                                        ("左对齐", StageLyricAlignment::Left),
-                                                        ("居中", StageLyricAlignment::Center),
-                                                    ],
-                                                    settings.lyrics.alignment,
-                                                    |app, value, cx| {
-                                                        app.set_stage_alignment(value, cx)
-                                                    },
-                                                ))
-                                                .child(choice_row(
-                                                    "歌词动效",
-                                                    parent.clone(),
-                                                    [
-                                                        ("完整", StageLyricMotion::Full),
-                                                        ("简化", StageLyricMotion::Simplified),
-                                                    ],
-                                                    settings.lyrics.motion,
-                                                    |app, value, cx| {
-                                                        app.set_stage_motion(value, cx)
-                                                    },
-                                                )),
-                                        )
-                                        .child(section_label("背景"))
-                                        .child(
-                                            panel_card()
-                                                .child(value_row(
-                                                    "背景亮度",
-                                                    format!("{:.0}%", brightness * 100.0),
-                                                    parent.clone(),
-                                                    |app, cx| {
-                                                        app.adjust_stage_brightness(-0.1, cx)
-                                                    },
-                                                    |app, cx| {
-                                                        app.adjust_stage_brightness(0.1, cx)
-                                                    },
-                                                ))
-                                                .child(effect_toggle_row(
-                                                    "动态弥散背景",
-                                                    "开启后流体背景随时间流动，关闭后固定为静态封面渐变",
-                                                    "stage-dynamic-blur",
-                                                    dynamic_blur,
-                                                    cx.listener(|app, _, _, cx| {
-                                                        app.toggle_blur(cx)
-                                                    }),
-                                                ))
-                                                .child(value_row(
-                                                    "背景模糊",
-                                                    format!("{blur_radius:.0} px"),
-                                                    parent.clone(),
-                                                    |app, cx| app.adjust_blur_radius(-2.0, cx),
-                                                    |app, cx| app.adjust_blur_radius(2.0, cx),
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(300.0))
-                                        .flex_none()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(section_label("音频动态效果"))
-                                        .child(
-                                            panel_card()
-                                                .child(effect_toggle_row(
-                                                    "封面呼吸",
-                                                    "低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色",
-                                                    "stage-cover-breath",
-                                                    settings.cover_breath,
-                                                    cx.listener(|app, _, _, cx| {
-                                                        let enabled =
-                                                            !app.config.stage.cover_breath;
-                                                        app.set_stage_cover_breath(enabled, cx);
-                                                    }),
-                                                ))
-                                                .child(effect_toggle_row(
-                                                    "底部频谱",
-                                                    "舞台底部低频到高频，位于模糊背景之上；默认关闭",
-                                                    "stage-bottom-spectrum",
-                                                    settings.bottom_spectrum,
-                                                    cx.listener(|app, _, _, cx| {
-                                                        let enabled =
-                                                            !app.config.stage.bottom_spectrum;
-                                                        app.set_stage_bottom_spectrum(enabled, cx);
-                                                    }),
-                                                ))
-                                                .child(effect_toggle_row(
-                                                    "底部光晕",
-                                                    "低矮柔边，只随低频在底部轻微起伏；与频谱共用颜色",
-                                                    "stage-bottom-glow",
-                                                    settings.bottom_glow,
-                                                    cx.listener(|app, _, _, cx| {
-                                                        let enabled =
-                                                            !app.config.stage.bottom_glow;
-                                                        app.set_stage_bottom_glow(enabled, cx);
-                                                    }),
-                                                ))
-                                                .child(choice_row(
-                                                    "频谱样式",
-                                                    parent.clone(),
-                                                    [
-                                                        ("阶梯", SpectrumStyle::Bars),
-                                                        ("曲线", SpectrumStyle::Curve),
-                                                    ],
-                                                    settings.spectrum_style,
-                                                    |app, value, cx| {
-                                                        app.set_stage_spectrum_style(value, cx)
-                                                    },
-                                                ))
-                                                .child(choice_row(
-                                                    "频谱对齐",
-                                                    parent.clone(),
-                                                    [
-                                                        ("左", SpectrumAlignment::Left),
-                                                        ("居中", SpectrumAlignment::Center),
-                                                        ("右", SpectrumAlignment::Right),
-                                                    ],
-                                                    settings.spectrum_alignment,
-                                                    |app, value, cx| {
-                                                        app.set_stage_spectrum_alignment(value, cx)
-                                                    },
-                                                ))
-                                                .child(value_row(
-                                                    "频谱粗细",
-                                                    format!("{spectrum_bar_width:.0} px"),
-                                                    parent.clone(),
-                                                    |app, cx| {
-                                                        app.adjust_stage_spectrum_bar_width(
-                                                            -2.0, cx,
-                                                        )
-                                                    },
-                                                    |app, cx| {
-                                                        app.adjust_stage_spectrum_bar_width(
-                                                            2.0, cx,
-                                                        )
-                                                    },
-                                                ))
-                                                .child(value_row(
-                                                    "频谱条数",
-                                                    format!("{spectrum_bands} 条"),
-                                                    parent.clone(),
-                                                    |app, cx| {
-                                                        app.adjust_stage_spectrum_bands(-8, cx)
-                                                    },
-                                                    |app, cx| {
-                                                        app.adjust_stage_spectrum_bands(8, cx)
-                                                    },
-                                                ))
-                                                .child(value_row(
-                                                    "光晕高度",
-                                                    format!("{glow_height:.0} px"),
-                                                    parent.clone(),
-                                                    |app, cx| {
-                                                        app.adjust_stage_glow_height(-8.0, cx)
-                                                    },
-                                                    |app, cx| {
-                                                        app.adjust_stage_glow_height(8.0, cx)
-                                                    },
-                                                ))
-                                                .child(value_row(
-                                                    "效果强度",
-                                                    format!("{:.0}%", intensity * 100.0),
-                                                    parent.clone(),
-                                                    |app, cx| {
-                                                        app.adjust_stage_effect_intensity(-0.1, cx)
-                                                    },
-                                                    |app, cx| {
-                                                        app.adjust_stage_effect_intensity(0.1, cx)
-                                                    },
-                                                ))
-                                                .child(value_row(
-                                                    "频谱高度",
-                                                    format!("{spectrum_height:.0} px"),
-                                                    parent,
-                                                    |app, cx| {
-                                                        app.adjust_stage_spectrum_height(-8.0, cx)
-                                                    },
-                                                    |app, cx| {
-                                                        app.adjust_stage_spectrum_height(8.0, cx)
-                                                    },
-                                                )),
-                                        ),
-                                ),
-                        )
-                        .child(audio_effect_color_row_dark(app, cx)),
+                        .child(content),
                 )
                 .with_animation(
                     ElementId::named_usize("stage-settings-panel-anim", 0),
@@ -433,6 +407,64 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                 ),
         )
         .into_any_element()
+}
+
+fn panel_page() -> gpui::Div {
+    div().flex().flex_col().gap_3()
+}
+
+fn tab_bar(active: StageSettingsTab, cx: &mut Context<MusicApp>) -> AnyElement {
+    let dialog = DialogTheme::dark();
+    let mut bar = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_1()
+        .p_1()
+        .rounded_full()
+        .bg(dialog.raised)
+        .border_1()
+        .border_color(dialog.raised_border);
+    for (tab, label) in StageSettingsTab::ALL {
+        let selected = tab == active;
+        bar = bar.child(
+            div()
+                .id(SharedString::from(format!("stage-settings-tab-{label}")))
+                .flex_1()
+                .px_3()
+                .py_1p5()
+                .rounded_full()
+                .cursor_pointer()
+                .text_center()
+                .text_xs()
+                .font_weight(if selected {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if selected {
+                    dialog.text_primary
+                } else {
+                    dialog.text_tertiary
+                })
+                .bg(if selected {
+                    dialog.accent_muted
+                } else {
+                    theme::transparent()
+                })
+                .hover(|style| style.bg(dialog.hover))
+                .transition(theme::press_transition())
+                .child(label)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |app, _, _, cx| {
+                        cx.stop_propagation();
+                        app.set_stage_settings_tab(tab, cx);
+                    }),
+                ),
+        );
+    }
+    bar.into_any_element()
 }
 
 fn panel_card() -> gpui::Div {
@@ -709,6 +741,8 @@ fn effect_toggle_row(
         .gap_3()
         .child(
             div()
+                .flex_1()
+                .min_w(px(0.0))
                 .flex()
                 .flex_col()
                 .gap_0p5()
@@ -726,30 +760,11 @@ fn effect_toggle_row(
                         .child(description),
                 ),
         )
-        .child(
-            div()
-                .w(px(46.0))
-                .h(px(26.0))
-                .p(px(3.0))
-                .rounded_full()
-                .cursor_pointer()
-                .bg(if active {
-                    dialog.accent
-                } else {
-                    dialog.control_hover
-                })
-                .flex()
-                .when(active, |style| style.justify_end())
-                .when(!active, |style| style.justify_start())
-                .on_mouse_down(gpui::MouseButton::Left, handler)
-                .child(
-                    div()
-                        .size(px(20.0))
-                        .rounded_full()
-                        .bg(dialog.knob)
-                        .shadow_sm(),
-                )
-                .transition(theme::press_transition()),
-        )
+        .child(toggle_switch(
+            id,
+            active,
+            SwitchStyle::dark(dialog),
+            handler,
+        ))
         .into_any_element()
 }

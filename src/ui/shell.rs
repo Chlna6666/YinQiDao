@@ -305,6 +305,7 @@ pub struct MusicApp {
     sidebar_scroll_grab: Option<f32>,
     pub(crate) home_scroll: gpui::ScrollHandle,
     pub(crate) track_info_scroll: gpui::ScrollHandle,
+    pub(crate) stage_settings_tab: super::stage_settings_panel::StageSettingsTab,
     pub(crate) home_scroll_grab: Option<f32>,
     /// Temporary expand/collapse state for the "我的" sidebar section.
     pub(crate) sidebar_my_expanded: bool,
@@ -1166,6 +1167,7 @@ impl MusicApp {
             sidebar_scroll_grab: None,
             home_scroll: gpui::ScrollHandle::new(),
             track_info_scroll: gpui::ScrollHandle::new(),
+            stage_settings_tab: super::stage_settings_panel::StageSettingsTab::Lyrics,
             home_scroll_grab: None,
             sidebar_my_expanded: false,
             sidebar_modules_draft: None,
@@ -2434,6 +2436,17 @@ impl MusicApp {
         self.config.stage.spectrum_height =
             (self.config.stage.spectrum_height + delta).clamp(48.0, 220.0);
         self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn set_stage_settings_tab(
+        &mut self,
+        tab: super::stage_settings_panel::StageSettingsTab,
+        cx: &mut Context<Self>,
+    ) {
+        if self.stage_settings_tab != tab {
+            self.stage_settings_tab = tab;
+            cx.notify();
+        }
     }
 
     pub(crate) fn set_stage_spectrum_style(

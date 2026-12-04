@@ -7,6 +7,7 @@ pub mod scrollbar;
 pub mod slider;
 pub mod sortable_header;
 pub mod source_chip;
+pub mod switch;
 pub mod toast;
 pub mod tooltip;
 
