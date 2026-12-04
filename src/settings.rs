@@ -151,7 +151,7 @@ fn default_stage_spectrum_height() -> f32 {
 }
 
 fn default_stage_spectrum_bar_width() -> f32 {
-    16.0
+    10.0
 }
 
 fn default_stage_spectrum_bands() -> u32 {

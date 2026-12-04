@@ -28,7 +28,7 @@ pub(super) use player_legacy::{NowPlaying, PlaybackProgress, PlaybackTime};
 const STAGE_LYRICS_GOLDEN_SHARE: f32 = 0.618_034;
 const STAGE_STACKED_BREAKPOINT_PX: f32 = 800.0;
 const STAGE_CONTROLS_SLOT_HEIGHT_PX: f32 = 158.0;
-const STAGE_METADATA_SLOT_HEIGHT_PX: f32 = 56.0;
+const STAGE_METADATA_SLOT_HEIGHT_PX: f32 = 52.0;
 const STAGE_CONTENT_VISIBLE_TOP_PX: f32 = 54.0;
 const STAGE_CONTENT_VISIBLE_BOTTOM_PX: f32 = 32.0;
 /// The stage keeps fixed geometry during pure-immersion fade: no lyric reflow.
@@ -77,7 +77,7 @@ impl StageLayoutMetrics {
         let content_bottom = STAGE_CONTENT_VISIBLE_BOTTOM_PX;
         let metadata_height = STAGE_METADATA_SLOT_HEIGHT_PX;
         let controls_height = STAGE_CONTROLS_SLOT_HEIGHT_PX;
-        let cluster_gap = 16.0;
+        let cluster_gap = 12.0;
         let available_height = (height - content_top - content_bottom).max(1.0);
         let cover_height_limit = if horizontal {
             (available_height - metadata_height - controls_height - cluster_gap * 2.0)
@@ -395,6 +395,31 @@ pub(super) fn stage_cover_bounds(
             px(top),
         ),
         gpui::size(px(layout.cover_size), px(layout.cover_size)),
+    )
+}
+
+/// Horizontal bounds of the lyric column. Bottom audio layers live inside this
+/// column so a bright spectrum/curve never runs through the artwork, progress
+/// bar or volume controls on the left.
+pub(super) fn stage_lyrics_bounds(
+    viewport_width: f32,
+    viewport_height: f32,
+    visible_progress: f32,
+) -> gpui::Bounds<gpui::Pixels> {
+    let layout = StageLayoutMetrics::compute(viewport_width, viewport_height, visible_progress);
+    let left = if layout.horizontal {
+        layout.gutter + layout.artwork_column_width + layout.column_gap
+    } else {
+        layout.gutter
+    };
+    let width = if layout.horizontal {
+        layout.lyrics_column_width
+    } else {
+        (viewport_width - 2.0 * layout.gutter).max(1.0)
+    };
+    gpui::Bounds::new(
+        gpui::point(px(left), px(0.0)),
+        gpui::size(px(width), px(viewport_height)),
     )
 }
 

@@ -2,8 +2,8 @@ struct EffectUniforms {
     params: mat4x4<f32>,
     bounds: vec4<f32>,
     viewport_time: vec4<f32>,
-    // [low, mid, high, intensity], cover rect, 64 spectrum bands, layout.
-    audio: array<vec4<f32>, 19>,
+    // [low, mid, high, intensity], cover rect, 64 spectrum bands, layout, alignment.
+    audio: array<vec4<f32>, 20>,
 };
 @group(0) @binding(0) var<uniform> effect: EffectUniforms;
 
@@ -40,6 +40,17 @@ fn band_value(index: u32) -> f32 {
     return clamp(effect.audio[2u + column][lane], 0.0, 1.0);
 }
 
+fn visual_envelope(x: f32, alignment: f32) -> f32 {
+    if alignment < 0.5 {
+        return 0.25 + 0.75 * pow(clamp(1.0 - x, 0.0, 1.0), 1.5);
+    }
+    if alignment > 1.5 {
+        return 0.25 + 0.75 * pow(clamp(x, 0.0, 1.0), 1.5);
+    }
+    let centre = sin(clamp(x, 0.0, 1.0) * 3.14159265);
+    return 0.25 + 0.75 * centre * centre;
+}
+
 fn source_index(display_index: u32, band_count: u32) -> u32 {
     if band_count <= 1u {
         return 0u;
@@ -60,16 +71,18 @@ fn fs_stage_spectrum(input: SpectrumVarying) -> @location(0) vec4<f32> {
     let style = spectrum_layout.z;
     let band_count = clamp(u32(spectrum_layout.w), 16u, 64u);
     let count_f = f32(band_count);
+    let alignment = effect.audio[19].x;
+    let envelope = visual_envelope(input.uv.x, alignment);
 
     if style < 0.5 {
         let display_index = min(u32(input.uv.x * count_f), band_count - 1u);
-        let band = band_value(source_index(display_index, band_count));
+        let band = band_value(source_index(display_index, band_count)) * envelope;
         let bar = clamp(pow(band, 1.35) * 0.95 * intensity, 0.0, 1.0);
         if input.uv.y < 1.0 - bar {
             return vec4<f32>(0.0);
         }
         let local = fract(input.uv.x * count_f);
-        let half_width = clamp(bar_px / cell_px * 0.5, 0.035, 0.47);
+        let half_width = clamp(bar_px / cell_px * 0.5, 0.035, 0.42);
         let edge = 1.0 - smoothstep(half_width - 0.03, half_width + 0.03, abs(local - 0.5));
         if edge <= 0.001 {
             return vec4<f32>(0.0);
@@ -97,7 +110,7 @@ fn fs_stage_spectrum(input: SpectrumVarying) -> @location(0) vec4<f32> {
     // zero alone still painted a horizontal baseline along the bottom corners,
     // which read as a stray border rather than part of the curve.
     let edge_fade = smoothstep(0.0, 0.07, input.uv.x) * smoothstep(1.0, 0.93, input.uv.x);
-    let level = clamp(raw_level * intensity * ends, 0.0, 1.0);
+    let level = clamp(raw_level * envelope * intensity * ends, 0.0, 1.0);
     let line_y = 1.0 - level;
     let half_px = clamp(bar_px * 0.12, 0.8, 2.5);
     let half_uv = half_px / max(effect.bounds.w, 1.0);

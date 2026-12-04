@@ -44,26 +44,25 @@ fn fs_stage_glow(input: GlowVarying) -> @location(0) vec4<f32> {
     let mid = clamp(levels.y, 0.0, 1.0);
     let high = clamp(levels.z, 0.0, 1.0);
     let time = effect.viewport_time.z;
+    let x = clamp(input.uv.x, 0.0, 1.0);
 
-    // Two very low lobes plus a faint centre wash. The top edge only breathes
-    // a few percent with the low band, so the effect behaves like a soft floor
-    // light rather than a second spectrum.
-    let left_x = 0.18 + sin(time * 0.19) * 0.012 + low * 0.018;
-    let right_x = 0.82 + cos(time * 0.16) * 0.012 - mid * 0.018;
-    let left = exp(-pow((input.uv.x - left_x) / 0.19, 2.0));
-    let right = exp(-pow((input.uv.x - right_x) / 0.19, 2.0));
-    let centre = exp(-pow((input.uv.x - 0.5) / 0.30, 2.0));
-    let energy = max(left * (0.42 + low * 0.58), right * (0.38 + mid * 0.62))
-        + centre * (0.12 + high * 0.22);
-
-    let lift = 0.13 + (low * 0.17 + mid * 0.07) * intensity;
+    // One broad centre-weighted floor light: highest under the lyrics and
+    // softly fading toward both sides. The low band makes it breathe; mid/high
+    // only add a small lift so it never becomes a second spectrum.
+    let centre = sin(x * 3.14159265);
+    let shape = 0.12 + 0.88 * centre * centre;
+    let sway = 0.94 + sin(x * 9.0 + time * 0.5) * 0.06 * low;
+    let lift = 0.28 + (low * 0.26 + mid * 0.10) * intensity;
     let vertical = smoothstep(1.0 - lift, 1.0, input.uv.y);
     let soft = vertical * vertical * (3.0 - 2.0 * vertical);
-    let ripple = 0.92 + sin(input.uv.x * 10.0 + time * 0.55) * 0.08 * low;
-    let alpha = clamp(soft * energy * ripple * (0.30 + low * 0.42) * intensity, 0.0, 0.82);
+    let alpha = clamp(
+        soft * shape * sway * (0.38 + low * 0.46) * intensity,
+        0.0,
+        0.90,
+    );
     if alpha <= 0.002 {
         return vec4<f32>(0.0);
     }
-    let color = mix(input.color, vec3<f32>(1.0), 0.10 + mid * 0.18);
+    let color = mix(input.color, vec3<f32>(1.0), 0.10 + mid * 0.16 + high * 0.04);
     return vec4<f32>(color * alpha, alpha);
 }
