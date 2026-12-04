@@ -16,6 +16,7 @@ mod smart_profile;
 mod spatial_activity;
 mod spatial_debug;
 mod transition;
+pub(crate) mod visualizer;
 
 pub use debug::{
     AudioDebugMonitorMode, AudioDebugSnapshot, AudioDebugStage, audio_debug_enabled,

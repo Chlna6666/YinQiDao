@@ -406,6 +406,7 @@ impl AudioProcessor {
         // The limiter ceiling sits below full scale. Keep the SIMD clamp only as a final invariant
         // guard for unexpected arithmetic faults; normal finite audio should never reach it.
         yinqidao_audio_simd::gain_clamp_in_place(output, 1.0);
+        crate::audio::visualizer::capture(output, output_rate);
     }
 
     fn publish_spatial_debug_if_due(&mut self, snapshot: Option<SpatialDebugSnapshot>) {
