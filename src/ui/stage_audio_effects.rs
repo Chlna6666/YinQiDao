@@ -14,7 +14,10 @@ use crate::{
 
 use super::{player_stage::stage_cover_bounds, shell::MusicApp};
 
-const AUDIO_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+// The analyzer publishes a new frame every 30 ms. Repainting faster only
+// replays identical uniforms and makes the retained shell miss its frame
+// budget, so the effect view follows the analysis cadence instead of 60 Hz.
+const AUDIO_FRAME_INTERVAL: Duration = Duration::from_millis(30);
 
 pub(super) struct StageAudioEffectsView {
     parent: WeakEntity<MusicApp>,
