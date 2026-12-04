@@ -19,34 +19,46 @@ pub(super) fn render_trigger(parent: WeakEntity<MusicApp>, visibility: f32) -> A
         return div().into_any_element();
     }
     div()
-        .id("stage-settings-trigger")
+        .id("stage-settings-capsule")
         .occlude()
         .absolute()
         .right(px(20.0))
         .bottom(px(20.0))
-        .size(px(38.0))
+        .h(px(38.0))
         .rounded_full()
         .flex()
         .items_center()
-        .justify_center()
-        .cursor_pointer()
+        .gap_1()
+        .px_1p5()
         .bg(dark::scrim(0.30))
         .border_1()
         .border_color(dark::white(0.14))
-        .opacity(visibility * 0.58)
-        .hover(|style| style.opacity(visibility).bg(dark::scrim(0.48)))
-        .focusable()
-        .focus(|style| style.opacity(visibility))
+        .opacity(visibility * 0.62)
+        .hover(|style| style.opacity(visibility).bg(dark::scrim(0.46)))
         .transition(theme::press_transition())
-        .child(themed_icon(
-            icon!(sliders_horizontal),
-            17.0,
-            TEXT_WHITE.into(),
+        .child(capsule_button(
+            "stage-track-info-capsule",
+            icon!(audio_lines),
+            "音频详细信息",
+            parent.clone(),
+            |app, _, _, cx| {
+                cx.stop_propagation();
+                app.open_modal(GlobalModal::TrackInfo, cx);
+            },
         ))
-        .tooltip(tooltip("舞台设置"))
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            app_listener(&parent, |app, _, _, cx| {
+        .child(
+            div()
+                .w(px(1.0))
+                .h(px(16.0))
+                .flex_none()
+                .bg(dark::white(0.14)),
+        )
+        .child(capsule_button(
+            "stage-settings-trigger",
+            icon!(sliders_horizontal),
+            "舞台设置",
+            parent,
+            |app, _, _, cx| {
                 cx.stop_propagation();
                 app.stage_last_user_activity = std::time::Instant::now();
                 if matches!(app.active_modal, Some(GlobalModal::StageSettings)) {
@@ -54,6 +66,37 @@ pub(super) fn render_trigger(parent: WeakEntity<MusicApp>, visibility: f32) -> A
                 } else {
                     app.open_modal(GlobalModal::StageSettings, cx);
                 }
+            },
+        ))
+        .into_any_element()
+}
+
+fn capsule_button(
+    id: &'static str,
+    icon_path: &'static str,
+    label: &'static str,
+    parent: WeakEntity<MusicApp>,
+    action: impl Fn(&mut MusicApp, &gpui::MouseDownEvent, &mut gpui::Window, &mut Context<MusicApp>)
+    + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .size(px(30.0))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|style| style.bg(dark::white(0.12)))
+        .focusable()
+        .focus(|style| style.bg(dark::white(0.12)))
+        .transition(theme::press_transition())
+        .child(themed_icon(icon_path, 16.0, TEXT_WHITE.into()))
+        .tooltip(tooltip(label))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            app_listener(&parent, move |app, event, window, cx| {
+                action(app, event, window, cx);
             }),
         )
         .into_any_element()

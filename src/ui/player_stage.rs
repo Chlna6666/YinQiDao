@@ -15,8 +15,9 @@ use crate::{
 
 use super::{
     app_ui_events::{self, AppUiEvent},
+    components::{modal::GlobalModal, tooltip::tooltip},
     player_legacy, stage_audio_effects, stage_controls, stage_lyrics, stage_settings_panel,
-    shell::MusicApp,
+    shell::{MusicApp, app_listener},
     theme::{dark, SampledMotion, STAGE_BG, TEXT_WHITE, elegant_gradient_for, themed_icon},
 };
 
@@ -167,7 +168,6 @@ struct StageCoverRenderData {
     track_id: Option<TrackId>,
     title: SharedString,
     artist: SharedString,
-    album: SharedString,
     artwork: Option<Arc<[u8]>>,
 }
 
@@ -177,7 +177,6 @@ impl Default for StageCoverRenderData {
             track_id: None,
             title: SharedString::new_static("未在播放音乐"),
             artist: SharedString::new_static("请选择音乐"),
-            album: SharedString::new_static("未知专辑"),
             artwork: None,
         }
     }
@@ -195,7 +194,6 @@ impl StageCoverRenderData {
             track_id: Some(track.id),
             title: SharedString::from(track.title.clone()),
             artist: SharedString::from(track.artist.clone()),
-            album: SharedString::from(track.album.clone()),
             artwork,
         }
     }
@@ -459,6 +457,7 @@ impl Render for StagePlayerView {
             visible_progress,
             layout.metadata_offset_y,
             layout.cover_size,
+            self.parent.clone(),
         );
         let control_slot = div()
             .w_full()
@@ -606,7 +605,32 @@ fn stage_metadata(
     visibility: f32,
     offset_y: f32,
     artwork_width: f32,
+    parent: WeakEntity<MusicApp>,
 ) -> gpui::AnyElement {
+    let info = data.track_id.map(|_| {
+        div()
+            .id("stage-track-info")
+            .size(px(22.0))
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .opacity(0.62)
+            .hover(|style| style.opacity(1.0).bg(dark::white(0.10)))
+            .transition(super::theme::press_transition())
+            .child(themed_icon(icon!(info), 14.0, dark::white(0.72)))
+            .tooltip(tooltip("音频详细信息"))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                app_listener(&parent, |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.open_modal(GlobalModal::TrackInfo, cx);
+                }),
+            )
+    });
+
     div()
         .relative()
         .top(px(offset_y))
@@ -634,22 +658,24 @@ fn stage_metadata(
                 .child(
                     div()
                         .w_full()
-                        .text_sm()
-                        .text_color(dark::white(0.70))
-                        .truncate()
-                        .child(data.artist.clone()),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .text_sm()
-                        .text_color(dark::white(0.34))
-                        .truncate()
-                        .child(data.album.clone()),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_sm()
+                                .text_color(dark::white(0.70))
+                                .truncate()
+                                .child(data.artist.clone()),
+                        )
+                        .children(info),
                 ),
         )
         .into_any_element()
 }
+
 
 fn ambient_background(
     fluid_background: Entity<AppleFluidView>,

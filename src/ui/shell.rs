@@ -302,6 +302,7 @@ pub struct MusicApp {
     /// grabbing the thumb does not snap it under the pointer center.
     sidebar_scroll_grab: Option<f32>,
     pub(crate) home_scroll: gpui::ScrollHandle,
+    pub(crate) track_info_scroll: gpui::ScrollHandle,
     pub(crate) home_scroll_grab: Option<f32>,
     /// Temporary expand/collapse state for the "我的" sidebar section.
     pub(crate) sidebar_my_expanded: bool,
@@ -1162,6 +1163,7 @@ impl MusicApp {
             sidebar_scroll: gpui::ScrollHandle::new(),
             sidebar_scroll_grab: None,
             home_scroll: gpui::ScrollHandle::new(),
+            track_info_scroll: gpui::ScrollHandle::new(),
             home_scroll_grab: None,
             sidebar_my_expanded: false,
             sidebar_modules_draft: None,
@@ -1370,6 +1372,9 @@ impl MusicApp {
         modal: super::components::modal::GlobalModal,
         cx: &mut Context<Self>,
     ) {
+        if matches!(modal, super::components::modal::GlobalModal::TrackInfo) {
+            self.track_info_scroll = gpui::ScrollHandle::new();
+        }
         self.active_modal = Some(modal);
         cx.notify();
     }
@@ -7258,10 +7263,7 @@ impl Render for MusicApp {
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
                     if key == "escape" {
-                        if matches!(
-                            this.active_modal,
-                            Some(crate::ui::components::modal::GlobalModal::StageSettings)
-                        ) {
+                        if this.active_modal.is_some() {
                             this.close_modal(cx);
                         } else {
                             this.close_stage(cx);

@@ -31,6 +31,7 @@ mod stage_chrome;
 mod stage_controls;
 mod stage_lyrics;
 mod stage_settings_panel;
+mod track_info;
 use player_facade as player;
 pub mod route;
 #[path = "settings_with_plugins.rs"]

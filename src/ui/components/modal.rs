@@ -57,6 +57,7 @@ pub enum GlobalModal {
     ContextMenu(Box<ContextMenuData>),
     SidebarModules,
     StageSettings,
+    TrackInfo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +165,7 @@ pub fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> Option<AnyElement> 
         Some(GlobalModal::StageSettings) => {
             Some(crate::ui::stage_settings_panel::render_panel(app, cx))
         }
+        Some(GlobalModal::TrackInfo) => Some(crate::ui::track_info::render(app, cx)),
         None => None,
     }
 }
