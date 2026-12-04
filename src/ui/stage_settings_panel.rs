@@ -7,6 +7,7 @@ use lucide_gpui::icon;
 use crate::settings::{StageLyricAlignment, StageLyricMotion, StageSettings};
 
 use super::{
+    components::tooltip::tooltip,
     shell::{MusicApp, app_listener},
     theme::{self, TEXT_WHITE, dark, themed_icon},
 };
@@ -24,7 +25,6 @@ pub(super) fn render(
         let parent = parent.clone();
         div()
             .id("stage-settings-trigger")
-            .group("stage-settings-trigger")
             .occlude()
             .absolute()
             .right(px(20.0))
@@ -48,21 +48,7 @@ pub(super) fn render(
                 17.0,
                 TEXT_WHITE.into(),
             ))
-            .child(
-                div()
-                    .absolute()
-                    .right(px(46.0))
-                    .top(px(9.0))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(dark::scrim(0.72))
-                    .text_xs()
-                    .text_color(dark::white(0.86))
-                    .opacity(0.0)
-                    .group_hover("stage-settings-trigger", |style| style.opacity(1.0))
-                    .child("舞台设置"),
-            )
+            .tooltip(tooltip("舞台设置"))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 app_listener(&parent, |app, _, _, cx| {
