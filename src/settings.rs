@@ -22,6 +22,63 @@ pub enum DesktopLyricsAlignment {
     Right,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageLyricAlignment {
+    #[default]
+    Left,
+    Center,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageLyricMotion {
+    #[default]
+    Full,
+    Simplified,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct StageLyricsSettings {
+    pub font_size: f32,
+    pub alignment: StageLyricAlignment,
+    pub motion: StageLyricMotion,
+}
+
+impl Default for StageLyricsSettings {
+    fn default() -> Self {
+        Self {
+            font_size: 28.0,
+            alignment: StageLyricAlignment::Left,
+            motion: StageLyricMotion::Full,
+        }
+    }
+}
+
+impl StageLyricsSettings {
+    pub fn line_height(&self) -> f32 {
+        (self.font_size * 38.0 / 28.0).clamp(26.0, 62.0)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct StageSettings {
+    pub lyrics: StageLyricsSettings,
+    /// 0.40..=1.00; 1.0 keeps the fluid at its authored brightness.
+    pub background_brightness: f32,
+}
+
+impl Default for StageSettings {
+    fn default() -> Self {
+        Self {
+            lyrics: StageLyricsSettings::default(),
+            background_brightness: 1.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct DesktopLyricsConfig {
@@ -213,6 +270,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub desktop_lyrics: DesktopLyricsConfig,
     #[serde(default)]
+    pub stage: StageSettings,
+    #[serde(default)]
     pub lyrics_shortcuts: LyricsShortcutSettings,
     #[serde(default)]
     pub repeat: RepeatMode,
@@ -350,6 +409,7 @@ impl AppConfigV1 {
             smart_audio: SmartAudioSettings::default(),
             transition: TrackTransitionSettings::default(),
             desktop_lyrics: DesktopLyricsConfig::default(),
+            stage: StageSettings::default(),
             lyrics_shortcuts: LyricsShortcutSettings::default(),
             repeat: self.repeat,
             shuffle: self.shuffle,
@@ -431,6 +491,7 @@ impl Default for AppConfig {
             smart_audio: SmartAudioSettings::default(),
             transition: TrackTransitionSettings::default(),
             desktop_lyrics: DesktopLyricsConfig::default(),
+            stage: StageSettings::default(),
             lyrics_shortcuts: LyricsShortcutSettings::default(),
             repeat: RepeatMode::Off,
             shuffle: false,
@@ -611,6 +672,10 @@ mod tests {
         config.desktop_lyrics.font_size = 34.0;
         config.lyrics_shortcuts.enabled = true;
         config.search_history = vec!["alpha".into(), "beta".into()];
+        config.stage.lyrics.font_size = 36.0;
+        config.stage.lyrics.alignment = StageLyricAlignment::Center;
+        config.stage.lyrics.motion = StageLyricMotion::Simplified;
+        config.stage.background_brightness = 0.7;
         store.save(&config).expect("save");
 
         let restored = store.load().expect("load");
@@ -630,6 +695,10 @@ mod tests {
         assert_eq!(restored.desktop_lyrics.font_size, 34.0);
         assert!(restored.lyrics_shortcuts.enabled);
         assert_eq!(restored.search_history, vec!["alpha", "beta"]);
+        assert_eq!(restored.stage.lyrics.font_size, 36.0);
+        assert_eq!(restored.stage.lyrics.alignment, StageLyricAlignment::Center);
+        assert_eq!(restored.stage.lyrics.motion, StageLyricMotion::Simplified);
+        assert_eq!(restored.stage.background_brightness, 0.7);
         fs::remove_file(path).expect("cleanup");
     }
 

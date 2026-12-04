@@ -327,6 +327,7 @@ pub struct MusicApp {
     pub(crate) stage_last_mouse_pos: Option<gpui::Point<gpui::Pixels>>,
     pub(crate) stage_controls_hovered: bool,
     pub(crate) stage_suppress_wake_until: Option<std::time::Instant>,
+    pub(crate) stage_settings_open: bool,
     /// Shared chrome transition, copied into each retained stage child.
     pub(crate) stage_chrome_motion: theme::SampledMotion,
     pub(crate) stage_chrome_epoch: u64,
@@ -1181,6 +1182,7 @@ impl MusicApp {
             stage_last_mouse_pos: None,
             stage_controls_hovered: false,
             stage_suppress_wake_until: None,
+            stage_settings_open: false,
             stage_chrome_motion: stage_chrome::fade_motion(false),
             stage_chrome_epoch: 0,
             transport_root_notify_pending: false,
@@ -2335,6 +2337,7 @@ impl MusicApp {
         self.stage_last_user_activity = std::time::Instant::now();
         self.stage_last_mouse_pos = None;
         self.stage_suppress_wake_until = None;
+        self.stage_settings_open = false;
         self.page = AppPage::Player;
         route::navigate_to(cx, AppPage::Player);
         cx.notify();
@@ -2356,7 +2359,57 @@ impl MusicApp {
         self.begin_stage_transition(false, cx);
         self.stage_last_mouse_pos = None;
         self.stage_suppress_wake_until = None;
+        self.stage_settings_open = false;
         cx.notify();
+    }
+
+    pub(crate) fn toggle_stage_settings(&mut self, cx: &mut Context<Self>) {
+        self.stage_settings_open = !self.stage_settings_open;
+        self.stage_last_user_activity = std::time::Instant::now();
+        cx.notify();
+    }
+
+    pub(crate) fn close_stage_settings(&mut self, cx: &mut Context<Self>) {
+        if self.stage_settings_open {
+            self.stage_settings_open = false;
+            cx.notify();
+        }
+    }
+
+    fn update_stage_settings(&mut self, cx: &mut Context<Self>) {
+        self.save_config();
+        self.stage_last_user_activity = std::time::Instant::now();
+        cx.notify();
+    }
+
+    pub(crate) fn adjust_stage_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.config.stage.lyrics.font_size =
+            (self.config.stage.lyrics.font_size + delta).clamp(20.0, 44.0);
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn set_stage_alignment(
+        &mut self,
+        alignment: crate::settings::StageLyricAlignment,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.stage.lyrics.alignment = alignment;
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn set_stage_motion(
+        &mut self,
+        motion: crate::settings::StageLyricMotion,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.stage.lyrics.motion = motion;
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn adjust_stage_brightness(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.config.stage.background_brightness =
+            (self.config.stage.background_brightness + delta).clamp(0.4, 1.0);
+        self.update_stage_settings(cx);
     }
 
     #[allow(dead_code)]
@@ -2430,6 +2483,7 @@ impl MusicApp {
         self.stage_controls_hovered = false;
         self.stage_last_mouse_pos = Some(pointer_pos);
         self.stage_suppress_wake_until = Some(now);
+        self.stage_settings_open = false;
         if needs_notify {
             // This event is emitted by StageTitlebarView itself. Synchronously
             // calling sync_stage_chrome_surfaces would update the same titlebar
@@ -7122,7 +7176,12 @@ impl Render for MusicApp {
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
                     if key == "escape" {
-                        this.close_stage(cx);
+                        if this.stage_settings_open {
+                            this.stage_settings_open = false;
+                            cx.notify();
+                        } else {
+                            this.close_stage(cx);
+                        }
                     } else if this.typing_in_text_input(window, cx) {
                         // Caret keys belong to focused text inputs even with the stage open.
                     } else if key == "space" {

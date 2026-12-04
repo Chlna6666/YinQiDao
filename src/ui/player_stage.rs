@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnimationExt as _, AnyView, BorrowAppContext as _, Context, Entity, Global, 
-    IntoElement, ObjectFit, Render, SharedString, Subscription, Window, div,
+    IntoElement, ObjectFit, Render, SharedString, Subscription, WeakEntity, Window, div,
     img, linear_color_stop, linear_gradient, prelude::*, px,
 };
 use lucide_gpui::icon;
@@ -10,11 +10,12 @@ use lucide_gpui::icon;
 use crate::{
     gpu::AppleFluidView,
     model::{PlaybackState, Track, TrackId},
+    settings::StageSettings,
 };
 
 use super::{
     app_ui_events::{self, AppUiEvent},
-    player_legacy, stage_controls, stage_lyrics,
+    player_legacy, stage_controls, stage_lyrics, stage_settings_panel,
     shell::MusicApp,
     theme::{dark, SampledMotion, STAGE_BG, TEXT_WHITE, elegant_gradient_for, themed_icon},
 };
@@ -266,6 +267,9 @@ pub(super) fn render(
     let playing = app.snapshot.state == PlaybackState::Playing;
     let initial_chrome_motion = app.stage_chrome_motion;
     let initial_chrome_epoch = app.stage_chrome_epoch;
+    let initial_stage_settings = app.config.stage.clone();
+    let initial_settings_open = app.stage_settings_open;
+    let parent = cx.entity().downgrade();
 
     let ui_events = app_ui_events::bridge(cx);
     let initial_fluid = fluid_background.clone();
@@ -288,6 +292,7 @@ pub(super) fn render(
                 }
             });
             StagePlayerView {
+                parent: parent.clone(),
                 fluid_background: initial_fluid,
                 lyrics: initial_lyrics,
                 controls: initial_controls,
@@ -296,6 +301,8 @@ pub(super) fn render(
                 playing: false,
                 chrome_layout: initial_chrome_motion,
                 chrome_epoch: initial_chrome_epoch,
+                stage_settings: initial_stage_settings,
+                settings_open: initial_settings_open,
                 _ui_subscription: ui_subscription,
             }
         });
@@ -336,6 +343,14 @@ pub(super) fn render(
             stage.chrome_layout = app.stage_chrome_motion;
             changed = true;
         }
+        if stage.stage_settings != app.config.stage {
+            stage.stage_settings = app.config.stage.clone();
+            changed = true;
+        }
+        if stage.settings_open != app.stage_settings_open {
+            stage.settings_open = app.stage_settings_open;
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
@@ -349,6 +364,7 @@ pub(super) fn render(
 }
 
 struct StagePlayerView {
+    parent: WeakEntity<MusicApp>,
     fluid_background: Entity<AppleFluidView>,
     lyrics: Entity<stage_lyrics::StageLyricsView>,
     controls: Entity<stage_controls::StageControlsView>,
@@ -357,6 +373,8 @@ struct StagePlayerView {
     playing: bool,
     chrome_layout: StageChromeLayoutMotion,
     chrome_epoch: u64,
+    stage_settings: StageSettings,
+    settings_open: bool,
     _ui_subscription: Subscription,
 }
 
@@ -482,7 +500,10 @@ impl Render for StagePlayerView {
             .text_color(TEXT_WHITE)
             // Pointer activity is handled once by shell's stage-drawer-root. Duplicating the same
             // move/down handlers here caused nested Entity::update calls for every pointer event.
-            .child(ambient_background(self.fluid_background.clone()))
+            .child(ambient_background(
+                self.fluid_background.clone(),
+                self.stage_settings.background_brightness,
+            ))
             .child(
                 div()
                     .absolute()
@@ -494,6 +515,12 @@ impl Render for StagePlayerView {
                     .pb(px(layout.content_bottom))
                     .child(columns),
             )
+            .child(stage_settings_panel::render(
+                self.parent.clone(),
+                &self.stage_settings,
+                self.settings_open,
+                visible_progress,
+            ))
             .with_layout_animation_target(layout_animating)
     }
 }
@@ -587,7 +614,10 @@ fn stage_metadata(
         .into_any_element()
 }
 
-fn ambient_background(fluid_background: Entity<AppleFluidView>) -> gpui::AnyElement {
+fn ambient_background(
+    fluid_background: Entity<AppleFluidView>,
+    brightness: f32,
+) -> gpui::AnyElement {
     let fluid = div().size_full().child(AnyView::from(fluid_background));
     div()
         .absolute()
@@ -595,6 +625,12 @@ fn ambient_background(fluid_background: Entity<AppleFluidView>) -> gpui::AnyElem
         .overflow_hidden()
         .bg(STAGE_BG)
         .child(fluid)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .bg(dark::scrim((1.0 - brightness.clamp(0.4, 1.0)) * 0.65)),
+        )
         .into_any_element()
 }
 

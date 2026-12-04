@@ -6,8 +6,8 @@ use std::{
 use gpui::{
     Animation, AnimationExt as _, AnimationProperty, AnimationSpec, AnyView, BorrowAppContext as _,
     Context, Easing, ElementId, Entity, Global, HorizontalRevealEdge, IntoElement, Render,
-    SharedString, Subscription, TransformOrigin, WeakEntity, Window, bounds_observer, div, point,
-    prelude::*, px,
+    SharedString, Subscription, TextAlign, TransformOrigin, WeakEntity, Window, bounds_observer,
+    div, point, prelude::*, px,
 };
 use lucide_gpui::icon;
 
@@ -15,6 +15,7 @@ use crate::{
     audio::AudioEngine,
     lyrics::LyricLine,
     model::{PlaybackState, TrackId},
+    settings::{StageLyricAlignment, StageLyricMotion, StageLyricsSettings},
 };
 
 use super::{
@@ -266,6 +267,7 @@ struct StageKaraokeLineView {
     playback_state: PlaybackState,
     scrubbing: bool,
     animation_epoch: u64,
+    settings: StageLyricsSettings,
     _ui_subscription: Subscription,
 }
 
@@ -276,6 +278,7 @@ impl StageKaraokeLineView {
         position_ms: u64,
         playback_state: PlaybackState,
         scrubbing: bool,
+        settings: StageLyricsSettings,
         ui_events: Entity<app_ui_events::AppUiEventBridge>,
         animation_epoch: u64,
         cx: &mut Context<Self>,
@@ -314,6 +317,7 @@ impl StageKaraokeLineView {
             playback_state,
             scrubbing,
             animation_epoch,
+            settings,
             _ui_subscription: subscription,
         }
     }
@@ -341,7 +345,9 @@ impl StageKaraokeLineView {
                 )
             });
         let mut animated_delay: Option<Duration> = None;
-        if let Some(active) = active_enhanced_word_index(&self.line, self.position_ms) {
+        if self.settings.motion == StageLyricMotion::Full
+            && let Some(active) = active_enhanced_word_index(&self.line, self.position_ms)
+        {
             // Drive the newly expanding glyph only. Completed long notes hold
             // their peak and need no release frames before the line scrolls.
             for index in [Some(active), active.checked_sub(1), active.checked_sub(2)]
@@ -389,6 +395,7 @@ impl Render for StageKaraokeLineView {
             self.position_ms,
             animate,
             self.animation_epoch,
+            &self.settings,
         )
     }
 }
@@ -454,6 +461,7 @@ pub(super) struct StageLyricsView {
     viewport_height: f32,
     stage_active: bool,
     scrubbing: bool,
+    settings: StageLyricsSettings,
     _ui_subscription: Subscription,
 }
 
@@ -503,6 +511,7 @@ impl StageLyricsView {
             viewport_height: 0.0,
             stage_active: false,
             scrubbing: false,
+            settings: StageLyricsSettings::default(),
             _ui_subscription: ui_subscription,
         }
     }
@@ -596,7 +605,15 @@ impl StageLyricsView {
             || self.has_timeline != has_timeline;
         let playback_state_changed = self.playback_state != app.snapshot.state;
         let stage_active_changed = self.stage_active != stage_active;
+        let settings_changed = self.settings != app.config.stage.lyrics;
         let mut changed = engine_changed;
+        if settings_changed {
+            self.settings = app.config.stage.lyrics.clone();
+            self.active_karaoke_index = None;
+            self.active_karaoke_line = None;
+            self.reset_row_geometry();
+            changed = true;
+        }
 
         if source_changed {
             self.track_id = track_id;
@@ -717,6 +734,7 @@ impl StageLyricsView {
             let playback_state = self.playback_state;
             let scrubbing = self.scrubbing;
             let animation_epoch = self.karaoke_epoch;
+            let settings = self.settings.clone();
             cx.new(move |cx| {
                 StageKaraokeLineView::new(
                     engine,
@@ -724,6 +742,7 @@ impl StageLyricsView {
                     position_ms,
                     playback_state,
                     scrubbing,
+                    settings,
                     ui_events,
                     animation_epoch,
                     cx,
@@ -742,7 +761,7 @@ impl StageLyricsView {
         self.row_heights = self
             .lines
             .iter()
-            .map(|line| estimated_lyric_row_height(line, content_width))
+            .map(|line| estimated_lyric_row_height_at(line, content_width, self.settings.font_size))
             .collect();
         self.row_height_measured.clear();
         self.row_height_measured.resize(self.lines.len(), false);
@@ -1196,6 +1215,7 @@ impl Render for StageLyricsView {
         let lyric_text_width =
             stage_lyric_content_width(self.viewport_width, f32::from(fallback_viewport.width));
         let lines = self.lines.clone();
+        let lyric_settings = self.settings.clone();
         let active_karaoke_line = self.active_karaoke_line.clone();
         let view = cx.entity().downgrade();
         let parent = self.parent.clone();
@@ -1277,6 +1297,7 @@ impl Render for StageLyricsView {
                 frame_now,
                 motion_epoch,
                 viewport_blur,
+                &lyric_settings,
                 reading_mode,
                 true,
                 "lyric-text",
@@ -1396,6 +1417,7 @@ fn render_lyric_row(
     frame_now: Instant,
     motion_epoch: u64,
     viewport_blur: f32,
+    settings: &StageLyricsSettings,
     reading_mode: bool,
     depth_blur_active: bool,
     text_id: &'static str,
@@ -1469,6 +1491,7 @@ fn render_lyric_row(
         active_karaoke_overlay,
         content_width_px,
         static_blur,
+        settings,
         text_id,
         index,
     )
@@ -1511,7 +1534,11 @@ fn render_lyric_row(
         .w_full()
         .min_w(px(0.0))
         .flex_none()
-        .min_h(px(estimated_lyric_row_height(line, content_width_px)))
+        .min_h(px(estimated_lyric_row_height_at(
+            line,
+            content_width_px,
+            settings.font_size,
+        )))
         .pl(px(16.0))
         .pr(px(104.0))
         .py(px(11.0))
@@ -1621,6 +1648,7 @@ fn lyric_text_layer(
     active_karaoke_overlay: Option<AnyView>,
     content_width_px: f32,
     blur_sigma: f32,
+    settings: &StageLyricsSettings,
     text_id: &'static str,
     index: usize,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1631,7 +1659,13 @@ fn lyric_text_layer(
         .flex()
         .flex_col()
         .gap(px(3.0))
+        .text_size(px(settings.font_size))
+        .line_height(px(settings.line_height()))
         .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_align(match settings.alignment {
+            StageLyricAlignment::Left => TextAlign::Left,
+            StageLyricAlignment::Center => TextAlign::Center,
+        })
         .child(
             div()
                 .w_full()
@@ -1639,12 +1673,17 @@ fn lyric_text_layer(
                 // Child AnyView is independently updated at word boundaries.
                 // The flex column must reserve primary glyph height even
                 // when that child has a transient zero-height layout cache.
-                .min_h(px(estimated_primary_lyric_height(line, content_width_px)))
+                .min_h(px(estimated_primary_lyric_height_at(
+                    line,
+                    content_width_px,
+                    settings.font_size,
+                )))
                 .child(stage_primary_lyric(
                     line,
                     karaoke_state,
                     karaoke_detail,
                     karaoke_epoch,
+                    settings,
                     active_karaoke_overlay,
                 )),
         );
@@ -2217,7 +2256,9 @@ fn karaoke_word(
     is_last_word: bool,
     karaoke_epoch: u64,
     playback_animating: bool,
+    motion: StageLyricMotion,
 ) -> gpui::AnyElement {
+    let full_motion = motion == StageLyricMotion::Full;
     let progress = reveal_progress.clamp(0.0, 1.0);
     let animate = is_current_word
         && playback_animating
@@ -2231,7 +2272,7 @@ fn karaoke_word(
     } else {
         0.0
     };
-    let emphasize = should_emphasize_sustained_word(word) && hold_factor > 0.0;
+    let emphasize = full_motion && should_emphasize_sustained_word(word) && hold_factor > 0.0;
     // Long Latin/CJK syllables are rendered as independent character zooms,
     // while still wrapping as one authored word. Words that mix in punctuation
     // always use the per-glyph path so symbols never scale with the note.
@@ -2243,7 +2284,7 @@ fn karaoke_word(
     // Keep one layout representation for a long-note word for its entire
     // lifetime. Swapping from a word Text node to per-character flex only when
     // the note starts re-shaped the word and shifted every neighbour.
-    if should_emphasize_sustained_word(word) && per_glyph {
+    if full_motion && should_emphasize_sustained_word(word) && per_glyph {
         return karaoke_sustained_glyphs(word, progress, is_last_word, hold_factor);
     }
     // Never replace the animated glyph at precisely 100% reveal. Keep its
@@ -2327,14 +2368,19 @@ fn karaoke_words_overlay(
     position_ms: u64,
     animate: bool,
     karaoke_epoch: u64,
+    settings: &StageLyricsSettings,
 ) -> gpui::Div {
     let mut overlay = div()
         .w_full()
         .flex()
         .flex_wrap()
         .items_center()
-        .text_size(px(28.0))
+        .text_size(px(settings.font_size))
+        .line_height(px(settings.line_height()))
         .font_weight(gpui::FontWeight::SEMIBOLD);
+    if settings.alignment == StageLyricAlignment::Center {
+        overlay = overlay.justify_center();
+    }
 
     for (index, source_word) in line.words.iter().enumerate() {
         let progress = match karaoke_state {
@@ -2357,6 +2403,7 @@ fn karaoke_words_overlay(
             index + 1 == line.words.len(),
             karaoke_epoch,
             animate,
+            settings.motion,
         );
         // Long notes scale their glyphs up to 6%. Reserve that room in flex
         // layout before the note starts, otherwise the enlarged word paints
@@ -2405,6 +2452,7 @@ fn stage_primary_lyric(
     karaoke_state: KaraokeLineState,
     karaoke_detail: bool,
     karaoke_epoch: u64,
+    settings: &StageLyricsSettings,
     active_karaoke_overlay: Option<AnyView>,
 ) -> gpui::AnyElement {
     // Enhanced lines must be laid out exactly once. A full-sentence text
@@ -2419,7 +2467,7 @@ fn stage_primary_lyric(
                 .child(active_overlay)
                 .into_any_element();
         }
-        return karaoke_words_overlay(line, karaoke_state, None, 0, false, karaoke_epoch)
+        return karaoke_words_overlay(line, karaoke_state, None, 0, false, karaoke_epoch, settings)
             .into_any_element();
     }
 
@@ -2430,7 +2478,12 @@ fn stage_primary_lyric(
     div()
         .w_full()
         .min_w(px(0.0))
-        .text_size(px(28.0))
+        .text_size(px(settings.font_size))
+        .line_height(px(settings.line_height()))
+        .text_align(match settings.alignment {
+            StageLyricAlignment::Left => TextAlign::Left,
+            StageLyricAlignment::Center => TextAlign::Center,
+        })
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(dark::white(base_alpha))
         .child(line.text.clone())
@@ -2499,11 +2552,20 @@ fn approximate_lyric_lines(text: &str, width_px: f32, font_px: f32) -> usize {
 }
 
 fn estimated_primary_lyric_height(line: &StageLyricLine, width: f32) -> f32 {
-    approximate_lyric_lines(line.text.as_str(), width, 28.0) as f32 * 38.0
+    estimated_primary_lyric_height_at(line, width, 28.0)
+}
+
+fn estimated_primary_lyric_height_at(line: &StageLyricLine, width: f32, font_size: f32) -> f32 {
+    let line_height = (font_size * 38.0 / 28.0).clamp(26.0, 62.0);
+    approximate_lyric_lines(line.text.as_str(), width, font_size) as f32 * line_height
 }
 
 fn estimated_lyric_row_height(line: &StageLyricLine, width: f32) -> f32 {
-    let primary = estimated_primary_lyric_height(line, width);
+    estimated_lyric_row_height_at(line, width, 28.0)
+}
+
+fn estimated_lyric_row_height_at(line: &StageLyricLine, width: f32, font_size: f32) -> f32 {
+    let primary = estimated_primary_lyric_height_at(line, width, font_size);
     let translation = line.translation.as_ref().map_or(0.0, |text| {
         approximate_lyric_lines(text.as_str(), width, 15.0) as f32 * 21.0 + 4.0
     });
@@ -3183,6 +3245,14 @@ mod tests {
 
         assert!(!should_emphasize_sustained_word(&short));
         assert!(should_emphasize_sustained_word(&long));
+    }
+
+    #[test]
+    fn stage_font_size_changes_reserved_primary_height() {
+        let line = StageLyricLine::from_plain("font size preview");
+        let normal = estimated_primary_lyric_height_at(&line, 300.0, 28.0);
+        let large = estimated_primary_lyric_height_at(&line, 300.0, 42.0);
+        assert!(large > normal);
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub(crate) mod plugin_settings;
 mod stage_chrome;
 mod stage_controls;
 mod stage_lyrics;
+mod stage_settings_panel;
 use player_facade as player;
 pub mod route;
 #[path = "settings_with_plugins.rs"]

@@ -6,7 +6,7 @@ use crate::{
     desktop_lyrics::LyricsColorTarget,
     model::{SourceLayoutOverride, SpatialMotionMode, TransitionMode, VirtualBedMode},
     preferences::SpatialControl,
-    settings::DesktopLyricsAlignment,
+    settings::{DesktopLyricsAlignment, StageLyricAlignment, StageLyricMotion},
 };
 
 use super::{
@@ -84,6 +84,7 @@ pub(super) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
                 .child(spatial_group(app, cx))
                 .child(audio_laboratory_group(app, cx))
                 .child(track_transition_group(app, cx))
+                .child(stage_settings_group(app, cx))
                 .child(desktop_lyrics_group(app, cx))
                 .child(global_shortcuts_group(app, cx))
                 .child(directories_group(app, cx))
@@ -100,9 +101,9 @@ fn settings_active_tab(scroll: &gpui::ScrollHandle) -> usize {
         2 => 1,
         3 => 2,
         4 => 3,
-        5 => 4,
-        6 => 5,
-        7..=9 => 6,
+        5 | 6 => 4,
+        7 => 5,
+        8..=10 => 6,
         _ => 7,
     }
 }
@@ -115,9 +116,9 @@ fn settings_tabs(scroll: &gpui::ScrollHandle, cx: &mut Context<MusicApp>) -> imp
         ("空间", 3),
         ("实验室", 4),
         ("播放", 5),
-        ("歌词", 6),
-        ("系统", 7),
-        ("外观 / 诊断", 10),
+        ("歌词", 7),
+        ("系统", 8),
+        ("外观 / 诊断", 11),
     ];
 
     let mut row = div().w_full().flex().flex_wrap().items_center().gap_2();
@@ -893,6 +894,112 @@ fn track_transition_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl In
             )
             .child(modes)
             .child(details),
+    )
+}
+
+fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoElement {
+    let config = &app.config.stage;
+    let mut alignment = div().flex().gap_2();
+    for (value, label) in [
+        (StageLyricAlignment::Left, "左对齐"),
+        (StageLyricAlignment::Center, "居中"),
+    ] {
+        let active = config.lyrics.alignment == value;
+        alignment = alignment.child(
+            div()
+                .id(SharedString::from(format!("stage-align-{value:?}")))
+                .px_3()
+                .py_1p5()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if active {
+                    ACCENT_RED.into()
+                } else {
+                    theme::bg_hover()
+                })
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if active { TEXT_WHITE } else { TEXT_PRIMARY })
+                .transition(press_transition())
+                .child(label)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.set_stage_alignment(value, cx)),
+                ),
+        );
+    }
+    let mut motion = div().flex().gap_2();
+    for (value, label) in [
+        (StageLyricMotion::Full, "完整"),
+        (StageLyricMotion::Simplified, "简化"),
+    ] {
+        let active = config.lyrics.motion == value;
+        motion = motion.child(
+            div()
+                .id(SharedString::from(format!("stage-motion-{value:?}")))
+                .px_3()
+                .py_1p5()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if active {
+                    ACCENT_RED.into()
+                } else {
+                    theme::bg_hover()
+                })
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if active { TEXT_WHITE } else { TEXT_PRIMARY })
+                .transition(press_transition())
+                .child(label)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.set_stage_motion(value, cx)),
+                ),
+        );
+    }
+    card(
+        "沉浸式舞台",
+        "主界面与舞台内浮层共用同一份配置；调整立即生效并在下次打开时沿用",
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(step_row(
+                "歌词字号",
+                "沉浸舞台主歌词字号",
+                format!("{:.0} px", config.lyrics.font_size),
+                "stage-font-dec",
+                "stage-font-inc",
+                cx.listener(|this, _, _, cx| this.adjust_stage_font_size(-2.0, cx)),
+                cx.listener(|this, _, _, cx| this.adjust_stage_font_size(2.0, cx)),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(label_block("歌词对齐", "舞台歌词水平布局"))
+                    .child(alignment),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(label_block("歌词动效", "完整保留长音字形动画，简化只保留基础揭示"))
+                    .child(motion),
+            )
+            .child(step_row(
+                "背景亮度",
+                "沉浸舞台流体背景亮度",
+                format!("{:.0}%", config.background_brightness * 100.0),
+                "stage-brightness-dec",
+                "stage-brightness-inc",
+                cx.listener(|this, _, _, cx| this.adjust_stage_brightness(-0.1, cx)),
+                cx.listener(|this, _, _, cx| this.adjust_stage_brightness(0.1, cx)),
+            )),
     )
 }
 
