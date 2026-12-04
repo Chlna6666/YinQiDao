@@ -151,7 +151,8 @@ impl AppleFluidView {
             loop {
                 Timer::after(interval).await;
                 let Ok(active) = this.update(cx, |this, cx| {
-                    let active = this.stage_visible && this.dynamic && !this.minimized;
+                    let active =
+                        this.stage_visible && this.dynamic && this.playing && !this.minimized;
                     if active {
                         cx.notify();
                     } else {
@@ -171,8 +172,13 @@ impl AppleFluidView {
 }
 
 #[inline]
-fn fluid_should_animate(stage_visible: bool, dynamic: bool, minimized: bool) -> bool {
-    stage_visible && dynamic && !minimized
+fn fluid_should_animate(
+    stage_visible: bool,
+    dynamic: bool,
+    playing: bool,
+    minimized: bool,
+) -> bool {
+    stage_visible && dynamic && playing && !minimized
 }
 
 impl Render for AppleFluidView {
@@ -184,7 +190,12 @@ impl Render for AppleFluidView {
         // window event repainted the fluid snapshot.
         let now = Instant::now();
         self.minimized = window.is_minimized();
-        let running = fluid_should_animate(self.stage_visible, self.dynamic, self.minimized);
+        let running = fluid_should_animate(
+            self.stage_visible,
+            self.dynamic,
+            self.playing,
+            self.minimized,
+        );
         if let Some(interval) = window
             .refresh_interval(cx)
             .filter(|interval| !interval.is_zero())
@@ -193,9 +204,9 @@ impl Render for AppleFluidView {
         }
 
         if running {
-            // The ambient field is intentionally independent of transport and
-            // audio analysis: a visible Stage keeps its random field moving even
-            // while paused. Drive the retained view at the display's own cadence,
+            // The field is independent of audio analysis, but it follows the
+            // transport: paused freezes the current phase, resumed playback
+            // continues it. Drive the retained view at the display's own cadence,
             // not a fixed 60 Hz poll.
             self.start_clock(self.frame_interval, cx);
             if self.running_since.is_none() {
@@ -257,11 +268,12 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn fluid_clock_runs_without_transport_state() {
-        assert!(fluid_should_animate(true, true, false));
-        assert!(!fluid_should_animate(true, false, false));
-        assert!(!fluid_should_animate(false, true, false));
-        assert!(!fluid_should_animate(true, true, true));
+    fn fluid_clock_follows_transport_and_visibility() {
+        assert!(fluid_should_animate(true, true, true, false));
+        assert!(!fluid_should_animate(true, true, false, false));
+        assert!(!fluid_should_animate(true, false, true, false));
+        assert!(!fluid_should_animate(false, true, true, false));
+        assert!(!fluid_should_animate(true, true, true, true));
     }
 
     #[test]
