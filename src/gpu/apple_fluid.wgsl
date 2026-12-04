@@ -118,7 +118,6 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
     let softness = clamp(max(effect.fluid.x, 0.0) / 48.0, 0.0, 1.0);
     let audio_gain = clamp(effect.audio.w, 0.0, 1.5);
     let pulse = clamp(effect.audio.x, 0.0, 1.0) * audio_gain;
-    let detail = clamp(effect.audio.y * 0.55 + effect.audio.z * 0.45, 0.0, 1.0) * audio_gain;
     let broad = mix(dominant, secondary, 0.5);
 
     // Stage prewarm and static mode use a stable two-color field.
@@ -129,7 +128,6 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
         let halo = 1.0 - smoothstep(0.08, 0.74, distance(input.uv, vec2<f32>(0.43, 0.42)));
         color = mix(color, tertiary, halo * 0.20);
         color = mix(color, broad, softness * 0.16);
-        color *= 1.0 + pulse * 0.14;
         let centered = (input.uv - vec2<f32>(0.5)) * vec2<f32>(0.86, 1.06);
         let vignette = smoothstep(0.27, 0.77, length(centered));
         let dark_mix = clamp(dim * 0.46 + vignette * 0.18, 0.08, 0.46);
@@ -173,9 +171,10 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
 
     let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
     color = mix(vec3<f32>(luminance), color, 1.34);
-    color *= 0.87 + (flow - 0.5) * 0.24 + pulse * 0.14;
+    // Audio only changes the flow field. Modulating the final RGB here made
+    // the whole screen pulse with the low band, which read as display flicker.
+    color *= 0.87 + (flow - 0.5) * 0.24;
     color = mix(color, broad, softness * 0.22);
-    color = mix(color, vec3<f32>(1.0), detail * 0.045);
 
     let centered = (input.uv - vec2<f32>(0.5)) * vec2<f32>(0.86, 1.06);
     let vignette = smoothstep(0.27, 0.77, length(centered));

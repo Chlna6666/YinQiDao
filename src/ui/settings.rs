@@ -1129,7 +1129,30 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
                     .child(label_block("频谱对齐", "整组频谱在舞台底部的水平位置"))
                     .child(spectrum_alignment),
             )
-            .child(crate::ui::stage_settings_panel::audio_effect_color_row(app, cx))
+            .child(crate::ui::stage_settings_panel::stage_color_row(
+                app,
+                cx,
+                crate::ui::stage_settings_panel::StageColorTarget::Fluid,
+                crate::ui::components::dialog::DialogTheme::light(),
+            ))
+            .child(crate::ui::stage_settings_panel::stage_color_row(
+                app,
+                cx,
+                crate::ui::stage_settings_panel::StageColorTarget::Breath,
+                crate::ui::components::dialog::DialogTheme::light(),
+            ))
+            .child(crate::ui::stage_settings_panel::stage_color_row(
+                app,
+                cx,
+                crate::ui::stage_settings_panel::StageColorTarget::Spectrum,
+                crate::ui::components::dialog::DialogTheme::light(),
+            ))
+            .child(crate::ui::stage_settings_panel::stage_color_row(
+                app,
+                cx,
+                crate::ui::stage_settings_panel::StageColorTarget::Glow,
+                crate::ui::components::dialog::DialogTheme::light(),
+            ))
             .child(toggle_row(
                 "封面呼吸",
                 "低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色",

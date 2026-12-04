@@ -65,7 +65,7 @@ pub(crate) struct AppleFluidView {
     palette: Option<ArtworkPalette>,
     dynamic: bool,
     blur_radius: f32,
-    effect_color: Option<[u8; 3]>,
+    fluid_color: Option<[u8; 3]>,
     audio_intensity: f32,
     stage_visible: bool,
     playing: bool,
@@ -99,7 +99,7 @@ impl AppleFluidView {
             palette: None,
             dynamic: true,
             blur_radius: 16.0,
-            effect_color: None,
+            fluid_color: None,
             audio_intensity: 0.80,
             stage_visible: false,
             playing: false,
@@ -118,7 +118,7 @@ impl AppleFluidView {
         palette: Option<ArtworkPalette>,
         dynamic: bool,
         blur_radius: f32,
-        effect_color: Option<[u8; 3]>,
+        fluid_color: Option<[u8; 3]>,
         audio_intensity: f32,
         stage_visible: bool,
         cx: &mut Context<Self>,
@@ -129,7 +129,7 @@ impl AppleFluidView {
             || self.palette != palette
             || mode_changed
             || (self.blur_radius - blur_radius).abs() > f32::EPSILON
-            || self.effect_color != effect_color
+            || self.fluid_color != fluid_color
             || (self.audio_intensity - audio_intensity).abs() > f32::EPSILON
             || visibility_changed;
         if self.stage_visible && !stage_visible {
@@ -139,7 +139,7 @@ impl AppleFluidView {
         self.palette = palette;
         self.dynamic = dynamic;
         self.blur_radius = blur_radius;
-        self.effect_color = effect_color;
+        self.fluid_color = fluid_color;
         self.audio_intensity = audio_intensity;
         self.stage_visible = stage_visible;
 
@@ -258,7 +258,7 @@ impl Render for AppleFluidView {
             Default::default()
         };
         let mut palette = self.palette.clone().unwrap_or_default();
-        if let Some([red, green, blue]) = self.effect_color {
+        if let Some([red, green, blue]) = self.fluid_color {
             let tint = [red, green, blue];
             palette.dominant_rgb = mix_rgb(palette.dominant_rgb, tint, 0.55);
             palette.secondary_rgb = mix_rgb(palette.secondary_rgb, tint, 0.42);

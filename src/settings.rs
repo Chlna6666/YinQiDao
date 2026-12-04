@@ -93,9 +93,15 @@ pub struct StageSettings {
     /// Bottom low-to-high spectrum; lyrics are never displaced by it.
     #[serde(default)]
     pub bottom_spectrum: bool,
-    /// Shared effect color; `None` follows the current artwork palette.
+    /// Independent colors; `None` follows the current artwork palette.
     #[serde(default)]
-    pub effect_color: Option<[u8; 3]>,
+    pub fluid_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub cover_breath_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub spectrum_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub bottom_glow_color: Option<[u8; 3]>,
     /// Shared strength for the audio-reactive glow, spectrum and fluid pulse.
     #[serde(default = "default_stage_effect_intensity")]
     pub effect_intensity: f32,
@@ -129,7 +135,10 @@ impl Default for StageSettings {
             background_brightness: 1.0,
             cover_breath: false,
             bottom_spectrum: false,
-            effect_color: None,
+            fluid_color: None,
+            cover_breath_color: None,
+            spectrum_color: None,
+            bottom_glow_color: None,
             effect_intensity: default_stage_effect_intensity(),
             spectrum_height: default_stage_spectrum_height(),
             spectrum_style: SpectrumStyle::Bars,
@@ -782,7 +791,10 @@ mod tests {
         config.stage.background_brightness = 0.7;
         config.stage.cover_breath = true;
         config.stage.bottom_spectrum = true;
-        config.stage.effect_color = Some([12, 140, 220]);
+        config.stage.fluid_color = Some([12, 140, 220]);
+        config.stage.cover_breath_color = Some([220, 140, 12]);
+        config.stage.spectrum_color = Some([12, 220, 140]);
+        config.stage.bottom_glow_color = Some([140, 12, 220]);
         config.stage.effect_intensity = 1.1;
         config.stage.spectrum_height = 150.0;
         config.stage.spectrum_style = SpectrumStyle::Curve;
@@ -816,7 +828,10 @@ mod tests {
         assert_eq!(restored.stage.background_brightness, 0.7);
         assert!(restored.stage.cover_breath);
         assert!(restored.stage.bottom_spectrum);
-        assert_eq!(restored.stage.effect_color, Some([12, 140, 220]));
+        assert_eq!(restored.stage.fluid_color, Some([12, 140, 220]));
+        assert_eq!(restored.stage.cover_breath_color, Some([220, 140, 12]));
+        assert_eq!(restored.stage.spectrum_color, Some([12, 220, 140]));
+        assert_eq!(restored.stage.bottom_glow_color, Some([140, 12, 220]));
         assert!((restored.stage.effect_intensity - 1.1).abs() < f32::EPSILON);
         assert_eq!(restored.stage.spectrum_height, 150.0);
         assert_eq!(restored.stage.spectrum_style, SpectrumStyle::Curve);

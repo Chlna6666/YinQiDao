@@ -67,7 +67,9 @@ impl Render for StageAudioEffectsView {
             .current_track
             .as_ref()
             .and_then(|track| app.artwork_palettes.get(&track.id));
-        let color = stage_effect_color(palette, settings.effect_color);
+        let breath_color = stage_effect_color(palette, settings.cover_breath_color);
+        let spectrum_color = stage_effect_color(palette, settings.spectrum_color);
+        let glow_color = stage_effect_color(palette, settings.bottom_glow_color);
         let intensity = settings.effect_intensity;
         let frame = visualizer::latest();
         let viewport_bounds = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), viewport);
@@ -80,7 +82,7 @@ impl Render for StageAudioEffectsView {
                     frame,
                     cover,
                     viewport_bounds,
-                    color,
+                    breath_color,
                     intensity,
                     [0.0, 1.0, 0.0, 0.0, 0.0],
                 ),
@@ -103,7 +105,7 @@ impl Render for StageAudioEffectsView {
                             frame,
                             cover,
                             viewport_bounds,
-                            color,
+                            glow_color,
                             intensity,
                             [0.0, 1.0, 0.0, 0.0, 0.0],
                         ),
@@ -150,7 +152,7 @@ impl Render for StageAudioEffectsView {
                         frame,
                         cover,
                         viewport_bounds,
-                        color,
+                        spectrum_color,
                         intensity,
                         [bar_width, cell_width, style, band_count, alignment],
                     ),

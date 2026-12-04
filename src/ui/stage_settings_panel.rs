@@ -300,10 +300,19 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
             )
             .into_any_element(),
         StageSettingsTab::Color => panel_page()
-            .child(panel_card().child(audio_effect_color_row_dark(app, cx)))
-            .child(div().text_xs().text_color(dialog.text_tertiary).child(
-                "封面呼吸、底部频谱与底部光晕共用这一颜色；跟随封面时会从当前封面主色推导。",
-            ))
+            .child(
+                panel_card()
+                    .child(stage_color_row(app, cx, StageColorTarget::Fluid, dialog))
+                    .child(stage_color_row(app, cx, StageColorTarget::Breath, dialog))
+                    .child(stage_color_row(app, cx, StageColorTarget::Spectrum, dialog))
+                    .child(stage_color_row(app, cx, StageColorTarget::Glow, dialog)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(dialog.text_tertiary)
+                    .child("每种效果独立取色；跟随封面时会从当前封面主色推导。"),
+            )
             .into_any_element(),
     };
 
@@ -496,18 +505,38 @@ const EFFECT_COLOR_PRESETS: [(&str, [u8; 3]); 10] = [
     ("青柠", [206, 230, 118]),
 ];
 
-/// Shared color row used by the main (light) settings page.
-pub(crate) fn audio_effect_color_row(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
-    audio_effect_color_row_with(app, cx, DialogTheme::light())
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StageColorTarget {
+    Fluid,
+    Breath,
+    Spectrum,
+    Glow,
 }
 
-fn audio_effect_color_row_dark(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
-    audio_effect_color_row_with(app, cx, DialogTheme::dark())
+impl StageColorTarget {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fluid => "流体颜色",
+            Self::Breath => "封面呼吸颜色",
+            Self::Spectrum => "频谱颜色",
+            Self::Glow => "底部光晕颜色",
+        }
+    }
+
+    fn selected(self, app: &MusicApp) -> Option<[u8; 3]> {
+        match self {
+            Self::Fluid => app.config.stage.fluid_color,
+            Self::Breath => app.config.stage.cover_breath_color,
+            Self::Spectrum => app.config.stage.spectrum_color,
+            Self::Glow => app.config.stage.bottom_glow_color,
+        }
+    }
 }
 
-fn audio_effect_color_row_with(
+pub(crate) fn stage_color_row(
     app: &MusicApp,
     cx: &mut Context<MusicApp>,
+    target: StageColorTarget,
     dialog: DialogTheme,
 ) -> AnyElement {
     let palette = app
@@ -516,7 +545,7 @@ fn audio_effect_color_row_with(
         .as_ref()
         .and_then(|track| app.artwork_palettes.get(&track.id));
     let cover_color = crate::gpu::stage_effect_color(palette, None);
-    let selected = app.config.stage.effect_color;
+    let selected = target.selected(app);
     let current = match selected {
         None => SharedString::from("跟随封面"),
         Some([red, green, blue]) => SharedString::from(format!("#{red:02X}{green:02X}{blue:02X}")),
@@ -526,21 +555,23 @@ fn audio_effect_color_row_with(
 
     let mut swatches = div().flex().flex_wrap().items_center().gap_2();
     swatches = swatches.child(color_swatch(
-        "stage-effect-color-cover",
+        SharedString::from(format!("stage-color-{target:?}-cover")),
         "跟随封面",
         cover_color,
         selected.is_none(),
         None,
+        target,
         dialog,
         cx,
     ));
     for (name, color) in EFFECT_COLOR_PRESETS {
         swatches = swatches.child(color_swatch(
-            SharedString::from(format!("stage-effect-color-{name}")),
+            SharedString::from(format!("stage-color-{target:?}-{name}")),
             name,
             color.map(|channel| f32::from(channel) / 255.0),
             selected == Some(color),
             Some(color),
+            target,
             dialog,
             cx,
         ));
@@ -555,7 +586,12 @@ fn audio_effect_color_row_with(
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(div().text_xs().text_color(label_color).child("光效颜色"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(label_color)
+                        .child(target.label()),
+                )
                 .child(div().text_xs().text_color(hint_color).child(current)),
         )
         .child(swatches)
@@ -568,6 +604,7 @@ fn color_swatch(
     color: [f32; 3],
     selected: bool,
     custom: Option<[u8; 3]>,
+    target: StageColorTarget,
     dialog: DialogTheme,
     cx: &mut Context<MusicApp>,
 ) -> AnyElement {
@@ -595,7 +632,7 @@ fn color_swatch(
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(move |app, _, _, cx| {
-                app.set_stage_effect_color(custom, cx);
+                app.set_stage_color(target, custom, cx);
             }),
         )
         .into_any_element()

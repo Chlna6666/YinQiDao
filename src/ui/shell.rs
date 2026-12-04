@@ -2417,12 +2417,26 @@ impl MusicApp {
         self.update_stage_settings(cx);
     }
 
-    pub(crate) fn set_stage_effect_color(
+    pub(crate) fn set_stage_color(
         &mut self,
+        target: super::stage_settings_panel::StageColorTarget,
         color: Option<[u8; 3]>,
         cx: &mut Context<Self>,
     ) {
-        self.config.stage.effect_color = color;
+        match target {
+            super::stage_settings_panel::StageColorTarget::Fluid => {
+                self.config.stage.fluid_color = color;
+            }
+            super::stage_settings_panel::StageColorTarget::Breath => {
+                self.config.stage.cover_breath_color = color;
+            }
+            super::stage_settings_panel::StageColorTarget::Spectrum => {
+                self.config.stage.spectrum_color = color;
+            }
+            super::stage_settings_panel::StageColorTarget::Glow => {
+                self.config.stage.bottom_glow_color = color;
+            }
+        }
         self.update_stage_settings(cx);
     }
 
@@ -3709,7 +3723,7 @@ impl MusicApp {
         let stage_visible = self.stage_open || self.stage_progress > 0.001;
         let dynamic = self.config.dynamic_blur;
         let blur_radius = self.config.blur_radius;
-        let effect_color = self.config.stage.effect_color;
+        let fluid_color = self.config.stage.fluid_color;
         let audio_intensity = self.config.stage.effect_intensity;
         fluid.update(cx, |view, cx| {
             view.sync(
@@ -3717,7 +3731,7 @@ impl MusicApp {
                 palette,
                 dynamic,
                 blur_radius,
-                effect_color,
+                fluid_color,
                 audio_intensity,
                 stage_visible,
                 cx,
@@ -6085,7 +6099,7 @@ impl MusicApp {
                 palette,
                 self.config.dynamic_blur,
                 self.config.blur_radius,
-                self.config.stage.effect_color,
+                self.config.stage.fluid_color,
                 self.config.stage.effect_intensity,
                 stage_visible,
                 cx,
@@ -6122,7 +6136,7 @@ impl MusicApp {
                     palette,
                     self.config.dynamic_blur,
                     self.config.blur_radius,
-                    self.config.stage.effect_color,
+                    self.config.stage.fluid_color,
                     self.config.stage.effect_intensity,
                     stage_visible,
                     cx,
@@ -7092,7 +7106,7 @@ impl Render for MusicApp {
             let palette = self.artwork_palettes.get(&track_id).cloned();
             let dynamic_blur = self.config.dynamic_blur;
             let blur_radius = self.config.blur_radius;
-            let effect_color = self.config.stage.effect_color;
+            let fluid_color = self.config.stage.fluid_color;
             let audio_intensity = self.config.stage.effect_intensity;
             fluid_background.update(cx, |view, cx| {
                 view.sync(
@@ -7100,7 +7114,7 @@ impl Render for MusicApp {
                     palette,
                     dynamic_blur,
                     blur_radius,
-                    effect_color,
+                    fluid_color,
                     audio_intensity,
                     false,
                     cx,
@@ -7152,7 +7166,7 @@ impl Render for MusicApp {
                     fluid_palette,
                     fluid_dynamic,
                     self.config.blur_radius,
-                    self.config.stage.effect_color,
+                    self.config.stage.fluid_color,
                     self.config.stage.effect_intensity,
                     fluid_active,
                     cx,
