@@ -61,6 +61,9 @@ impl ShaderKind {
 /// constant-buffer binding; the material packet occupies the first 272 bytes.
 pub(crate) const SHADER_EXTRA_COLUMNS: usize = 24;
 
+/// Four parameter columns, bounds, viewport and every material column.
+const EFFECT_UNIFORM_VALUES: usize = 4 * 4 + 4 + 4 + SHADER_EXTRA_COLUMNS * 4;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ShaderParams16 {
     columns: [[f32; 4]; 4],
@@ -780,7 +783,7 @@ impl EffectRenderer {
         context: &RendererExtensionContext,
     ) -> [u8; 512] {
         let bounds = context.bounds();
-        let mut values = [0.0_f32; 4 + 4 + 4 + SHADER_EXTRA_COLUMNS * 4];
+        let mut values = [0.0_f32; EFFECT_UNIFORM_VALUES];
         for (column, items) in params.columns.iter().enumerate() {
             values[column * 4..column * 4 + 4].copy_from_slice(items);
         }
