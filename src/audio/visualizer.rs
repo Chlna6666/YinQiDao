@@ -7,18 +7,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const VISUALIZER_BANDS: usize = 24;
+pub(crate) const VISUALIZER_BANDS: usize = 64;
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(30);
 const ANALYSIS_FRAMES: usize = 256;
 const DB_FLOOR: f32 = -72.0;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct VisualizerFrame {
     pub bands: [f32; VISUALIZER_BANDS],
     pub low: f32,
     pub mid: f32,
     pub high: f32,
     pub sequence: u64,
+}
+
+impl Default for VisualizerFrame {
+    fn default() -> Self {
+        Self {
+            bands: [0.0; VISUALIZER_BANDS],
+            low: 0.0,
+            mid: 0.0,
+            high: 0.0,
+            sequence: 0,
+        }
+    }
 }
 
 struct VisualizerState {

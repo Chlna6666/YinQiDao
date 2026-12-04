@@ -112,6 +112,8 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
     let intensity = settings.effect_intensity;
     let spectrum_height = settings.spectrum_height;
     let spectrum_bar_width = settings.spectrum_bar_width;
+    let spectrum_bands = settings.spectrum_bands;
+    let glow_height = settings.glow_height;
     let blur_radius = app.config.blur_radius;
     let dynamic_blur = app.config.dynamic_blur;
     let parent = cx.weak_entity();
@@ -136,7 +138,7 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                 .occlude()
                 .w(px(620.0))
                 .max_w_full()
-                .h(px(540.0))
+                .h(px(620.0))
                 .max_h_full()
                 .rounded_2xl()
                 .bg(dark::scrim(0.96))
@@ -315,6 +317,17 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                                                         app.set_stage_bottom_spectrum(enabled, cx);
                                                     }),
                                                 ))
+                                                .child(effect_toggle_row(
+                                                    "底部光晕",
+                                                    "低矮柔边，只随低频在底部轻微起伏；与频谱共用颜色",
+                                                    "stage-bottom-glow",
+                                                    settings.bottom_glow,
+                                                    cx.listener(|app, _, _, cx| {
+                                                        let enabled =
+                                                            !app.config.stage.bottom_glow;
+                                                        app.set_stage_bottom_glow(enabled, cx);
+                                                    }),
+                                                ))
                                                 .child(choice_row(
                                                     "频谱样式",
                                                     parent.clone(),
@@ -353,6 +366,28 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                                                         app.adjust_stage_spectrum_bar_width(
                                                             2.0, cx,
                                                         )
+                                                    },
+                                                ))
+                                                .child(value_row(
+                                                    "频谱条数",
+                                                    format!("{spectrum_bands} 条"),
+                                                    parent.clone(),
+                                                    |app, cx| {
+                                                        app.adjust_stage_spectrum_bands(-8, cx)
+                                                    },
+                                                    |app, cx| {
+                                                        app.adjust_stage_spectrum_bands(8, cx)
+                                                    },
+                                                ))
+                                                .child(value_row(
+                                                    "光晕高度",
+                                                    format!("{glow_height:.0} px"),
+                                                    parent.clone(),
+                                                    |app, cx| {
+                                                        app.adjust_stage_glow_height(-8.0, cx)
+                                                    },
+                                                    |app, cx| {
+                                                        app.adjust_stage_glow_height(8.0, cx)
                                                     },
                                                 ))
                                                 .child(value_row(

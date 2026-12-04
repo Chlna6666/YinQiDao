@@ -20,6 +20,7 @@ pub(super) struct StageAudioEffectsView {
     parent: WeakEntity<MusicApp>,
     breath_effect_id: u64,
     spectrum_effect_id: u64,
+    glow_effect_id: u64,
 }
 
 impl StageAudioEffectsView {
@@ -28,6 +29,7 @@ impl StageAudioEffectsView {
             parent,
             breath_effect_id: next_shader_effect_id(),
             spectrum_effect_id: next_shader_effect_id(),
+            glow_effect_id: next_shader_effect_id(),
         }
     }
 }
@@ -42,7 +44,9 @@ impl Render for StageAudioEffectsView {
         let settings = &app.config.stage;
         let visible = app.stage_open || app.stage_animating;
         let playing = app.snapshot.state == PlaybackState::Playing;
-        let active = visible && playing && (settings.cover_breath || settings.bottom_spectrum);
+        let active = visible
+            && playing
+            && (settings.cover_breath || settings.bottom_spectrum || settings.bottom_glow);
         visualizer::set_enabled(active);
         if !active {
             return div().into_any_element();
@@ -75,20 +79,44 @@ impl Render for StageAudioEffectsView {
                     viewport_bounds,
                     color,
                     intensity,
-                    [0.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
                 ),
                 None,
                 true,
             ));
         }
+        if settings.bottom_glow {
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(settings.glow_height))
+                    .child(shader_effect_canvas(
+                        ShaderKind::StageGlow,
+                        self.glow_effect_id,
+                        stage_audio_params(
+                            frame,
+                            cover,
+                            viewport_bounds,
+                            color,
+                            intensity,
+                            [0.0, 1.0, 0.0, 0.0],
+                        ),
+                        None,
+                        true,
+                    )),
+            );
+        }
         if settings.bottom_spectrum {
-            const BANDS: f32 = 24.0;
             const BAND_GAP: f32 = 6.0;
+            let band_count = settings.spectrum_bands.clamp(16, 64) as f32;
             let bar_width = settings.spectrum_bar_width.clamp(2.0, 64.0);
-            let group_width = (BANDS * (bar_width + BAND_GAP) - BAND_GAP)
+            let group_width = (band_count * (bar_width + BAND_GAP) - BAND_GAP)
                 .min(width)
                 .max(1.0);
-            let cell_width = group_width / BANDS;
+            let cell_width = group_width / band_count;
             let style = match settings.spectrum_style {
                 SpectrumStyle::Bars => 0.0,
                 SpectrumStyle::Curve => 1.0,
@@ -116,7 +144,7 @@ impl Render for StageAudioEffectsView {
                         viewport_bounds,
                         color,
                         intensity,
-                        [bar_width, cell_width, style],
+                        [bar_width, cell_width, style, band_count],
                     ),
                     None,
                     true,

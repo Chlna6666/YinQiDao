@@ -42,6 +42,12 @@ fn main() {
                 .entry("vs_stage_spectrum", ShaderStage::Vertex)
                 .entry("fs_stage_spectrum", ShaderStage::Fragment),
         )
+        .shader(
+            Shader::new("stage_glow")
+                .wgsl_file("src/gpu/stage_glow.wgsl")
+                .entry("vs_stage_glow", ShaderStage::Vertex)
+                .entry("fs_stage_glow", ShaderStage::Fragment),
+        )
         .emit()
         .unwrap_or_else(|error| panic!("failed to compile YinQiDao native shaders: {error}"));
 

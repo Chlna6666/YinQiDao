@@ -111,6 +111,15 @@ pub struct StageSettings {
     /// Bar thickness / curve sample spacing in logical pixels.
     #[serde(default = "default_stage_spectrum_bar_width")]
     pub spectrum_bar_width: f32,
+    /// Number of displayed spectrum bands (16..=64).
+    #[serde(default = "default_stage_spectrum_bands")]
+    pub spectrum_bands: u32,
+    /// Low, soft-edged audio glow along the bottom edge.
+    #[serde(default)]
+    pub bottom_glow: bool,
+    /// Height of the bottom glow layer in logical pixels.
+    #[serde(default = "default_stage_glow_height")]
+    pub glow_height: f32,
 }
 
 impl Default for StageSettings {
@@ -126,6 +135,9 @@ impl Default for StageSettings {
             spectrum_style: SpectrumStyle::Bars,
             spectrum_alignment: SpectrumAlignment::Center,
             spectrum_bar_width: default_stage_spectrum_bar_width(),
+            spectrum_bands: default_stage_spectrum_bands(),
+            bottom_glow: false,
+            glow_height: default_stage_glow_height(),
         }
     }
 }
@@ -140,6 +152,14 @@ fn default_stage_spectrum_height() -> f32 {
 
 fn default_stage_spectrum_bar_width() -> f32 {
     16.0
+}
+
+fn default_stage_spectrum_bands() -> u32 {
+    48
+}
+
+fn default_stage_glow_height() -> f32 {
+    132.0
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -602,6 +622,12 @@ fn normalize_visual_config(config: &mut AppConfig) {
     } else {
         config.stage.spectrum_bar_width = config.stage.spectrum_bar_width.clamp(2.0, 64.0);
     }
+    config.stage.spectrum_bands = config.stage.spectrum_bands.clamp(16, 64);
+    if !config.stage.glow_height.is_finite() {
+        config.stage.glow_height = default_stage_glow_height();
+    } else {
+        config.stage.glow_height = config.stage.glow_height.clamp(72.0, 220.0);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -762,6 +788,9 @@ mod tests {
         config.stage.spectrum_style = SpectrumStyle::Curve;
         config.stage.spectrum_alignment = SpectrumAlignment::Right;
         config.stage.spectrum_bar_width = 22.0;
+        config.stage.spectrum_bands = 56;
+        config.stage.bottom_glow = true;
+        config.stage.glow_height = 160.0;
         store.save(&config).expect("save");
 
         let restored = store.load().expect("load");
@@ -793,6 +822,9 @@ mod tests {
         assert_eq!(restored.stage.spectrum_style, SpectrumStyle::Curve);
         assert_eq!(restored.stage.spectrum_alignment, SpectrumAlignment::Right);
         assert_eq!(restored.stage.spectrum_bar_width, 22.0);
+        assert_eq!(restored.stage.spectrum_bands, 56);
+        assert!(restored.stage.bottom_glow);
+        assert_eq!(restored.stage.glow_height, 160.0);
         fs::remove_file(path).expect("cleanup");
     }
 

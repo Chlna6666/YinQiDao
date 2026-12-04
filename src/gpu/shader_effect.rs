@@ -39,6 +39,7 @@ pub(crate) enum ShaderKind {
     LiquidGlass,
     StageBreath,
     StageSpectrum,
+    StageGlow,
 }
 
 impl ShaderKind {
@@ -49,6 +50,7 @@ impl ShaderKind {
             Self::LiquidGlass => ("vs_liquid_glass", "fs_liquid_glass"),
             Self::StageBreath => ("vs_stage_breath", "fs_stage_breath"),
             Self::StageSpectrum => ("vs_stage_spectrum", "fs_stage_spectrum"),
+            Self::StageGlow => ("vs_stage_glow", "fs_stage_glow"),
         }
     }
 }
@@ -57,7 +59,7 @@ impl ShaderKind {
 /// frame time and (for the liquid-glass material) the merged droplet field.
 /// The full constant block is 512 bytes so D3D12 never sees a sub-256-byte
 /// constant-buffer binding; the material packet occupies the first 272 bytes.
-pub(crate) const SHADER_EXTRA_COLUMNS: usize = 11;
+pub(crate) const SHADER_EXTRA_COLUMNS: usize = 24;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ShaderParams16 {
@@ -556,7 +558,8 @@ impl EffectRenderer {
                         ShaderKind::Fluid | ShaderKind::MeshGradient => BlendMode::Replace,
                         ShaderKind::LiquidGlass
                         | ShaderKind::StageBreath
-                        | ShaderKind::StageSpectrum => BlendMode::PremultipliedAlpha,
+                        | ShaderKind::StageSpectrum
+                        | ShaderKind::StageGlow => BlendMode::PremultipliedAlpha,
                     },
                 )],
                 primitive_topology: PrimitiveTopology::TriangleList,
@@ -777,7 +780,7 @@ impl EffectRenderer {
         context: &RendererExtensionContext,
     ) -> [u8; 512] {
         let bounds = context.bounds();
-        let mut values = [0.0_f32; 68];
+        let mut values = [0.0_f32; 4 + 4 + 4 + SHADER_EXTRA_COLUMNS * 4];
         for (column, items) in params.columns.iter().enumerate() {
             values[column * 4..column * 4 + 4].copy_from_slice(items);
         }
@@ -914,9 +917,12 @@ mod tests {
     #[test]
     fn uniform_packet_fits_the_512_byte_constant_block() {
         assert_eq!(std::mem::size_of::<[[f32; 4]; 4]>(), 64);
-        assert_eq!(std::mem::size_of::<[[f32; 4]; SHADER_EXTRA_COLUMNS]>(), 176);
-        assert_eq!((4 + SHADER_EXTRA_COLUMNS + 2) * 16, 272);
-        assert!(272 <= 512);
+        let packet_bytes = (4 + SHADER_EXTRA_COLUMNS + 2) * 16;
+        assert_eq!(
+            std::mem::size_of::<[[f32; 4]; SHADER_EXTRA_COLUMNS]>(),
+            SHADER_EXTRA_COLUMNS * 16
+        );
+        assert!(packet_bytes <= 512);
     }
 
     #[test]

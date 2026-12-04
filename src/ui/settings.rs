@@ -1068,7 +1068,7 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
             ))
             .child(step_row(
                 "效果强度",
-                "封面呼吸、底部频谱与流体背景律动的共同强度",
+                "封面呼吸、底部频谱、底部光晕与流体背景律动的共同强度",
                 format!("{:.0}%", config.effect_intensity * 100.0),
                 "stage-effect-intensity-dec",
                 "stage-effect-intensity-inc",
@@ -1092,6 +1092,24 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
                 "stage-spectrum-width-inc",
                 cx.listener(|this, _, _, cx| this.adjust_stage_spectrum_bar_width(-2.0, cx)),
                 cx.listener(|this, _, _, cx| this.adjust_stage_spectrum_bar_width(2.0, cx)),
+            ))
+            .child(step_row(
+                "频谱条数",
+                "显示的频段数量，16–64 条",
+                format!("{} 条", config.spectrum_bands),
+                "stage-spectrum-bands-dec",
+                "stage-spectrum-bands-inc",
+                cx.listener(|this, _, _, cx| this.adjust_stage_spectrum_bands(-8, cx)),
+                cx.listener(|this, _, _, cx| this.adjust_stage_spectrum_bands(8, cx)),
+            ))
+            .child(step_row(
+                "光晕高度",
+                "底部音频响应光晕的高度，72–220 px",
+                format!("{:.0} px", config.glow_height),
+                "stage-glow-height-dec",
+                "stage-glow-height-inc",
+                cx.listener(|this, _, _, cx| this.adjust_stage_glow_height(-8.0, cx)),
+                cx.listener(|this, _, _, cx| this.adjust_stage_glow_height(8.0, cx)),
             ))
             .child(
                 div()
@@ -1130,6 +1148,16 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
                 cx.listener(|this, _, _, cx| {
                     let enabled = !this.config.stage.bottom_spectrum;
                     this.set_stage_bottom_spectrum(enabled, cx);
+                }),
+            ))
+            .child(toggle_row(
+                "底部光晕",
+                "低矮柔边，只随低频在底部轻微起伏；与频谱共用颜色",
+                "stage-bottom-glow",
+                config.bottom_glow,
+                cx.listener(|this, _, _, cx| {
+                    let enabled = !this.config.stage.bottom_glow;
+                    this.set_stage_bottom_glow(enabled, cx);
                 }),
             )),
     )

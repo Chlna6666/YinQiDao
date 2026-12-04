@@ -2458,6 +2458,22 @@ impl MusicApp {
         self.update_stage_settings(cx);
     }
 
+    pub(crate) fn adjust_stage_spectrum_bands(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let bands = i64::from(self.config.stage.spectrum_bands) + i64::from(delta);
+        self.config.stage.spectrum_bands = bands.clamp(16, 64) as u32;
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn set_stage_bottom_glow(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.config.stage.bottom_glow = enabled;
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn adjust_stage_glow_height(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.config.stage.glow_height = (self.config.stage.glow_height + delta).clamp(72.0, 220.0);
+        self.update_stage_settings(cx);
+    }
+
     pub(crate) fn adjust_stage_brightness(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.config.stage.background_brightness =
             (self.config.stage.background_brightness + delta).clamp(0.4, 1.0);
