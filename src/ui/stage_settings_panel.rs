@@ -1,6 +1,5 @@
 use gpui::{
-    Animation, AnimationExt as _, AnimationProperty, AnyElement, Context, ElementId, IntoElement,
-    SharedString, TransformOrigin, WeakEntity, div, prelude::*, px, rgb,
+    AnyElement, Context, ElementId, IntoElement, SharedString, WeakEntity, div, prelude::*, px, rgb,
 };
 use lucide_gpui::icon;
 
@@ -398,19 +397,6 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                         .scrollbar_width(px(9.0))
                         .pr_1()
                         .child(content),
-                )
-                .with_animation(
-                    ElementId::named_usize("stage-settings-panel-anim", 0),
-                    Animation::new(std::time::Duration::from_millis(160)).with_property(
-                        AnimationProperty::scale_opacity(
-                            0.98,
-                            1.0,
-                            0.0,
-                            1.0,
-                            TransformOrigin::new(0.5, 0.5),
-                        ),
-                    ),
-                    |element, _| element,
                 ),
         )
         .into_any_element()
