@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, AnimationProperty, Context, ElementId, IntoElement, ObjectFit,
-    SharedString, TransformOrigin, WeakEntity, div, img, linear_color_stop, linear_gradient, point,
-    prelude::*, px, rgb,
+    SharedString, TransformOrigin, WeakEntity, deferred, div, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px, rgb,
 };
 use lucide_gpui::icon;
 
@@ -1126,7 +1126,6 @@ where
         .w(px(168.0))
         .h(px(200.0))
         .cursor_pointer()
-        .hover(|style| style.scale(theme::HOVER_SCALE))
         .transition(press_transition())
         .on_hover(app_listener(view, move |this, hovered: &bool, _, cx| {
             let next = if *hovered {
@@ -1314,7 +1313,7 @@ where
             ),
             |element, _| element,
         );
-        card = card.child(overlay);
+        card = card.child(deferred(overlay).with_priority(10));
     }
 
     card
@@ -1335,7 +1334,7 @@ fn recommended_playlists_section<V: 'static>(
         .clone()
         .unwrap_or_else(|| fallback_online_route(app));
 
-    let mut grid = div().w_full().flex().flex_wrap().gap_4();
+    let mut grid = div().flex().flex_none().gap_4();
 
     if app.online_playlists.is_empty() && app.online_recommendations_loading {
         for _ in 0..8 {
@@ -1538,9 +1537,117 @@ fn recommended_playlists_section<V: 'static>(
                             ),
                     ),
             )
-            .child(grid)
+            .child(playlist_carousel(app, view, grid))
             .into_any_element(),
     )
+}
+
+fn playlist_carousel(
+    app: &MusicApp,
+    view: &WeakEntity<MusicApp>,
+    cards: gpui::Div,
+) -> gpui::AnyElement {
+    const CARD_STEP: f32 = 166.0;
+    const VISIBLE_CARDS: usize = 4;
+    let count = if app.online_playlists.is_empty() && app.online_recommendations_loading {
+        8
+    } else {
+        app.online_playlists.len().min(8)
+    };
+    let max_index = count.saturating_sub(VISIBLE_CARDS);
+    let current = app.home_playlist_index.min(max_index);
+    let previous = app.home_playlist_previous_index.min(max_index);
+    let animation = Animation::new(Duration::from_millis(320)).with_property(
+        AnimationProperty::translation_opacity(
+            point(px(-(previous as f32) * CARD_STEP), px(0.0)),
+            point(px(-(current as f32) * CARD_STEP), px(0.0)),
+            1.0,
+            1.0,
+        ),
+    );
+    let track = cards.with_animation(
+        ElementId::named_usize("home-playlist-carousel-track", current),
+        animation,
+        |element, _| element,
+    );
+    let left_arrow = (app.home_playlist_hovered && current > 0).then(|| {
+        playlist_carousel_arrow(
+            "home-playlist-prev",
+            icon!(chevron_left),
+            false,
+            max_index,
+            view,
+        )
+    });
+    let right_arrow = (app.home_playlist_hovered && current < max_index).then(|| {
+        playlist_carousel_arrow(
+            "home-playlist-next",
+            icon!(chevron_right),
+            true,
+            max_index,
+            view,
+        )
+    });
+    div()
+        .id("home-playlist-carousel")
+        .relative()
+        .w_full()
+        .h(px(232.0))
+        .flex_none()
+        .overflow_hidden()
+        .on_hover(app_listener(view, |this, hovered: &bool, _, cx| {
+            if this.home_playlist_hovered != *hovered {
+                this.home_playlist_hovered = *hovered;
+                cx.notify();
+            }
+        }))
+        .child(track)
+        .children(left_arrow)
+        .children(right_arrow)
+        .into_any_element()
+}
+
+fn playlist_carousel_arrow(
+    id: &'static str,
+    icon_path: &'static str,
+    forward: bool,
+    max_index: usize,
+    view: &WeakEntity<MusicApp>,
+) -> gpui::AnyElement {
+    let view = view.clone();
+    div()
+        .id(id)
+        .absolute()
+        .top(px(72.0))
+        .when(forward, |element| element.right(px(8.0)))
+        .when(!forward, |element| element.left(px(8.0)))
+        .size(px(30.0))
+        .rounded_full()
+        .bg(dark::scrim(0.55))
+        .border_1()
+        .border_color(dark::white(0.14))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .occlude()
+        .hover(|style| style.bg(dark::scrim(0.78)))
+        .transition(press_transition())
+        .child(themed_icon(icon_path, 16.0, TEXT_WHITE.into()))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            app_listener(&view, move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.home_playlist_previous_index = this.home_playlist_index.min(max_index);
+                this.home_playlist_index = if forward {
+                    (this.home_playlist_index + 1).min(max_index)
+                } else {
+                    this.home_playlist_index.saturating_sub(1)
+                };
+                cx.notify();
+            }),
+        )
+        .into_any_element()
 }
 
 fn daily_recommended_tracks_section<V: 'static>(

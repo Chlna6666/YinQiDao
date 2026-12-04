@@ -371,6 +371,9 @@ pub struct MusicApp {
     pub(crate) home_carousel_previous_index: usize,
     pub(crate) home_carousel_hovered: bool,
     pub(crate) home_feature_hovered: Option<usize>,
+    pub(crate) home_playlist_index: usize,
+    pub(crate) home_playlist_previous_index: usize,
+    pub(crate) home_playlist_hovered: bool,
     home_feature_previews: HashMap<usize, Vec<crate::plugin::abi::RemoteTrack>>,
     home_feature_preview_loading: HashSet<usize>,
     pub(crate) online_search_results: Vec<(
@@ -1214,6 +1217,9 @@ impl MusicApp {
             home_carousel_previous_index: 0,
             home_carousel_hovered: false,
             home_feature_hovered: None,
+            home_playlist_index: 0,
+            home_playlist_previous_index: 0,
+            home_playlist_hovered: false,
             home_feature_previews: HashMap::new(),
             home_feature_preview_loading: HashSet::new(),
             online_search_results: Vec::new(),
@@ -5409,6 +5415,9 @@ impl MusicApp {
         self.online_new_tracks.clear();
         self.home_carousel_index = 0;
         self.home_carousel_previous_index = 0;
+        self.home_playlist_index = 0;
+        self.home_playlist_previous_index = 0;
+        self.home_playlist_hovered = false;
         self.home_feature_hovered = None;
         self.home_feature_previews.clear();
         self.home_feature_preview_loading.clear();
@@ -5475,6 +5484,11 @@ impl MusicApp {
             return;
         }
         self.online_recommendations_loading = true;
+        self.home_carousel_index = 0;
+        self.home_carousel_previous_index = 0;
+        self.home_playlist_index = 0;
+        self.home_playlist_previous_index = 0;
+        self.home_playlist_hovered = false;
         self.home_feature_previews.clear();
         self.home_feature_preview_loading.clear();
         let preferred_route = self.online_route.clone();
