@@ -1,5 +1,6 @@
 #![allow(unused_imports, dead_code)]
 
+pub mod dialog;
 pub mod input;
 pub mod modal;
 pub mod scrollbar;

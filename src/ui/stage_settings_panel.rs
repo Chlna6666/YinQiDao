@@ -7,9 +7,9 @@ use lucide_gpui::icon;
 use crate::settings::{SpectrumAlignment, SpectrumStyle, StageLyricAlignment, StageLyricMotion};
 
 use super::{
-    components::{modal::GlobalModal, tooltip::tooltip},
+    components::{dialog::DialogTheme, modal::GlobalModal, tooltip::tooltip},
     shell::{MusicApp, app_listener},
-    theme::{self, ACCENT_RED, TEXT_WHITE, dark, themed_icon},
+    theme::{self, TEXT_WHITE, dark, themed_icon},
 };
 
 /// Bottom-right entry point. The settings are a dark, scrim-less popover so
@@ -117,6 +117,7 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
     let blur_radius = app.config.blur_radius;
     let dynamic_blur = app.config.dynamic_blur;
     let parent = cx.weak_entity();
+    let dialog = DialogTheme::dark();
 
     div()
         .id("stage-settings-backdrop")
@@ -141,9 +142,9 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                 .h(px(620.0))
                 .max_h_full()
                 .rounded_2xl()
-                .bg(dark::scrim(0.96))
+                .bg(dialog.surface)
                 .border_1()
-                .border_color(dark::white(0.14))
+                .border_color(dialog.border)
                 .shadow_lg()
                 .p_5()
                 .flex()
@@ -167,13 +168,13 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                                     div()
                                         .text_lg()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(TEXT_WHITE)
+                                        .text_color(dialog.text_primary)
                                         .child("舞台设置"),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(dark::white(0.46))
+                                        .text_color(dialog.text_tertiary)
                                         .child("歌词、背景与音频动效即时预览；不暂停播放"),
                                 ),
                         )
@@ -183,8 +184,8 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                                 .p_1()
                                 .rounded_full()
                                 .cursor_pointer()
-                                .hover(|style| style.bg(dark::white(0.12)))
-                                .child(themed_icon(icon!(x), 16.0, dark::white(0.82)))
+                                .hover(|style| style.bg(dialog.hover))
+                                .child(themed_icon(icon!(x), 16.0, dialog.text_secondary))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(|app, _, _, cx| app.close_modal(cx)),
@@ -435,22 +436,24 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
 }
 
 fn panel_card() -> gpui::Div {
+    let dialog = DialogTheme::dark();
     div()
         .flex()
         .flex_col()
         .gap_3()
         .p_3()
         .rounded_xl()
-        .bg(dark::white(0.055))
+        .bg(dialog.raised)
         .border_1()
-        .border_color(dark::white(0.09))
+        .border_color(dialog.raised_border)
 }
 
 fn section_label(label: &'static str) -> AnyElement {
+    let dialog = DialogTheme::dark();
     div()
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(dark::white(0.54))
+        .text_color(dialog.text_tertiary)
         .child(label)
         .into_any_element()
 }
@@ -470,17 +473,17 @@ const EFFECT_COLOR_PRESETS: [(&str, [u8; 3]); 10] = [
 
 /// Shared color row used by the main (light) settings page.
 pub(crate) fn audio_effect_color_row(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
-    audio_effect_color_row_with(app, cx, false)
+    audio_effect_color_row_with(app, cx, DialogTheme::light())
 }
 
 fn audio_effect_color_row_dark(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
-    audio_effect_color_row_with(app, cx, true)
+    audio_effect_color_row_with(app, cx, DialogTheme::dark())
 }
 
 fn audio_effect_color_row_with(
     app: &MusicApp,
     cx: &mut Context<MusicApp>,
-    dark_mode: bool,
+    dialog: DialogTheme,
 ) -> AnyElement {
     let palette = app
         .snapshot
@@ -493,16 +496,8 @@ fn audio_effect_color_row_with(
         None => SharedString::from("跟随封面"),
         Some([red, green, blue]) => SharedString::from(format!("#{red:02X}{green:02X}{blue:02X}")),
     };
-    let label_color = if dark_mode {
-        dark::white(0.66)
-    } else {
-        theme::TEXT_SECONDARY.into()
-    };
-    let hint_color = if dark_mode {
-        dark::white(0.42)
-    } else {
-        theme::TEXT_TERTIARY.into()
-    };
+    let label_color = dialog.text_secondary;
+    let hint_color = dialog.text_tertiary;
 
     let mut swatches = div().flex().flex_wrap().items_center().gap_2();
     swatches = swatches.child(color_swatch(
@@ -511,7 +506,7 @@ fn audio_effect_color_row_with(
         cover_color,
         selected.is_none(),
         None,
-        dark_mode,
+        dialog,
         cx,
     ));
     for (name, color) in EFFECT_COLOR_PRESETS {
@@ -521,7 +516,7 @@ fn audio_effect_color_row_with(
             color.map(|channel| f32::from(channel) / 255.0),
             selected == Some(color),
             Some(color),
-            dark_mode,
+            dialog,
             cx,
         ));
     }
@@ -548,22 +543,16 @@ fn color_swatch(
     color: [f32; 3],
     selected: bool,
     custom: Option<[u8; 3]>,
-    dark_mode: bool,
+    dialog: DialogTheme,
     cx: &mut Context<MusicApp>,
 ) -> AnyElement {
     let red = (color[0].clamp(0.0, 1.0) * 255.0).round() as u8;
     let green = (color[1].clamp(0.0, 1.0) * 255.0).round() as u8;
     let blue = (color[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-    let border: gpui::Hsla = if selected {
-        if dark_mode {
-            dark::white(0.94)
-        } else {
-            theme::TEXT_PRIMARY.into()
-        }
-    } else if dark_mode {
-        dark::white(0.18)
+    let border = if selected {
+        dialog.text_primary
     } else {
-        theme::BORDER_HAIRLINE.into()
+        dialog.raised_border
     };
     div()
         .id(id)
@@ -594,6 +583,7 @@ fn value_row(
     dec: impl Fn(&mut MusicApp, &mut Context<MusicApp>) + 'static,
     inc: impl Fn(&mut MusicApp, &mut Context<MusicApp>) + 'static,
 ) -> AnyElement {
+    let dialog = DialogTheme::dark();
     let dec_parent = parent.clone();
     let inc_parent = parent;
     div()
@@ -613,7 +603,7 @@ fn value_row(
                         .text_center()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(TEXT_WHITE)
+                        .text_color(dialog.text_primary)
                         .child(value),
                 )
                 .child(step_button(inc_parent, "+", inc)),
@@ -626,6 +616,7 @@ fn step_button(
     label: &'static str,
     action: impl Fn(&mut MusicApp, &mut Context<MusicApp>) + 'static,
 ) -> AnyElement {
+    let dialog = DialogTheme::dark();
     div()
         .size(px(24.0))
         .rounded_full()
@@ -633,11 +624,11 @@ fn step_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .bg(dark::white(0.10))
-        .hover(|style| style.bg(dark::white(0.18)))
+        .bg(dialog.control)
+        .hover(|style| style.bg(dialog.control_hover))
         .transition(theme::press_transition())
         .text_sm()
-        .text_color(TEXT_WHITE)
+        .text_color(dialog.text_primary)
         .child(label)
         .on_mouse_down(
             gpui::MouseButton::Left,
@@ -656,6 +647,7 @@ fn choice_row<T: Copy + PartialEq + 'static, const N: usize>(
     selected: T,
     select: impl Fn(&mut MusicApp, T, &mut Context<MusicApp>) + Clone + 'static,
 ) -> AnyElement {
+    let dialog = DialogTheme::dark();
     let mut row = div()
         .flex()
         .items_center()
@@ -677,16 +669,16 @@ fn choice_row<T: Copy + PartialEq + 'static, const N: usize>(
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(if value == selected {
-                    TEXT_WHITE
+                    dialog.text_primary
                 } else {
-                    dark::white(0.56).into()
+                    dialog.text_tertiary
                 })
                 .bg(if value == selected {
-                    dark::white(0.18)
+                    dialog.selected
                 } else {
                     theme::dark::scrim(0.0)
                 })
-                .hover(|style| style.bg(dark::white(0.12)))
+                .hover(|style| style.bg(dialog.hover))
                 .transition(theme::press_transition())
                 .child(choice_label)
                 .on_mouse_down(
@@ -708,6 +700,7 @@ fn effect_toggle_row(
     active: bool,
     handler: impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
+    let dialog = DialogTheme::dark();
     div()
         .id(id)
         .flex()
@@ -723,13 +716,13 @@ fn effect_toggle_row(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(dark::white(0.86))
+                        .text_color(dialog.text_primary)
                         .child(label),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(dark::white(0.42))
+                        .text_color(dialog.text_tertiary)
                         .child(description),
                 ),
         )
@@ -741,9 +734,9 @@ fn effect_toggle_row(
                 .rounded_full()
                 .cursor_pointer()
                 .bg(if active {
-                    ACCENT_RED.into()
+                    dialog.accent
                 } else {
-                    dark::white(0.18)
+                    dialog.control_hover
                 })
                 .flex()
                 .when(active, |style| style.justify_end())
@@ -753,7 +746,7 @@ fn effect_toggle_row(
                     div()
                         .size(px(20.0))
                         .rounded_full()
-                        .bg(TEXT_WHITE)
+                        .bg(dialog.knob)
                         .shadow_sm(),
                 )
                 .transition(theme::press_transition()),

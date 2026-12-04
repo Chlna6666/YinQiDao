@@ -28,7 +28,7 @@ pub(super) use player_legacy::{NowPlaying, PlaybackProgress, PlaybackTime};
 const STAGE_LYRICS_GOLDEN_SHARE: f32 = 0.618_034;
 const STAGE_STACKED_BREAKPOINT_PX: f32 = 800.0;
 const STAGE_CONTROLS_SLOT_HEIGHT_PX: f32 = 158.0;
-const STAGE_METADATA_SLOT_HEIGHT_PX: f32 = 92.0;
+const STAGE_METADATA_SLOT_HEIGHT_PX: f32 = 56.0;
 const STAGE_CONTENT_VISIBLE_TOP_PX: f32 = 54.0;
 const STAGE_CONTENT_VISIBLE_BOTTOM_PX: f32 = 32.0;
 /// The stage keeps fixed geometry during pure-immersion fade: no lyric reflow.
@@ -720,11 +720,11 @@ mod tests {
         assert!((hidden.cover_visual_offset_y(0.5) - full_offset * 0.5).abs() < 0.01);
         assert_eq!(hidden.cover_visual_offset_y(1.0), 0.0);
         // The 1118x726 recording leaves the cover at y≈77 when chrome hides.
-        // Centering the square, not the invisible metadata/controls, requires
-        // a displacement of roughly 140px within the stable artwork column.
+        // Centering the square, not the now two-line metadata/controls,
+        // requires roughly 120px within the stable artwork column.
         let captured = StageLayoutMetrics::compute(1118.0, 726.0, 0.0);
         let captured_offset = captured.cover_visual_offset_y(0.0);
-        assert!(captured_offset > 125.0 && captured_offset < 160.0);
+        assert!(captured_offset > 105.0 && captured_offset < 140.0);
         assert_eq!(
             StageLayoutMetrics::compute(640.0, 700.0, 0.0).cover_visual_offset_y(0.0),
             0.0

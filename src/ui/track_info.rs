@@ -6,9 +6,12 @@ use lucide_gpui::icon;
 use crate::{
     model::Track,
     ui::{
-        components::scrollbar::{scrollbar_geometry, scrollbar_progress_for_pointer},
+        components::{
+            dialog::DialogTheme,
+            scrollbar::{scrollbar_geometry, scrollbar_progress_for_pointer},
+        },
         shell::MusicApp,
-        theme::{TEXT_WHITE, dark, themed_icon},
+        theme::themed_icon,
     },
 };
 
@@ -20,14 +23,15 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
     let online = track.and_then(|track| {
         app.online_remote_tracks
             .get(&track.id)
-            .map(|(route, _)| route)
+            .map(|(route, remote)| (route, &remote.source))
             .or_else(|| {
                 app.online_playback_meta
                     .get(&track.id)
-                    .map(|(route, ..)| route)
+                    .map(|(route, source, _)| (route, source))
             })
     });
-    let source = match (track, online) {
+    let online_route = online.map(|(route, _)| route);
+    let source = match (track, online_route) {
         (Some(_), Some(route)) => {
             let labels = crate::plugin::management::provider_display_labels();
             let provider = labels
@@ -45,6 +49,12 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
 
     let rows = vec![
         ("来源", source),
+        (
+            "URL / 路径",
+            track
+                .map(|track| track_location(track, online))
+                .unwrap_or_default(),
+        ),
         (
             "文件名",
             track
@@ -89,13 +99,14 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
         ),
     ];
     let estimated_content_height = rows.len() as f32 * INFO_ROW_ESTIMATE;
+    let dialog = DialogTheme::dark();
 
     div()
         .id("global-modal-backdrop")
         .absolute()
         .inset_0()
         .occlude()
-        .bg(dark::scrim(0.46))
+        .bg(dialog.backdrop)
         .flex()
         .items_center()
         .justify_center()
@@ -112,9 +123,9 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
                 .max_w_full()
                 .max_h(px(560.0))
                 .rounded_2xl()
-                .bg(dark::scrim(0.96))
+                .bg(dialog.surface)
                 .border_1()
-                .border_color(dark::white(0.14))
+                .border_color(dialog.border)
                 .shadow_lg()
                 .p_5()
                 .flex()
@@ -138,13 +149,13 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
                                     div()
                                         .text_lg()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(TEXT_WHITE)
+                                        .text_color(dialog.text_primary)
                                         .child("音频详细信息"),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(dark::white(0.44))
+                                        .text_color(dialog.text_tertiary)
                                         .child("当前实际播放流与来源元数据；缺失项留空"),
                                 ),
                         )
@@ -154,8 +165,8 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
                                 .p_1()
                                 .rounded_full()
                                 .cursor_pointer()
-                                .hover(|style| style.bg(dark::white(0.12)))
-                                .child(themed_icon(icon!(x), 16.0, dark::white(0.82)))
+                                .hover(|style| style.bg(dialog.hover))
+                                .child(themed_icon(icon!(x), 16.0, dialog.text_secondary))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(|app, _, _, cx| app.close_modal(cx)),
@@ -176,14 +187,19 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
                                 .overflow_y_scroll()
                                 .scrollbar_width(px(9.0))
                                 .track_scroll(&app.track_info_scroll)
-                                .child(info_rows(rows)),
+                                .child(info_rows(rows, dialog)),
                         )
-                        .child(track_info_scrollbar(app, estimated_content_height, cx)),
+                        .child(track_info_scrollbar(
+                            app,
+                            estimated_content_height,
+                            dialog,
+                            cx,
+                        )),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(dark::white(0.34))
+                        .text_color(dialog.text_quaternary)
                         .child("实际音质以当前解码文件的编码、采样率、声道与文件大小估算结果为准"),
                 ),
         )
@@ -198,6 +214,7 @@ const INFO_ROW_ESTIMATE: f32 = 36.0;
 fn track_info_scrollbar(
     app: &MusicApp,
     estimated_content_height: f32,
+    dialog: DialogTheme,
     cx: &mut Context<MusicApp>,
 ) -> AnyElement {
     let viewport = app.track_info_scroll.bounds();
@@ -234,8 +251,8 @@ fn track_info_scrollbar(
         .w(px(5.0))
         .h(px(geometry.thumb_height))
         .rounded_full()
-        .bg(dark::white(0.42))
-        .hover(|style| style.bg(dark::white(0.66)));
+        .bg(dialog.text_tertiary)
+        .hover(|style| style.bg(dialog.text_secondary));
 
     div()
         .id("track-info-scrollbar")
@@ -288,7 +305,7 @@ fn track_info_scrollbar(
         .into_any_element()
 }
 
-fn info_rows(rows: Vec<(&'static str, String)>) -> AnyElement {
+fn info_rows(rows: Vec<(&'static str, String)>, dialog: DialogTheme) -> AnyElement {
     let mut list = div().flex().flex_col();
     for (label, value) in rows {
         list = list.child(
@@ -298,13 +315,13 @@ fn info_rows(rows: Vec<(&'static str, String)>) -> AnyElement {
                 .gap_4()
                 .py_2()
                 .border_b_1()
-                .border_color(dark::white(0.06))
+                .border_color(dialog.divider)
                 .child(
                     div()
                         .w(px(72.0))
                         .flex_none()
                         .text_xs()
-                        .text_color(dark::white(0.44))
+                        .text_color(dialog.text_tertiary)
                         .child(label),
                 )
                 .child(
@@ -312,12 +329,33 @@ fn info_rows(rows: Vec<(&'static str, String)>) -> AnyElement {
                         .flex_1()
                         .min_w(px(0.0))
                         .text_xs()
-                        .text_color(dark::white(0.88))
+                        .text_color(dialog.text_primary)
                         .child(value),
                 ),
         );
     }
     list.into_any_element()
+}
+
+fn track_location(
+    track: &Track,
+    online: Option<(
+        &crate::plugin::abi::PluginRoute,
+        &crate::plugin::abi::SourceTrackRef,
+    )>,
+) -> String {
+    if let Some((route, source)) = online {
+        return network_url(&route.provider_id, &source.source_id);
+    }
+    track.path.to_string_lossy().to_string()
+}
+
+fn network_url(provider_id: &str, source_id: &str) -> String {
+    match provider_id {
+        "netease" => format!("https://music.163.com/song?id={source_id}"),
+        "qqmusic" => format!("https://y.qq.com/n/ryqq/songDetail/{source_id}"),
+        _ => format!("plugin://{provider_id}/{source_id}"),
+    }
 }
 
 fn file_name(track: &Track, online: bool) -> String {
@@ -438,6 +476,19 @@ mod tests {
         assert_eq!(format_duration(3_725_000), "1:02:05");
         assert_eq!(civil_date(0), "1970-01-01");
         assert_eq!(civil_date(20_000), "2024-10-04");
+    }
+
+    #[test]
+    fn network_providers_get_canonical_urls() {
+        assert_eq!(
+            network_url("netease", "186016"),
+            "https://music.163.com/song?id=186016"
+        );
+        assert_eq!(
+            network_url("qqmusic", "0039MnYb0qxYhV"),
+            "https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV"
+        );
+        assert_eq!(network_url("other", "42"), "plugin://other/42");
     }
 
     #[test]
