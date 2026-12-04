@@ -88,7 +88,9 @@ fn fs_stage_spectrum(input: SpectrumVarying) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0);
         }
         let vertical = smoothstep(1.0 - bar, 1.0 - bar + 0.04, input.uv.y);
-        let alpha = edge * vertical * (0.34 + band * 0.58) * intensity;
+        let canvas_fade = smoothstep(0.0, 0.045, input.uv.x)
+            * smoothstep(1.0, 0.955, input.uv.x);
+        let alpha = edge * vertical * (0.34 + band * 0.58) * intensity * canvas_fade;
         let color = mix(input.color, vec3<f32>(1.0), 0.16 + band * 0.34);
         return vec4<f32>(color * alpha, alpha);
     }

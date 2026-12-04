@@ -52,11 +52,16 @@ fn fs_stage_glow(input: GlowVarying) -> @location(0) vec4<f32> {
     let centre = sin(x * 3.14159265);
     let shape = 0.12 + 0.88 * centre * centre;
     let sway = 0.94 + sin(x * 9.0 + time * 0.5) * 0.06 * low;
-    let lift = 0.28 + (low * 0.26 + mid * 0.10) * intensity;
+    // The top edge follows the same centre-high profile as the intensity;
+    // a constant lift produced a flat rectangular band instead of a dome.
+    let lift = (0.16 + (low * 0.26 + mid * 0.10) * intensity) * (0.30 + 0.70 * shape);
     let vertical = smoothstep(1.0 - lift, 1.0, input.uv.y);
     let soft = vertical * vertical * (3.0 - 2.0 * vertical);
+    // Soften the canvas boundary so docking to the lyric column does not leave
+    // a hard vertical cut where the glow begins.
+    let edge_fade = smoothstep(0.0, 0.10, x) * smoothstep(1.0, 0.90, x);
     let alpha = clamp(
-        soft * shape * sway * (0.38 + low * 0.46) * intensity,
+        soft * shape * sway * (0.38 + low * 0.46) * intensity * edge_fade,
         0.0,
         0.90,
     );
