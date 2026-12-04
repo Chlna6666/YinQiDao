@@ -2361,6 +2361,7 @@ impl MusicApp {
         }
         self.begin_stage_transition(false, cx);
         crate::audio::visualizer::set_enabled(false);
+        crate::audio::visualizer::set_fluid_enabled(false);
         self.stage_last_mouse_pos = None;
         self.stage_suppress_wake_until = None;
         cx.notify();
@@ -2368,6 +2369,7 @@ impl MusicApp {
 
     fn update_stage_settings(&mut self, cx: &mut Context<Self>) {
         self.save_config();
+        self.refresh_stage_visual_config(cx);
         self.stage_last_user_activity = std::time::Instant::now();
         cx.notify();
     }
@@ -2403,6 +2405,27 @@ impl MusicApp {
 
     pub(crate) fn set_stage_bottom_spectrum(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.config.stage.bottom_spectrum = enabled;
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn set_stage_effect_color(
+        &mut self,
+        color: Option<[u8; 3]>,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.stage.effect_color = color;
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn adjust_stage_effect_intensity(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.config.stage.effect_intensity =
+            (self.config.stage.effect_intensity + delta).clamp(0.0, 1.5);
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn adjust_stage_spectrum_height(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.config.stage.spectrum_height =
+            (self.config.stage.spectrum_height + delta).clamp(48.0, 220.0);
         self.update_stage_settings(cx);
     }
 
@@ -3619,8 +3642,19 @@ impl MusicApp {
         let stage_visible = self.stage_open || self.stage_progress > 0.001;
         let dynamic = self.config.dynamic_blur;
         let blur_radius = self.config.blur_radius;
+        let effect_color = self.config.stage.effect_color;
+        let audio_intensity = self.config.stage.effect_intensity;
         fluid.update(cx, |view, cx| {
-            view.sync(track_id, palette, dynamic, blur_radius, stage_visible, cx);
+            view.sync(
+                track_id,
+                palette,
+                dynamic,
+                blur_radius,
+                effect_color,
+                audio_intensity,
+                stage_visible,
+                cx,
+            );
         });
     }
 
@@ -5984,6 +6018,8 @@ impl MusicApp {
                 palette,
                 self.config.dynamic_blur,
                 self.config.blur_radius,
+                self.config.stage.effect_color,
+                self.config.stage.effect_intensity,
                 stage_visible,
                 cx,
             );
@@ -6019,6 +6055,8 @@ impl MusicApp {
                     palette,
                     self.config.dynamic_blur,
                     self.config.blur_radius,
+                    self.config.stage.effect_color,
+                    self.config.stage.effect_intensity,
                     stage_visible,
                     cx,
                 );
@@ -6987,8 +7025,19 @@ impl Render for MusicApp {
             let palette = self.artwork_palettes.get(&track_id).cloned();
             let dynamic_blur = self.config.dynamic_blur;
             let blur_radius = self.config.blur_radius;
+            let effect_color = self.config.stage.effect_color;
+            let audio_intensity = self.config.stage.effect_intensity;
             fluid_background.update(cx, |view, cx| {
-                view.sync(track_id, palette, dynamic_blur, blur_radius, false, cx);
+                view.sync(
+                    track_id,
+                    palette,
+                    dynamic_blur,
+                    blur_radius,
+                    effect_color,
+                    audio_intensity,
+                    false,
+                    cx,
+                );
             });
             let _ = player::render(self, cx, fluid_background);
             let _ = stage_controls::titlebar_view(self, cx);
@@ -7035,6 +7084,8 @@ impl Render for MusicApp {
                     fluid_palette,
                     fluid_dynamic,
                     self.config.blur_radius,
+                    self.config.stage.effect_color,
+                    self.config.stage.effect_intensity,
                     fluid_active,
                     cx,
                 );

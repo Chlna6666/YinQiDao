@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, IntoElement, Render, Timer, Window, div, prelude::*, rgb};
 
-use crate::artwork::ArtworkPalette;
+use crate::{artwork::ArtworkPalette, audio::visualizer};
 
 use super::{
     SHADER_EXTRA_COLUMNS, ShaderKind, ShaderParams16, next_shader_effect_id, shader_effect_canvas,
@@ -15,6 +15,8 @@ pub(crate) fn apple_fluid_params(
     full_effect: bool,
     renderer_clock_running: bool,
     blur_radius: f32,
+    audio: [f32; 3],
+    audio_intensity: f32,
 ) -> ShaderParams16 {
     let fallback = ArtworkPalette::default();
     let palette = palette.unwrap_or(&fallback);
@@ -42,6 +44,12 @@ pub(crate) fn apple_fluid_params(
     let mut extra = [[0.0; 4]; SHADER_EXTRA_COLUMNS];
     // Mesh gradient reads this lane as its diffusion radius in logical pixels.
     extra[0] = [blur_radius.clamp(0.0, 80.0), 0.0, 0.0, 0.0];
+    extra[1] = [
+        audio[0].clamp(0.0, 1.0),
+        audio[1].clamp(0.0, 1.0),
+        audio[2].clamp(0.0, 1.0),
+        audio_intensity.clamp(0.0, 1.5),
+    ];
 
     ShaderParams16::from_columns([
         [dominant[0], dominant[1], dominant[2], time],
@@ -57,6 +65,8 @@ pub(crate) struct AppleFluidView {
     palette: Option<ArtworkPalette>,
     dynamic: bool,
     blur_radius: f32,
+    effect_color: Option<[u8; 3]>,
+    audio_intensity: f32,
     stage_visible: bool,
     playing: bool,
     animation_seconds: f32,
@@ -89,6 +99,8 @@ impl AppleFluidView {
             palette: None,
             dynamic: true,
             blur_radius: 16.0,
+            effect_color: None,
+            audio_intensity: 0.80,
             stage_visible: false,
             playing: false,
             animation_seconds: 0.0,
@@ -106,6 +118,8 @@ impl AppleFluidView {
         palette: Option<ArtworkPalette>,
         dynamic: bool,
         blur_radius: f32,
+        effect_color: Option<[u8; 3]>,
+        audio_intensity: f32,
         stage_visible: bool,
         cx: &mut Context<Self>,
     ) {
@@ -115,6 +129,8 @@ impl AppleFluidView {
             || self.palette != palette
             || mode_changed
             || (self.blur_radius - blur_radius).abs() > f32::EPSILON
+            || self.effect_color != effect_color
+            || (self.audio_intensity - audio_intensity).abs() > f32::EPSILON
             || visibility_changed;
         if self.stage_visible && !stage_visible {
             self.freeze_animation_clock(Instant::now());
@@ -123,6 +139,8 @@ impl AppleFluidView {
         self.palette = palette;
         self.dynamic = dynamic;
         self.blur_radius = blur_radius;
+        self.effect_color = effect_color;
+        self.audio_intensity = audio_intensity;
         self.stage_visible = stage_visible;
 
         if changed {
@@ -171,6 +189,21 @@ impl AppleFluidView {
     }
 }
 
+fn mix_rgb(from: [u8; 3], to: [u8; 3], amount: f32) -> [u8; 3] {
+    let amount = amount.clamp(0.0, 1.0);
+    [
+        (f32::from(from[0]) + (f32::from(to[0]) - f32::from(from[0])) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(from[1]) + (f32::from(to[1]) - f32::from(from[1])) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+        (f32::from(from[2]) + (f32::from(to[2]) - f32::from(from[2])) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8,
+    ]
+}
+
 #[inline]
 fn fluid_should_animate(
     stage_visible: bool,
@@ -203,6 +236,7 @@ impl Render for AppleFluidView {
             self.frame_interval = interval;
         }
 
+        visualizer::set_fluid_enabled(running);
         if running {
             // The field is independent of audio analysis, but it follows the
             // transport: paused freezes the current phase, resumed playback
@@ -218,16 +252,29 @@ impl Render for AppleFluidView {
 
         // The native GPUI renderer extension samples the presentation clock and
         // changes one 512-byte uniform block, without repainting the view tree.
+        let frame = if running {
+            visualizer::latest()
+        } else {
+            Default::default()
+        };
+        let mut palette = self.palette.clone().unwrap_or_default();
+        if let Some([red, green, blue]) = self.effect_color {
+            let tint = [red, green, blue];
+            palette.dominant_rgb = mix_rgb(palette.dominant_rgb, tint, 0.55);
+            palette.secondary_rgb = mix_rgb(palette.secondary_rgb, tint, 0.42);
+        }
         let effect = shader_effect_canvas(
             ShaderKind::Fluid,
             self.effect_id,
             apple_fluid_params(
                 self.track_id,
-                self.palette.as_ref(),
+                Some(&palette),
                 self.current_animation_seconds(now),
                 self.dynamic,
                 running,
                 self.blur_radius,
+                [frame.low, frame.mid, frame.high],
+                self.audio_intensity,
             ),
             None,
             running,
@@ -307,38 +354,41 @@ mod tests {
 
     #[test]
     fn fluid_time_is_not_audio_position() {
-        let first = apple_fluid_params(7, None, 12.5, true, false, 16.0);
-        let second = apple_fluid_params(7, None, 18.5, true, false, 16.0);
+        let first = apple_fluid_params(7, None, 12.5, true, false, 16.0, [0.0; 3], 0.8);
+        let second = apple_fluid_params(7, None, 18.5, true, false, 16.0, [0.0; 3], 0.8);
         assert_ne!(first, second);
     }
 
     #[test]
     fn renderer_clock_state_changes_only_time_control_encoding() {
-        let frozen = apple_fluid_params(7, None, 12.5, true, false, 16.0);
-        let running = apple_fluid_params(7, None, 12.5, true, true, 16.0);
+        let frozen = apple_fluid_params(7, None, 12.5, true, false, 16.0, [0.0; 3], 0.8);
+        let running = apple_fluid_params(7, None, 12.5, true, true, 16.0, [0.0; 3], 0.8);
         assert_ne!(frozen, running);
     }
 
     #[test]
     fn static_design_is_deterministic_for_a_track() {
-        let first = apple_fluid_params(7, None, 12.5, false, false, 16.0);
-        let second = apple_fluid_params(7, None, 42.0, false, false, 16.0);
+        let first = apple_fluid_params(7, None, 12.5, false, false, 16.0, [0.0; 3], 0.8);
+        let second = apple_fluid_params(7, None, 42.0, false, false, 16.0, [0.0; 3], 0.8);
         assert_eq!(first, second);
-        assert_ne!(first, apple_fluid_params(7, None, 12.5, true, false, 16.0));
+        assert_ne!(
+            first,
+            apple_fluid_params(7, None, 12.5, true, false, 16.0, [0.0; 3], 0.8)
+        );
     }
 
     #[test]
     fn blur_radius_reaches_the_fluid_uniforms() {
-        let sharp = apple_fluid_params(7, None, 12.5, true, false, 4.0);
-        let soft = apple_fluid_params(7, None, 12.5, true, false, 24.0);
+        let sharp = apple_fluid_params(7, None, 12.5, true, false, 4.0, [0.0; 3], 0.8);
+        let soft = apple_fluid_params(7, None, 12.5, true, false, 24.0, [0.0; 3], 0.8);
         assert_ne!(sharp, soft);
         assert_eq!(soft.extra()[0][0], 24.0);
     }
 
     #[test]
     fn cheap_fallback_differs_from_full_fluid_parameter_set() {
-        let fallback = apple_fluid_params(7, None, 12.5, false, false, 16.0);
-        let full = apple_fluid_params(7, None, 12.5, true, false, 16.0);
+        let fallback = apple_fluid_params(7, None, 12.5, false, false, 16.0, [0.0; 3], 0.8);
+        let full = apple_fluid_params(7, None, 12.5, true, false, 16.0, [0.0; 3], 0.8);
         assert_ne!(fallback, full);
     }
 }

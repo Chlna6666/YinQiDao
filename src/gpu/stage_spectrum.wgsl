@@ -35,19 +35,21 @@ fn vs_stage_spectrum(
 
 @fragment
 fn fs_stage_spectrum(input: SpectrumVarying) -> @location(0) vec4<f32> {
+    let levels = effect.audio[0];
+    let intensity = clamp(levels.w, 0.0, 1.5);
     let band_count = 24;
     let index = min(u32(input.uv.x * f32(band_count)), u32(band_count - 1));
     let column = index / 4u;
     let lane = index % 4u;
     let band = clamp(effect.audio[2u + column][lane], 0.0, 1.0);
-    let bar = pow(band, 1.55) * 0.92;
+    let bar = clamp(pow(band, 1.35) * 0.95 * intensity, 0.0, 1.0);
     if input.uv.y < 1.0 - bar {
         return vec4<f32>(0.0);
     }
     let cell = input.uv.x * f32(band_count);
-    let edge = smoothstep(0.0, 0.18, fract(cell)) * smoothstep(1.0, 0.82, fract(cell));
-    let vertical = smoothstep(1.0 - bar, 1.0 - bar + 0.08, input.uv.y);
-    let alpha = edge * vertical * (0.30 + band * 0.58);
+    let edge = smoothstep(0.0, 0.12, fract(cell)) * smoothstep(1.0, 0.88, fract(cell));
+    let vertical = smoothstep(1.0 - bar, 1.0 - bar + 0.05, input.uv.y);
+    let alpha = edge * vertical * (0.34 + band * 0.58) * intensity;
     let color = mix(input.color, vec3<f32>(1.0), 0.18 + band * 0.35);
     return vec4<f32>(color * alpha, alpha);
 }

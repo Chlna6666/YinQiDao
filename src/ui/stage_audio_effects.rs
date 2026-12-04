@@ -4,7 +4,10 @@ use gpui::{Context, IntoElement, Render, WeakEntity, Window, div, prelude::*, px
 
 use crate::{
     audio::visualizer,
-    gpu::{ShaderKind, next_shader_effect_id, shader_effect_canvas, stage_audio_params},
+    gpu::{
+        ShaderKind, next_shader_effect_id, shader_effect_canvas, stage_audio_params,
+        stage_effect_color,
+    },
     model::PlaybackState,
 };
 
@@ -51,6 +54,13 @@ impl Render for StageAudioEffectsView {
         let mut chrome_motion = app.stage_chrome_motion;
         chrome_motion.advance(window.animation_time());
         let cover = stage_cover_bounds(width, height, chrome_motion.value());
+        let palette = app
+            .snapshot
+            .current_track
+            .as_ref()
+            .and_then(|track| app.artwork_palettes.get(&track.id));
+        let color = stage_effect_color(palette, settings.effect_color);
+        let intensity = settings.effect_intensity;
         let frame = visualizer::latest();
         let viewport_bounds = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), viewport);
         let mut layer = div().absolute().inset_0();
@@ -58,7 +68,7 @@ impl Render for StageAudioEffectsView {
             layer = layer.child(shader_effect_canvas(
                 ShaderKind::StageBreath,
                 self.breath_effect_id,
-                stage_audio_params(frame, cover, viewport_bounds, false),
+                stage_audio_params(frame, cover, viewport_bounds, color, intensity),
                 None,
                 true,
             ));
@@ -70,11 +80,11 @@ impl Render for StageAudioEffectsView {
                     .left_0()
                     .right_0()
                     .bottom_0()
-                    .h(px(104.0))
+                    .h(px(settings.spectrum_height))
                     .child(shader_effect_canvas(
                         ShaderKind::StageSpectrum,
                         self.spectrum_effect_id,
-                        stage_audio_params(frame, cover, viewport_bounds, true),
+                        stage_audio_params(frame, cover, viewport_bounds, color, intensity),
                         None,
                         true,
                     )),

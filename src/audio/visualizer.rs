@@ -27,7 +27,8 @@ struct VisualizerState {
     last_capture: Option<Instant>,
 }
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
+static EFFECTS_ENABLED: AtomicBool = AtomicBool::new(false);
+static FLUID_ENABLED: AtomicBool = AtomicBool::new(false);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static STATE: OnceLock<Mutex<VisualizerState>> = OnceLock::new();
 
@@ -42,7 +43,17 @@ fn state() -> &'static Mutex<VisualizerState> {
 }
 
 pub(crate) fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, Ordering::Release);
+    EFFECTS_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// The fluid background and the foreground effect layers own separate enable
+/// flags so one can stop without silencing the other.
+pub(crate) fn set_fluid_enabled(enabled: bool) {
+    FLUID_ENABLED.store(enabled, Ordering::Release);
+}
+
+fn enabled() -> bool {
+    EFFECTS_ENABLED.load(Ordering::Acquire) || FLUID_ENABLED.load(Ordering::Acquire)
 }
 
 pub(crate) fn latest() -> VisualizerFrame {
@@ -71,7 +82,7 @@ pub(crate) fn latest() -> VisualizerFrame {
 /// Called from the audio render path after the limiter. The lock is strictly
 /// try-lock: a busy visualizer frame drops the sample instead of blocking audio.
 pub(crate) fn capture(samples: &[f32], sample_rate: u32) {
-    if !ENABLED.load(Ordering::Acquire) || samples.len() < 16 || sample_rate == 0 {
+    if !enabled() || samples.len() < 16 || sample_rate == 0 {
         return;
     }
     let Ok(mut state) = state().try_lock() else {
@@ -133,7 +144,7 @@ mod tests {
 
     #[test]
     fn visualizer_disabled_by_default_and_never_blocks() {
-        assert!(!ENABLED.load(Ordering::Acquire));
+        assert!(!enabled());
         capture(&[0.0; 64], 48_000);
     }
 

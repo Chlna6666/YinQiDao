@@ -1,14 +1,53 @@
 use gpui::{Bounds, Pixels, point, size};
 
-use crate::audio::visualizer::{VISUALIZER_BANDS, VisualizerFrame};
+use crate::{
+    artwork::ArtworkPalette,
+    audio::visualizer::{VISUALIZER_BANDS, VisualizerFrame},
+};
 
 use super::{SHADER_EXTRA_COLUMNS, ShaderParams16};
+
+/// One shared color for both audio-reactive layers. Unset follows the current
+/// cover palette and lifts very dark artwork enough to remain visible.
+pub(crate) fn stage_effect_color(
+    palette: Option<&ArtworkPalette>,
+    custom: Option<[u8; 3]>,
+) -> [f32; 3] {
+    if let Some([red, green, blue]) = custom {
+        return [red, green, blue].map(|channel| f32::from(channel) / 255.0);
+    }
+    let Some(palette) = palette else {
+        return [0.95, 0.91, 0.84];
+    };
+    let dominant = palette
+        .dominant_rgb
+        .map(|channel| f32::from(channel) / 255.0);
+    let secondary = palette
+        .secondary_rgb
+        .map(|channel| f32::from(channel) / 255.0);
+    let mut color = [
+        dominant[0] * 0.72 + secondary[0] * 0.28,
+        dominant[1] * 0.72 + secondary[1] * 0.28,
+        dominant[2] * 0.72 + secondary[2] * 0.28,
+    ];
+    let luminance = color[0] * 0.2126 + color[1] * 0.7152 + color[2] * 0.0722;
+    if luminance < 0.45 {
+        let lift = ((0.45 - luminance) / 0.45 * 0.62).clamp(0.0, 0.62);
+        color = [
+            color[0] + (1.0 - color[0]) * lift,
+            color[1] + (1.0 - color[1]) * lift,
+            color[2] + (1.0 - color[2]) * lift,
+        ];
+    }
+    color
+}
 
 pub(crate) fn stage_audio_params(
     frame: VisualizerFrame,
     cover: Bounds<Pixels>,
     viewport: Bounds<Pixels>,
-    spectrum: bool,
+    color: [f32; 3],
+    intensity: f32,
 ) -> ShaderParams16 {
     let width = f32::from(viewport.size.width).max(1.0);
     let height = f32::from(viewport.size.height).max(1.0);
@@ -20,13 +59,8 @@ pub(crate) fn stage_audio_params(
         f32::from(cover.size.width) / width,
         f32::from(cover.size.height) / height,
     );
-    let color = if spectrum {
-        [0.96, 0.25, 0.36]
-    } else {
-        [0.98, 0.36, 0.52]
-    };
     let mut extra = [[0.0; 4]; SHADER_EXTRA_COLUMNS];
-    extra[0] = [frame.low, frame.mid, frame.high, 0.0];
+    extra[0] = [frame.low, frame.mid, frame.high, intensity.clamp(0.0, 1.5)];
     extra[1] = [center.x, center.y, size.width, size.height];
     for column in 0..6 {
         let base = column * 4;
@@ -65,12 +99,31 @@ mod tests {
             frame,
             Bounds::new(point(px(100.0), px(50.0)), size(px(200.0), px(200.0))),
             Bounds::new(point(px(0.0), px(0.0)), size(px(1_000.0), px(500.0))),
-            true,
+            [0.96, 0.25, 0.36],
+            0.8,
         );
         assert!((params.extra()[1][0] - 0.2).abs() < 0.001);
         assert!((params.extra()[1][1] - 0.3).abs() < 0.001);
         assert!((params.extra()[1][2] - 0.2).abs() < 0.001);
+        assert_eq!(params.extra()[0][3], 0.8);
         assert_eq!(params.extra()[2][0], 0.9);
         assert_eq!(params.extra()[7][3], 0.1);
+        assert_eq!(params.extra()[1], [0.2, 0.3, 0.2, 0.4]);
+    }
+
+    #[test]
+    fn custom_color_overrides_palette_and_dark_cover_is_lifted() {
+        let custom = stage_effect_color(None, Some([12, 140, 220]));
+        assert!((custom[0] - 12.0 / 255.0).abs() < 0.001);
+        assert!((custom[2] - 220.0 / 255.0).abs() < 0.001);
+
+        let palette = ArtworkPalette {
+            dominant_rgb: [4, 6, 12],
+            secondary_rgb: [10, 8, 20],
+            ..ArtworkPalette::default()
+        };
+        let lifted = stage_effect_color(Some(&palette), None);
+        let luminance = lifted[0] * 0.2126 + lifted[1] * 0.7152 + lifted[2] * 0.0722;
+        assert!(luminance > 0.18);
     }
 }

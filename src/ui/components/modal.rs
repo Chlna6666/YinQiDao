@@ -162,7 +162,7 @@ pub fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> Option<AnyElement> 
         Some(GlobalModal::ContextMenu(data)) => Some(render_context_menu_modal(data, cx)),
         Some(GlobalModal::SidebarModules) => Some(render_sidebar_modules_modal(app, cx)),
         Some(GlobalModal::StageSettings) => {
-            Some(crate::ui::stage_settings_panel::render_modal(app, cx))
+            Some(crate::ui::stage_settings_panel::render_panel(app, cx))
         }
         None => None,
     }

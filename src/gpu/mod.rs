@@ -11,4 +11,4 @@ pub(crate) use shader_effect::{
     SHADER_EXTRA_COLUMNS, ShaderBackdrop, ShaderKind, ShaderParams16, next_shader_effect_id,
     shader_effect_canvas,
 };
-pub(crate) use stage_audio::stage_audio_params;
+pub(crate) use stage_audio::{stage_audio_params, stage_effect_color};

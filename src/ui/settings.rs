@@ -1000,6 +1000,25 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
                 cx.listener(|this, _, _, cx| this.adjust_stage_brightness(-0.1, cx)),
                 cx.listener(|this, _, _, cx| this.adjust_stage_brightness(0.1, cx)),
             ))
+            .child(step_row(
+                "效果强度",
+                "封面呼吸、底部频谱与流体背景律动的共同强度",
+                format!("{:.0}%", config.effect_intensity * 100.0),
+                "stage-effect-intensity-dec",
+                "stage-effect-intensity-inc",
+                cx.listener(|this, _, _, cx| this.adjust_stage_effect_intensity(-0.1, cx)),
+                cx.listener(|this, _, _, cx| this.adjust_stage_effect_intensity(0.1, cx)),
+            ))
+            .child(step_row(
+                "频谱高度",
+                "底部频谱占用的舞台高度，48–220 px",
+                format!("{:.0} px", config.spectrum_height),
+                "stage-spectrum-height-dec",
+                "stage-spectrum-height-inc",
+                cx.listener(|this, _, _, cx| this.adjust_stage_spectrum_height(-8.0, cx)),
+                cx.listener(|this, _, _, cx| this.adjust_stage_spectrum_height(8.0, cx)),
+            ))
+            .child(crate::ui::stage_settings_panel::audio_effect_color_row(app, cx))
             .child(toggle_row(
                 "封面呼吸",
                 "低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色",

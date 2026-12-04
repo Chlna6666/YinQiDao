@@ -36,6 +36,7 @@ fn vs_stage_breath(
 @fragment
 fn fs_stage_breath(input: BreathVarying) -> @location(0) vec4<f32> {
     let levels = effect.audio[0];
+    let intensity = clamp(levels.w, 0.0, 1.5);
     let rect = effect.audio[1];
     let half_size = max(rect.zw * 0.5, vec2<f32>(0.001));
     var delta = abs(input.uv - rect.xy) - half_size;
@@ -47,10 +48,10 @@ fn fs_stage_breath(input: BreathVarying) -> @location(0) vec4<f32> {
     // Low frequencies expand the soft halo; mids/highs only add a restrained
     // brightness lift. Outside the halo remains transparent so lyrics keep the
     // dark ambient background.
-    let radius = 0.055 + levels.x * 0.24;
+    let radius = 0.050 + levels.x * 0.23;
     let halo = 1.0 - smoothstep(0.0, radius, outside);
     let lift = levels.y * 0.16 + levels.z * 0.10;
-    let alpha = halo * (0.10 + levels.x * 0.48 + lift);
+    let alpha = halo * (0.08 + levels.x * 0.46 + lift) * intensity;
     if alpha <= 0.001 {
         return vec4<f32>(0.0);
     }

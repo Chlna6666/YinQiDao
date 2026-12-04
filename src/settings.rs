@@ -74,6 +74,15 @@ pub struct StageSettings {
     /// Bottom low-to-high spectrum; lyrics are never displaced by it.
     #[serde(default)]
     pub bottom_spectrum: bool,
+    /// Shared effect color; `None` follows the current artwork palette.
+    #[serde(default)]
+    pub effect_color: Option<[u8; 3]>,
+    /// Shared strength for the audio-reactive glow, spectrum and fluid pulse.
+    #[serde(default = "default_stage_effect_intensity")]
+    pub effect_intensity: f32,
+    /// Height of the bottom spectrum layer in logical pixels.
+    #[serde(default = "default_stage_spectrum_height")]
+    pub spectrum_height: f32,
 }
 
 impl Default for StageSettings {
@@ -83,8 +92,19 @@ impl Default for StageSettings {
             background_brightness: 1.0,
             cover_breath: false,
             bottom_spectrum: false,
+            effect_color: None,
+            effect_intensity: default_stage_effect_intensity(),
+            spectrum_height: default_stage_spectrum_height(),
         }
     }
+}
+
+fn default_stage_effect_intensity() -> f32 {
+    0.80
+}
+
+fn default_stage_spectrum_height() -> f32 {
+    104.0
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -532,6 +552,16 @@ fn normalize_visual_config(config: &mut AppConfig) {
     } else if config.blur_radius > MAX_BLUR_RADIUS {
         config.blur_radius = MAX_BLUR_RADIUS;
     }
+    if !config.stage.effect_intensity.is_finite() {
+        config.stage.effect_intensity = default_stage_effect_intensity();
+    } else {
+        config.stage.effect_intensity = config.stage.effect_intensity.clamp(0.0, 1.5);
+    }
+    if !config.stage.spectrum_height.is_finite() {
+        config.stage.spectrum_height = default_stage_spectrum_height();
+    } else {
+        config.stage.spectrum_height = config.stage.spectrum_height.clamp(48.0, 220.0);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -684,6 +714,11 @@ mod tests {
         config.stage.lyrics.alignment = StageLyricAlignment::Center;
         config.stage.lyrics.motion = StageLyricMotion::Simplified;
         config.stage.background_brightness = 0.7;
+        config.stage.cover_breath = true;
+        config.stage.bottom_spectrum = true;
+        config.stage.effect_color = Some([12, 140, 220]);
+        config.stage.effect_intensity = 1.1;
+        config.stage.spectrum_height = 150.0;
         store.save(&config).expect("save");
 
         let restored = store.load().expect("load");
@@ -707,6 +742,11 @@ mod tests {
         assert_eq!(restored.stage.lyrics.alignment, StageLyricAlignment::Center);
         assert_eq!(restored.stage.lyrics.motion, StageLyricMotion::Simplified);
         assert_eq!(restored.stage.background_brightness, 0.7);
+        assert!(restored.stage.cover_breath);
+        assert!(restored.stage.bottom_spectrum);
+        assert_eq!(restored.stage.effect_color, Some([12, 140, 220]));
+        assert!((restored.stage.effect_intensity - 1.1).abs() < f32::EPSILON);
+        assert_eq!(restored.stage.spectrum_height, 150.0);
         fs::remove_file(path).expect("cleanup");
     }
 

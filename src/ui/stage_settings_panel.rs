@@ -1,4 +1,7 @@
-use gpui::{AnyElement, Context, IntoElement, SharedString, WeakEntity, div, prelude::*, px};
+use gpui::{
+    Animation, AnimationExt as _, AnimationProperty, AnyElement, Context, ElementId, IntoElement,
+    SharedString, TransformOrigin, WeakEntity, div, prelude::*, px, rgb,
+};
 use lucide_gpui::icon;
 
 use crate::settings::{StageLyricAlignment, StageLyricMotion};
@@ -9,9 +12,8 @@ use super::{
     theme::{self, ACCENT_RED, TEXT_WHITE, dark, themed_icon},
 };
 
-/// Bottom-right entry point. The settings themselves live in a global modal so
-/// the stage can add richer effect controls without a floating panel covering
-/// the lyrics.
+/// Bottom-right entry point. The settings are a dark, scrim-less popover so
+/// opening them never dims the stage or competes with the lyrics.
 pub(super) fn render_trigger(parent: WeakEntity<MusicApp>, visibility: f32) -> AnyElement {
     if visibility <= 0.01 {
         return div().into_any_element();
@@ -47,177 +49,349 @@ pub(super) fn render_trigger(parent: WeakEntity<MusicApp>, visibility: f32) -> A
             app_listener(&parent, |app, _, _, cx| {
                 cx.stop_propagation();
                 app.stage_last_user_activity = std::time::Instant::now();
-                app.open_modal(GlobalModal::StageSettings, cx);
+                if matches!(app.active_modal, Some(GlobalModal::StageSettings)) {
+                    app.close_modal(cx);
+                } else {
+                    app.open_modal(GlobalModal::StageSettings, cx);
+                }
             }),
         )
         .into_any_element()
 }
 
-pub(super) fn render_modal(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
+/// Global modal layer renders this variant as a floating dark panel without a
+/// backdrop. The stage stays fully interactive; Esc or the trigger closes it.
+pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
     let settings = &app.config.stage;
     let font_size = settings.lyrics.font_size;
     let brightness = settings.background_brightness;
+    let intensity = settings.effect_intensity;
+    let spectrum_height = settings.spectrum_height;
+    let blur_radius = app.config.blur_radius;
+    let dynamic_blur = app.config.dynamic_blur;
     let parent = cx.weak_entity();
 
     div()
-        .id("global-modal-backdrop")
-        .absolute()
-        .inset_0()
+        .id("stage-settings-panel")
         .occlude()
-        .bg(dark::scrim(0.50))
+        .absolute()
+        .right(px(20.0))
+        .bottom(px(66.0))
+        .w(px(380.0))
+        .max_h(px(640.0))
+        .overflow_y_scroll()
+        .rounded_2xl()
+        .bg(dark::scrim(0.94))
+        .border_1()
+        .border_color(dark::white(0.14))
+        .shadow_lg()
+        .p_4()
         .flex()
-        .items_center()
-        .justify_center()
-        .p_6()
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(|app, _, _, cx| app.close_modal(cx)),
-        )
+        .flex_col()
+        .gap_3()
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
-                .id("stage-settings-modal")
-                .occlude()
-                .w(px(480.0))
-                .max_w_full()
-                .rounded_2xl()
-                .bg(theme::BG_CARD)
-                .border_1()
-                .border_color(theme::BORDER_CARD)
-                .shadow_lg()
-                .p_6()
                 .flex()
-                .flex_col()
-                .gap_4()
-                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
+                .items_start()
+                .justify_between()
+                .gap_3()
                 .child(
                     div()
                         .flex()
-                        .items_start()
-                        .justify_between()
-                        .gap_4()
+                        .flex_col()
+                        .gap_0p5()
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_lg()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(theme::TEXT_PRIMARY)
-                                        .child("舞台设置"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::TEXT_TERTIARY)
-                                        .child("歌词与音频动态背景即时预览，设置随后续启动沿用"),
-                                ),
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(TEXT_WHITE)
+                                .child("舞台设置"),
                         )
                         .child(
                             div()
-                                .id("stage-settings-close")
-                                .p_1()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme::bg_hover()))
-                                .child(themed_icon(icon!(x), 16.0, theme::TEXT_SECONDARY.into()))
-                                .on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(|app, _, _, cx| app.close_modal(cx)),
-                                ),
+                                .text_xs()
+                                .text_color(dark::white(0.46))
+                                .child("调整即时预览，不暂停、不遮挡歌词"),
                         ),
                 )
-                .child(section_label("歌词"))
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .p_4()
-                        .rounded_xl()
-                        .bg(theme::BG_CANVAS)
-                        .border_1()
-                        .border_color(theme::BORDER_CARD)
-                        .child(value_row(
-                            "歌词字号",
-                            format!("{font_size:.0} px"),
-                            parent.clone(),
-                            |app, cx| app.adjust_stage_font_size(-2.0, cx),
-                            |app, cx| app.adjust_stage_font_size(2.0, cx),
-                        ))
-                        .child(choice_row(
-                            "歌词对齐",
-                            parent.clone(),
-                            [
-                                ("左对齐", StageLyricAlignment::Left),
-                                ("居中", StageLyricAlignment::Center),
-                            ],
-                            settings.lyrics.alignment,
-                            |app, value, cx| app.set_stage_alignment(value, cx),
-                        ))
-                        .child(choice_row(
-                            "歌词动效",
-                            parent.clone(),
-                            [
-                                ("完整", StageLyricMotion::Full),
-                                ("简化", StageLyricMotion::Simplified),
-                            ],
-                            settings.lyrics.motion,
-                            |app, value, cx| app.set_stage_motion(value, cx),
-                        )),
-                )
-                .child(section_label("音频动态背景"))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .p_4()
-                        .rounded_xl()
-                        .bg(theme::BG_CANVAS)
-                        .border_1()
-                        .border_color(theme::BORDER_CARD)
-                        .child(value_row(
-                            "背景亮度",
-                            format!("{:.0}%", brightness * 100.0),
-                            parent,
-                            |app, cx| app.adjust_stage_brightness(-0.1, cx),
-                            |app, cx| app.adjust_stage_brightness(0.1, cx),
-                        ))
-                        .child(effect_toggle_row(
-                            "封面呼吸",
-                            "低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色",
-                            "stage-cover-breath",
-                            settings.cover_breath,
-                            cx.listener(|app, _, _, cx| {
-                                let enabled = !app.config.stage.cover_breath;
-                                app.set_stage_cover_breath(enabled, cx);
-                            }),
-                        ))
-                        .child(effect_toggle_row(
-                            "底部频谱",
-                            "舞台底部从左到右排列低频到高频，歌词不随节拍跳动",
-                            "stage-bottom-spectrum",
-                            settings.bottom_spectrum,
-                            cx.listener(|app, _, _, cx| {
-                                let enabled = !app.config.stage.bottom_spectrum;
-                                app.set_stage_bottom_spectrum(enabled, cx);
-                            }),
-                        )),
+                        .id("stage-settings-close")
+                        .p_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(dark::white(0.12)))
+                        .child(themed_icon(icon!(x), 15.0, dark::white(0.82)))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|app, _, _, cx| app.close_modal(cx)),
+                        ),
                 ),
         )
+        .child(section_label("歌词"))
+        .child(
+            panel_card()
+                .child(value_row(
+                    "歌词字号",
+                    format!("{font_size:.0} px"),
+                    parent.clone(),
+                    |app, cx| app.adjust_stage_font_size(-2.0, cx),
+                    |app, cx| app.adjust_stage_font_size(2.0, cx),
+                ))
+                .child(choice_row(
+                    "歌词对齐",
+                    parent.clone(),
+                    [
+                        ("左对齐", StageLyricAlignment::Left),
+                        ("居中", StageLyricAlignment::Center),
+                    ],
+                    settings.lyrics.alignment,
+                    |app, value, cx| app.set_stage_alignment(value, cx),
+                ))
+                .child(choice_row(
+                    "歌词动效",
+                    parent.clone(),
+                    [
+                        ("完整", StageLyricMotion::Full),
+                        ("简化", StageLyricMotion::Simplified),
+                    ],
+                    settings.lyrics.motion,
+                    |app, value, cx| app.set_stage_motion(value, cx),
+                )),
+        )
+        .child(section_label("背景"))
+        .child(
+            panel_card()
+                .child(value_row(
+                    "背景亮度",
+                    format!("{:.0}%", brightness * 100.0),
+                    parent.clone(),
+                    |app, cx| app.adjust_stage_brightness(-0.1, cx),
+                    |app, cx| app.adjust_stage_brightness(0.1, cx),
+                ))
+                .child(effect_toggle_row(
+                    "动态弥散背景",
+                    "开启后流体背景随时间流动，关闭后固定为静态封面渐变",
+                    "stage-dynamic-blur",
+                    dynamic_blur,
+                    cx.listener(|app, _, _, cx| app.toggle_blur(cx)),
+                ))
+                .child(value_row(
+                    "背景模糊",
+                    format!("{blur_radius:.0} px"),
+                    parent.clone(),
+                    |app, cx| app.adjust_blur_radius(-2.0, cx),
+                    |app, cx| app.adjust_blur_radius(2.0, cx),
+                )),
+        )
+        .child(section_label("音频动态效果"))
+        .child(
+            panel_card()
+                .child(effect_toggle_row(
+                    "封面呼吸",
+                    "低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色",
+                    "stage-cover-breath",
+                    settings.cover_breath,
+                    cx.listener(|app, _, _, cx| {
+                        let enabled = !app.config.stage.cover_breath;
+                        app.set_stage_cover_breath(enabled, cx);
+                    }),
+                ))
+                .child(effect_toggle_row(
+                    "底部频谱",
+                    "舞台底部低频到高频，位于模糊背景之上；默认关闭",
+                    "stage-bottom-spectrum",
+                    settings.bottom_spectrum,
+                    cx.listener(|app, _, _, cx| {
+                        let enabled = !app.config.stage.bottom_spectrum;
+                        app.set_stage_bottom_spectrum(enabled, cx);
+                    }),
+                ))
+                .child(value_row(
+                    "效果强度",
+                    format!("{:.0}%", intensity * 100.0),
+                    parent.clone(),
+                    |app, cx| app.adjust_stage_effect_intensity(-0.1, cx),
+                    |app, cx| app.adjust_stage_effect_intensity(0.1, cx),
+                ))
+                .child(value_row(
+                    "频谱高度",
+                    format!("{spectrum_height:.0} px"),
+                    parent,
+                    |app, cx| app.adjust_stage_spectrum_height(-8.0, cx),
+                    |app, cx| app.adjust_stage_spectrum_height(8.0, cx),
+                ))
+                .child(audio_effect_color_row_dark(app, cx)),
+        )
+        .with_animation(
+            ElementId::named_usize("stage-settings-panel-anim", 0),
+            Animation::new(std::time::Duration::from_millis(160)).with_property(
+                AnimationProperty::scale_opacity(
+                    0.98,
+                    1.0,
+                    0.0,
+                    1.0,
+                    TransformOrigin::new(1.0, 1.0),
+                ),
+            ),
+            |element, _| element,
+        )
         .into_any_element()
+}
+
+fn panel_card() -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_3()
+        .rounded_xl()
+        .bg(dark::white(0.055))
+        .border_1()
+        .border_color(dark::white(0.09))
 }
 
 fn section_label(label: &'static str) -> AnyElement {
     div()
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme::TEXT_SECONDARY)
+        .text_color(dark::white(0.54))
         .child(label)
+        .into_any_element()
+}
+
+const EFFECT_COLOR_PRESETS: [(&str, [u8; 3]); 10] = [
+    ("白色", [246, 246, 248]),
+    ("奶油", [246, 229, 190]),
+    ("琥珀", [255, 184, 92]),
+    ("珊瑚", [255, 120, 96]),
+    ("玫瑰", [240, 90, 130]),
+    ("紫罗兰", [184, 120, 255]),
+    ("天蓝", [100, 160, 255]),
+    ("青色", [74, 214, 232]),
+    ("薄荷", [96, 222, 164]),
+    ("青柠", [206, 230, 118]),
+];
+
+/// Shared color row used by the main (light) settings page.
+pub(crate) fn audio_effect_color_row(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
+    audio_effect_color_row_with(app, cx, false)
+}
+
+fn audio_effect_color_row_dark(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
+    audio_effect_color_row_with(app, cx, true)
+}
+
+fn audio_effect_color_row_with(
+    app: &MusicApp,
+    cx: &mut Context<MusicApp>,
+    dark_mode: bool,
+) -> AnyElement {
+    let palette = app
+        .snapshot
+        .current_track
+        .as_ref()
+        .and_then(|track| app.artwork_palettes.get(&track.id));
+    let cover_color = crate::gpu::stage_effect_color(palette, None);
+    let selected = app.config.stage.effect_color;
+    let current = match selected {
+        None => SharedString::from("跟随封面"),
+        Some([red, green, blue]) => SharedString::from(format!("#{red:02X}{green:02X}{blue:02X}")),
+    };
+    let label_color = if dark_mode {
+        dark::white(0.66)
+    } else {
+        theme::TEXT_SECONDARY.into()
+    };
+    let hint_color = if dark_mode {
+        dark::white(0.42)
+    } else {
+        theme::TEXT_TERTIARY.into()
+    };
+
+    let mut swatches = div().flex().flex_wrap().items_center().gap_2();
+    swatches = swatches.child(color_swatch(
+        "stage-effect-color-cover",
+        "跟随封面",
+        cover_color,
+        selected.is_none(),
+        None,
+        dark_mode,
+        cx,
+    ));
+    for (name, color) in EFFECT_COLOR_PRESETS {
+        swatches = swatches.child(color_swatch(
+            SharedString::from(format!("stage-effect-color-{name}")),
+            name,
+            color.map(|channel| f32::from(channel) / 255.0),
+            selected == Some(color),
+            Some(color),
+            dark_mode,
+            cx,
+        ));
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_xs().text_color(label_color).child("光效颜色"))
+                .child(div().text_xs().text_color(hint_color).child(current)),
+        )
+        .child(swatches)
+        .into_any_element()
+}
+
+fn color_swatch(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    color: [f32; 3],
+    selected: bool,
+    custom: Option<[u8; 3]>,
+    dark_mode: bool,
+    cx: &mut Context<MusicApp>,
+) -> AnyElement {
+    let red = (color[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let green = (color[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let blue = (color[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let border: gpui::Hsla = if selected {
+        if dark_mode {
+            dark::white(0.94)
+        } else {
+            theme::TEXT_PRIMARY.into()
+        }
+    } else if dark_mode {
+        dark::white(0.18)
+    } else {
+        theme::BORDER_HAIRLINE.into()
+    };
+    div()
+        .id(id)
+        .size(px(24.0))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(rgb(u32::from(red) << 16
+            | u32::from(green) << 8
+            | u32::from(blue)))
+        .border_2()
+        .border_color(border)
+        .shadow_sm()
+        .hover(|style| style.scale(1.06))
+        .tooltip(tooltip(label))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(move |app, _, _, cx| {
+                app.set_stage_effect_color(custom, cx);
+            }),
+        )
         .into_any_element()
 }
 
@@ -234,12 +408,7 @@ fn value_row(
         .flex()
         .items_center()
         .justify_between()
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::TEXT_SECONDARY)
-                .child(label),
-        )
+        .child(div().text_xs().text_color(dark::white(0.66)).child(label))
         .child(
             div()
                 .flex()
@@ -252,7 +421,7 @@ fn value_row(
                         .text_center()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::TEXT_PRIMARY)
+                        .text_color(TEXT_WHITE)
                         .child(value),
                 )
                 .child(step_button(inc_parent, "+", inc)),
@@ -272,11 +441,11 @@ fn step_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .bg(theme::bg_hover())
-        .hover(|style| style.bg(theme::BG_CANVAS_ALT))
+        .bg(dark::white(0.10))
+        .hover(|style| style.bg(dark::white(0.18)))
         .transition(theme::press_transition())
         .text_sm()
-        .text_color(theme::TEXT_PRIMARY)
+        .text_color(TEXT_WHITE)
         .child(label)
         .on_mouse_down(
             gpui::MouseButton::Left,
@@ -299,12 +468,7 @@ fn choice_row<T: Copy + PartialEq + 'static>(
         .flex()
         .items_center()
         .justify_between()
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme::TEXT_SECONDARY)
-                .child(label),
-        )
+        .child(div().text_xs().text_color(dark::white(0.66)).child(label))
         .child(div().flex().items_center().gap_1p5());
     for (choice_label, value) in choices {
         let parent = parent.clone();
@@ -314,8 +478,8 @@ fn choice_row<T: Copy + PartialEq + 'static>(
                 .id(SharedString::from(format!(
                     "stage-choice-{label}-{choice_label}"
                 )))
-                .px_3()
-                .py_1p5()
+                .px_2p5()
+                .py_1()
                 .rounded_full()
                 .cursor_pointer()
                 .text_xs()
@@ -323,14 +487,14 @@ fn choice_row<T: Copy + PartialEq + 'static>(
                 .text_color(if value == selected {
                     TEXT_WHITE
                 } else {
-                    theme::TEXT_PRIMARY
+                    dark::white(0.56).into()
                 })
                 .bg(if value == selected {
-                    ACCENT_RED.into()
+                    dark::white(0.18)
                 } else {
-                    theme::bg_hover()
+                    theme::dark::scrim(0.0)
                 })
-                .hover(|style| style.bg(theme::BG_CANVAS_ALT))
+                .hover(|style| style.bg(dark::white(0.12)))
                 .transition(theme::press_transition())
                 .child(choice_label)
                 .on_mouse_down(
@@ -357,7 +521,7 @@ fn effect_toggle_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap_3()
         .child(
             div()
                 .flex()
@@ -367,13 +531,13 @@ fn effect_toggle_row(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::TEXT_PRIMARY)
+                        .text_color(dark::white(0.86))
                         .child(label),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::TEXT_TERTIARY)
+                        .text_color(dark::white(0.42))
                         .child(description),
                 ),
         )
@@ -385,20 +549,19 @@ fn effect_toggle_row(
                 .rounded_full()
                 .cursor_pointer()
                 .bg(if active {
-                    ACCENT_RED
+                    ACCENT_RED.into()
                 } else {
-                    theme::BORDER_HAIRLINE
+                    dark::white(0.18)
                 })
                 .flex()
                 .when(active, |style| style.justify_end())
                 .when(!active, |style| style.justify_start())
-                .cursor_pointer()
                 .on_mouse_down(gpui::MouseButton::Left, handler)
                 .child(
                     div()
                         .size(px(20.0))
                         .rounded_full()
-                        .bg(theme::BG_CARD)
+                        .bg(TEXT_WHITE)
                         .shadow_sm(),
                 )
                 .transition(theme::press_transition()),
