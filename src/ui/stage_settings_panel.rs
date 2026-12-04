@@ -102,8 +102,9 @@ fn capsule_button(
         .into_any_element()
 }
 
-/// Global modal layer renders this variant as a floating dark panel without a
-/// backdrop. The stage stays fully interactive; Esc or the trigger closes it.
+/// Rendered by the global modal layer as a centered dark dialog. The backdrop
+/// is transparent so the stage stays visible, but the dialog owns its own space,
+/// two-column layout and scroll region instead of clinging to the screen edge.
 pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
     let settings = &app.config.stage;
     let font_size = settings.lyrics.font_size;
@@ -116,200 +117,284 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
     let parent = cx.weak_entity();
 
     div()
-        .id("stage-settings-panel")
-        .occlude()
+        .id("stage-settings-backdrop")
         .absolute()
-        .right(px(20.0))
-        .bottom(px(66.0))
-        .w(px(380.0))
-        .max_h(px(640.0))
-        .overflow_y_scroll()
-        .rounded_2xl()
-        .bg(dark::scrim(0.94))
-        .border_1()
-        .border_color(dark::white(0.14))
-        .shadow_lg()
-        .p_4()
+        .inset_0()
+        .occlude()
+        .bg(dark::scrim(0.0))
         .flex()
-        .flex_col()
-        .gap_3()
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
+        .items_center()
+        .justify_center()
+        .p_6()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|app, _, _, cx| app.close_modal(cx)),
+        )
         .child(
             div()
+                .id("stage-settings-panel")
+                .occlude()
+                .w(px(620.0))
+                .max_w_full()
+                .h(px(540.0))
+                .max_h_full()
+                .rounded_2xl()
+                .bg(dark::scrim(0.96))
+                .border_1()
+                .border_color(dark::white(0.14))
+                .shadow_lg()
+                .p_5()
                 .flex()
-                .items_start()
-                .justify_between()
-                .gap_3()
+                .flex_col()
+                .gap_4()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_0p5()
+                        .items_start()
+                        .justify_between()
+                        .gap_3()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(TEXT_WHITE)
-                                .child("舞台设置"),
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(TEXT_WHITE)
+                                        .child("舞台设置"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(dark::white(0.46))
+                                        .child("歌词、背景与音频动效即时预览；不暂停播放"),
+                                ),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(dark::white(0.46))
-                                .child("调整即时预览，不暂停、不遮挡歌词"),
+                                .id("stage-settings-close")
+                                .p_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(dark::white(0.12)))
+                                .child(themed_icon(icon!(x), 16.0, dark::white(0.82)))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|app, _, _, cx| app.close_modal(cx)),
+                                ),
                         ),
                 )
                 .child(
                     div()
-                        .id("stage-settings-close")
-                        .p_1()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(dark::white(0.12)))
-                        .child(themed_icon(icon!(x), 15.0, dark::white(0.82)))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|app, _, _, cx| app.close_modal(cx)),
+                        .id("stage-settings-scroll")
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .scrollbar_width(px(9.0))
+                        .pr_1()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(section_label("歌词"))
+                                        .child(
+                                            panel_card()
+                                                .child(value_row(
+                                                    "歌词字号",
+                                                    format!("{font_size:.0} px"),
+                                                    parent.clone(),
+                                                    |app, cx| {
+                                                        app.adjust_stage_font_size(-2.0, cx)
+                                                    },
+                                                    |app, cx| {
+                                                        app.adjust_stage_font_size(2.0, cx)
+                                                    },
+                                                ))
+                                                .child(choice_row(
+                                                    "歌词对齐",
+                                                    parent.clone(),
+                                                    [
+                                                        ("左对齐", StageLyricAlignment::Left),
+                                                        ("居中", StageLyricAlignment::Center),
+                                                    ],
+                                                    settings.lyrics.alignment,
+                                                    |app, value, cx| {
+                                                        app.set_stage_alignment(value, cx)
+                                                    },
+                                                ))
+                                                .child(choice_row(
+                                                    "歌词动效",
+                                                    parent.clone(),
+                                                    [
+                                                        ("完整", StageLyricMotion::Full),
+                                                        ("简化", StageLyricMotion::Simplified),
+                                                    ],
+                                                    settings.lyrics.motion,
+                                                    |app, value, cx| {
+                                                        app.set_stage_motion(value, cx)
+                                                    },
+                                                )),
+                                        )
+                                        .child(section_label("背景"))
+                                        .child(
+                                            panel_card()
+                                                .child(value_row(
+                                                    "背景亮度",
+                                                    format!("{:.0}%", brightness * 100.0),
+                                                    parent.clone(),
+                                                    |app, cx| {
+                                                        app.adjust_stage_brightness(-0.1, cx)
+                                                    },
+                                                    |app, cx| {
+                                                        app.adjust_stage_brightness(0.1, cx)
+                                                    },
+                                                ))
+                                                .child(effect_toggle_row(
+                                                    "动态弥散背景",
+                                                    "开启后流体背景随时间流动，关闭后固定为静态封面渐变",
+                                                    "stage-dynamic-blur",
+                                                    dynamic_blur,
+                                                    cx.listener(|app, _, _, cx| {
+                                                        app.toggle_blur(cx)
+                                                    }),
+                                                ))
+                                                .child(value_row(
+                                                    "背景模糊",
+                                                    format!("{blur_radius:.0} px"),
+                                                    parent.clone(),
+                                                    |app, cx| app.adjust_blur_radius(-2.0, cx),
+                                                    |app, cx| app.adjust_blur_radius(2.0, cx),
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(300.0))
+                                        .flex_none()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .child(section_label("音频动态效果"))
+                                        .child(
+                                            panel_card()
+                                                .child(effect_toggle_row(
+                                                    "封面呼吸",
+                                                    "低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色",
+                                                    "stage-cover-breath",
+                                                    settings.cover_breath,
+                                                    cx.listener(|app, _, _, cx| {
+                                                        let enabled =
+                                                            !app.config.stage.cover_breath;
+                                                        app.set_stage_cover_breath(enabled, cx);
+                                                    }),
+                                                ))
+                                                .child(effect_toggle_row(
+                                                    "底部频谱",
+                                                    "舞台底部低频到高频，位于模糊背景之上；默认关闭",
+                                                    "stage-bottom-spectrum",
+                                                    settings.bottom_spectrum,
+                                                    cx.listener(|app, _, _, cx| {
+                                                        let enabled =
+                                                            !app.config.stage.bottom_spectrum;
+                                                        app.set_stage_bottom_spectrum(enabled, cx);
+                                                    }),
+                                                ))
+                                                .child(choice_row(
+                                                    "频谱样式",
+                                                    parent.clone(),
+                                                    [
+                                                        ("阶梯", SpectrumStyle::Bars),
+                                                        ("曲线", SpectrumStyle::Curve),
+                                                    ],
+                                                    settings.spectrum_style,
+                                                    |app, value, cx| {
+                                                        app.set_stage_spectrum_style(value, cx)
+                                                    },
+                                                ))
+                                                .child(choice_row(
+                                                    "频谱对齐",
+                                                    parent.clone(),
+                                                    [
+                                                        ("左", SpectrumAlignment::Left),
+                                                        ("居中", SpectrumAlignment::Center),
+                                                        ("右", SpectrumAlignment::Right),
+                                                    ],
+                                                    settings.spectrum_alignment,
+                                                    |app, value, cx| {
+                                                        app.set_stage_spectrum_alignment(value, cx)
+                                                    },
+                                                ))
+                                                .child(value_row(
+                                                    "频谱粗细",
+                                                    format!("{spectrum_bar_width:.0} px"),
+                                                    parent.clone(),
+                                                    |app, cx| {
+                                                        app.adjust_stage_spectrum_bar_width(
+                                                            -2.0, cx,
+                                                        )
+                                                    },
+                                                    |app, cx| {
+                                                        app.adjust_stage_spectrum_bar_width(
+                                                            2.0, cx,
+                                                        )
+                                                    },
+                                                ))
+                                                .child(value_row(
+                                                    "效果强度",
+                                                    format!("{:.0}%", intensity * 100.0),
+                                                    parent.clone(),
+                                                    |app, cx| {
+                                                        app.adjust_stage_effect_intensity(-0.1, cx)
+                                                    },
+                                                    |app, cx| {
+                                                        app.adjust_stage_effect_intensity(0.1, cx)
+                                                    },
+                                                ))
+                                                .child(value_row(
+                                                    "频谱高度",
+                                                    format!("{spectrum_height:.0} px"),
+                                                    parent,
+                                                    |app, cx| {
+                                                        app.adjust_stage_spectrum_height(-8.0, cx)
+                                                    },
+                                                    |app, cx| {
+                                                        app.adjust_stage_spectrum_height(8.0, cx)
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(audio_effect_color_row_dark(app, cx)),
+                )
+                .with_animation(
+                    ElementId::named_usize("stage-settings-panel-anim", 0),
+                    Animation::new(std::time::Duration::from_millis(160)).with_property(
+                        AnimationProperty::scale_opacity(
+                            0.98,
+                            1.0,
+                            0.0,
+                            1.0,
+                            TransformOrigin::new(0.5, 0.5),
                         ),
+                    ),
+                    |element, _| element,
                 ),
-        )
-        .child(section_label("歌词"))
-        .child(
-            panel_card()
-                .child(value_row(
-                    "歌词字号",
-                    format!("{font_size:.0} px"),
-                    parent.clone(),
-                    |app, cx| app.adjust_stage_font_size(-2.0, cx),
-                    |app, cx| app.adjust_stage_font_size(2.0, cx),
-                ))
-                .child(choice_row(
-                    "歌词对齐",
-                    parent.clone(),
-                    [
-                        ("左对齐", StageLyricAlignment::Left),
-                        ("居中", StageLyricAlignment::Center),
-                    ],
-                    settings.lyrics.alignment,
-                    |app, value, cx| app.set_stage_alignment(value, cx),
-                ))
-                .child(choice_row(
-                    "歌词动效",
-                    parent.clone(),
-                    [
-                        ("完整", StageLyricMotion::Full),
-                        ("简化", StageLyricMotion::Simplified),
-                    ],
-                    settings.lyrics.motion,
-                    |app, value, cx| app.set_stage_motion(value, cx),
-                )),
-        )
-        .child(section_label("背景"))
-        .child(
-            panel_card()
-                .child(value_row(
-                    "背景亮度",
-                    format!("{:.0}%", brightness * 100.0),
-                    parent.clone(),
-                    |app, cx| app.adjust_stage_brightness(-0.1, cx),
-                    |app, cx| app.adjust_stage_brightness(0.1, cx),
-                ))
-                .child(effect_toggle_row(
-                    "动态弥散背景",
-                    "开启后流体背景随时间流动，关闭后固定为静态封面渐变",
-                    "stage-dynamic-blur",
-                    dynamic_blur,
-                    cx.listener(|app, _, _, cx| app.toggle_blur(cx)),
-                ))
-                .child(value_row(
-                    "背景模糊",
-                    format!("{blur_radius:.0} px"),
-                    parent.clone(),
-                    |app, cx| app.adjust_blur_radius(-2.0, cx),
-                    |app, cx| app.adjust_blur_radius(2.0, cx),
-                )),
-        )
-        .child(section_label("音频动态效果"))
-        .child(
-            panel_card()
-                .child(effect_toggle_row(
-                    "封面呼吸",
-                    "低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色",
-                    "stage-cover-breath",
-                    settings.cover_breath,
-                    cx.listener(|app, _, _, cx| {
-                        let enabled = !app.config.stage.cover_breath;
-                        app.set_stage_cover_breath(enabled, cx);
-                    }),
-                ))
-                .child(effect_toggle_row(
-                    "底部频谱",
-                    "舞台底部低频到高频，位于模糊背景之上；默认关闭",
-                    "stage-bottom-spectrum",
-                    settings.bottom_spectrum,
-                    cx.listener(|app, _, _, cx| {
-                        let enabled = !app.config.stage.bottom_spectrum;
-                        app.set_stage_bottom_spectrum(enabled, cx);
-                    }),
-                ))
-                .child(choice_row(
-                    "频谱样式",
-                    parent.clone(),
-                    [
-                        ("阶梯", SpectrumStyle::Bars),
-                        ("曲线", SpectrumStyle::Curve),
-                    ],
-                    settings.spectrum_style,
-                    |app, value, cx| app.set_stage_spectrum_style(value, cx),
-                ))
-                .child(choice_row(
-                    "频谱对齐",
-                    parent.clone(),
-                    [
-                        ("左", SpectrumAlignment::Left),
-                        ("居中", SpectrumAlignment::Center),
-                        ("右", SpectrumAlignment::Right),
-                    ],
-                    settings.spectrum_alignment,
-                    |app, value, cx| app.set_stage_spectrum_alignment(value, cx),
-                ))
-                .child(value_row(
-                    "频谱粗细",
-                    format!("{spectrum_bar_width:.0} px"),
-                    parent.clone(),
-                    |app, cx| app.adjust_stage_spectrum_bar_width(-2.0, cx),
-                    |app, cx| app.adjust_stage_spectrum_bar_width(2.0, cx),
-                ))
-                .child(value_row(
-                    "效果强度",
-                    format!("{:.0}%", intensity * 100.0),
-                    parent.clone(),
-                    |app, cx| app.adjust_stage_effect_intensity(-0.1, cx),
-                    |app, cx| app.adjust_stage_effect_intensity(0.1, cx),
-                ))
-                .child(value_row(
-                    "频谱高度",
-                    format!("{spectrum_height:.0} px"),
-                    parent,
-                    |app, cx| app.adjust_stage_spectrum_height(-8.0, cx),
-                    |app, cx| app.adjust_stage_spectrum_height(8.0, cx),
-                ))
-                .child(audio_effect_color_row_dark(app, cx)),
-        )
-        .with_animation(
-            ElementId::named_usize("stage-settings-panel-anim", 0),
-            Animation::new(std::time::Duration::from_millis(160)).with_property(
-                AnimationProperty::scale_opacity(
-                    0.98,
-                    1.0,
-                    0.0,
-                    1.0,
-                    TransformOrigin::new(1.0, 1.0),
-                ),
-            ),
-            |element, _| element,
         )
         .into_any_element()
 }

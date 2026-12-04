@@ -620,7 +620,7 @@ fn stage_metadata(
             .opacity(0.62)
             .hover(|style| style.opacity(1.0).bg(dark::white(0.10)))
             .transition(super::theme::press_transition())
-            .child(themed_icon(icon!(info), 14.0, dark::white(0.72)))
+            .child(themed_icon(icon!(ellipsis), 18.0, dark::white(0.72)))
             .tooltip(tooltip("音频详细信息"))
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -650,14 +650,6 @@ fn stage_metadata(
                 .child(
                     div()
                         .w_full()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .truncate()
-                        .child(data.title.clone()),
-                )
-                .child(
-                    div()
-                        .w_full()
                         .flex()
                         .items_center()
                         .gap_2()
@@ -665,12 +657,20 @@ fn stage_metadata(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .text_sm()
-                                .text_color(dark::white(0.70))
+                                .text_lg()
+                                .font_weight(gpui::FontWeight::BOLD)
                                 .truncate()
-                                .child(data.artist.clone()),
+                                .child(data.title.clone()),
                         )
                         .children(info),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .text_color(dark::white(0.70))
+                        .truncate()
+                        .child(data.artist.clone()),
                 ),
         )
         .into_any_element()
