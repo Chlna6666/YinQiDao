@@ -31,6 +31,16 @@ const MAX_READING_SCROLL_ROWS_PER_EVENT: usize = 8;
 // anchoring it close to the top of the fullscreen viewport.
 const LYRIC_ANCHOR_RATIO: f32 = 0.42;
 
+// Opening the immersive drawer first moves the whole stage up. Once the drawer
+// is nearly settled, lyrics continue upward on their own so the current line
+// enters from below and decelerates into the reading anchor.
+const STAGE_OPEN_CATCHUP_DELAY: Duration = Duration::from_millis(170);
+const STAGE_OPEN_CATCHUP_DURATION: Duration = Duration::from_millis(520);
+const STAGE_OPEN_CATCHUP_OFFSET_RATIO: f32 = 0.26;
+const STAGE_OPEN_ROW_STAGGER: Duration = Duration::from_millis(22);
+const STAGE_OPEN_STAGGER_MAX_ROWS: usize = 5;
+const STAGE_OPEN_FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
 // QueMusic/Apple-like focus channels are intentionally independent from row motion.
 // One compositor timeline owns focus opacity + scale, rather than two nested
 // animation trees with independent durations and retained element state.
@@ -149,6 +159,43 @@ impl LyricPlaybackStackHandoff {
     #[inline]
     fn finished(self, now: Instant) -> bool {
         now.saturating_duration_since(self.started_at) >= self.duration()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StageOpeningCatchup {
+    started_at: Instant,
+}
+
+impl StageOpeningCatchup {
+    fn new(now: Instant) -> Self {
+        Self { started_at: now }
+    }
+
+    fn row_offset(self, now: Instant, index: usize, active: usize, viewport_height: f32) -> f32 {
+        let initial = viewport_height.max(1.0) * STAGE_OPEN_CATCHUP_OFFSET_RATIO;
+        let stagger = Duration::from_millis(
+            index
+                .saturating_sub(active)
+                .min(STAGE_OPEN_STAGGER_MAX_ROWS) as u64
+                * STAGE_OPEN_ROW_STAGGER.as_millis() as u64,
+        );
+        let start = STAGE_OPEN_CATCHUP_DELAY + stagger;
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed <= start {
+            return initial;
+        }
+        let t = ((elapsed - start).as_secs_f32() / STAGE_OPEN_CATCHUP_DURATION.as_secs_f32())
+            .clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        initial * (1.0 - eased)
+    }
+
+    fn finished(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at)
+            >= STAGE_OPEN_CATCHUP_DELAY
+                + STAGE_OPEN_CATCHUP_DURATION
+                + STAGE_OPEN_ROW_STAGGER * STAGE_OPEN_STAGGER_MAX_ROWS as u32
     }
 }
 
@@ -454,6 +501,7 @@ pub(super) struct StageLyricsView {
     reading_center_index: Option<usize>,
     reading_scroll_remainder: f32,
     playback_stack_handoff: Option<LyricPlaybackStackHandoff>,
+    opening_catchup: Option<StageOpeningCatchup>,
     row_heights: Vec<f32>,
     row_height_measured: Vec<bool>,
     row_prefix_sum: Vec<f32>,
@@ -504,6 +552,7 @@ impl StageLyricsView {
             reading_center_index: None,
             reading_scroll_remainder: 0.0,
             playback_stack_handoff: None,
+            opening_catchup: None,
             row_heights: Vec::new(),
             row_height_measured: Vec::new(),
             row_prefix_sum: vec![0.0],
@@ -539,6 +588,14 @@ impl StageLyricsView {
                     self.position_ms = position_ms;
                 }
 
+                if karaoke_seek_discontinuity(
+                    self.position_ms,
+                    position_ms,
+                    was_scrubbing,
+                    scrubbing,
+                ) {
+                    self.opening_catchup = None;
+                }
                 let active_changed = self.update_active_index();
                 changed |= active_changed;
 
@@ -609,6 +666,9 @@ impl StageLyricsView {
         let mut changed = engine_changed;
         if settings_changed {
             self.settings = app.config.stage.lyrics.clone();
+            if self.settings.motion == crate::settings::StageLyricMotion::Simplified {
+                self.opening_catchup = None;
+            }
             self.active_karaoke_index = None;
             self.active_karaoke_line = None;
             self.reset_row_geometry();
@@ -648,6 +708,7 @@ impl StageLyricsView {
             self.reading_center_index = None;
             self.reading_scroll_remainder = 0.0;
             self.playback_stack_handoff = None;
+            self.opening_catchup = None;
             self.reset_row_geometry();
             self.scrubbing = false;
             self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
@@ -682,6 +743,9 @@ impl StageLyricsView {
             changed = true;
         }
 
+        if !app.stage_open {
+            self.opening_catchup = None;
+        }
         if stage_active_changed {
             self.stage_active = stage_active;
             self.focus_from_index = None;
@@ -692,7 +756,12 @@ impl StageLyricsView {
             self.active_karaoke_line = None;
             if stage_active {
                 self.karaoke_epoch = self.karaoke_epoch.wrapping_add(1);
+                if app.stage_open && self.settings.motion == crate::settings::StageLyricMotion::Full
+                {
+                    self.opening_catchup = Some(StageOpeningCatchup::new(Instant::now()));
+                }
             } else {
+                self.opening_catchup = None;
                 self.reading_until = None;
                 self.reading_center_index = None;
                 self.reading_scroll_remainder = 0.0;
@@ -1089,6 +1158,12 @@ impl StageLyricsView {
         {
             self.playback_stack_handoff = None;
         }
+        if self
+            .opening_catchup
+            .is_some_and(|catchup| catchup.finished(now))
+        {
+            self.opening_catchup = None;
+        }
     }
 
     fn schedule_deadlines(&self, window: &mut Window, cx: &Context<Self>) {
@@ -1118,6 +1193,11 @@ impl StageLyricsView {
             if deadline > now {
                 window.request_invalidation_at(deadline, cx);
             }
+        }
+        if let Some(catchup) = self.opening_catchup
+            && !catchup.finished(now)
+        {
+            window.request_invalidation_at(now + STAGE_OPEN_FRAME_INTERVAL, cx);
         }
     }
 }
@@ -1172,6 +1252,9 @@ impl Render for StageLyricsView {
         let handoff = self
             .playback_stack_handoff
             .filter(|handoff| !handoff.finished(frame_now));
+        let opening_catchup = self
+            .opening_catchup
+            .filter(|catchup| !catchup.finished(frame_now));
 
         let first_index = if reading_mode {
             handoff
@@ -1234,31 +1317,45 @@ impl Render for StageLyricsView {
                 .max(PLAYBACK_STACK_DEFAULT_ROW_HEIGHT_PX);
             let hovered = self.hovered_index == Some(index);
 
-            let (y, viewport_alpha, previous_viewport_alpha, viewport_blur) = if let Some(handoff) =
-                handoff
-            {
-                let to_y =
-                    playback_stack_row_top(index, center_index, &self.row_prefix_sum, anchor_y);
-                let from_y = to_y + handoff.to_scroll_px - handoff.from_scroll_px;
-                let (mut from_alpha, _) =
-                    playback_stack_viewport_profile(from_y, row_height, viewport_height);
-                let (mut to_alpha, mut to_blur) =
-                    playback_stack_viewport_profile(to_y, row_height, viewport_height);
-                if hovered {
-                    from_alpha = 1.0;
-                    to_alpha = 1.0;
-                    to_blur = 0.0;
-                }
-                (to_y, to_alpha, from_alpha, to_blur)
-            } else {
-                let y = playback_stack_row_top(index, center_index, &self.row_prefix_sum, anchor_y);
+            let (mut y, viewport_alpha, previous_viewport_alpha, viewport_blur) =
+                if let Some(handoff) = handoff {
+                    let to_y =
+                        playback_stack_row_top(index, center_index, &self.row_prefix_sum, anchor_y);
+                    let from_y = to_y + handoff.to_scroll_px - handoff.from_scroll_px;
+                    let (mut from_alpha, _) =
+                        playback_stack_viewport_profile(from_y, row_height, viewport_height);
+                    let (mut to_alpha, mut to_blur) =
+                        playback_stack_viewport_profile(to_y, row_height, viewport_height);
+                    if hovered {
+                        from_alpha = 1.0;
+                        to_alpha = 1.0;
+                        to_blur = 0.0;
+                    }
+                    (to_y, to_alpha, from_alpha, to_blur)
+                } else {
+                    let y =
+                        playback_stack_row_top(index, center_index, &self.row_prefix_sum, anchor_y);
+                    let (mut alpha, mut blur) =
+                        playback_stack_viewport_profile(y, row_height, viewport_height);
+                    if hovered {
+                        alpha = 1.0;
+                        blur = 0.0;
+                    }
+                    (y, alpha, alpha, blur)
+                };
+            if let Some(catchup) = opening_catchup {
+                y += catchup.row_offset(frame_now, index, active, viewport_height);
+            }
+            let (viewport_alpha, viewport_blur) = if opening_catchup.is_some() {
                 let (mut alpha, mut blur) =
                     playback_stack_viewport_profile(y, row_height, viewport_height);
                 if hovered {
                     alpha = 1.0;
                     blur = 0.0;
                 }
-                (y, alpha, alpha, blur)
+                (alpha, blur)
+            } else {
+                (viewport_alpha, viewport_blur)
             };
 
             // During a handoff the compositor may still paint a previous
@@ -3264,6 +3361,29 @@ mod tests {
 
         assert!(!should_emphasize_sustained_word(&short));
         assert!(should_emphasize_sustained_word(&long));
+    }
+
+    #[test]
+    fn opening_catchup_keeps_current_line_ahead_of_following_rows() {
+        let start = Instant::now();
+        let catchup = StageOpeningCatchup::new(start);
+        let viewport = 700.0;
+        let initial = viewport * STAGE_OPEN_CATCHUP_OFFSET_RATIO;
+        assert!((catchup.row_offset(start, 4, 4, viewport) - initial).abs() < 0.001);
+
+        let mid = start + STAGE_OPEN_CATCHUP_DELAY + Duration::from_millis(100);
+        let current = catchup.row_offset(mid, 4, 4, viewport);
+        let below = catchup.row_offset(mid, 6, 4, viewport);
+        assert!(current < below);
+        assert!(below <= initial);
+
+        let end = start
+            + STAGE_OPEN_CATCHUP_DELAY
+            + STAGE_OPEN_CATCHUP_DURATION
+            + STAGE_OPEN_ROW_STAGGER * STAGE_OPEN_STAGGER_MAX_ROWS as u32;
+        assert!(catchup.finished(end));
+        assert!(catchup.row_offset(end, 4, 4, viewport).abs() < 0.001);
+        assert!(catchup.row_offset(end, 8, 4, viewport).abs() < 0.001);
     }
 
     #[test]

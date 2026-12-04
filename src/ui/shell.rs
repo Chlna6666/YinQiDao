@@ -7370,8 +7370,15 @@ impl Render for MusicApp {
 
             let stage_surface = if self.stage_animating {
                 if self.stage_transition_started_at.is_some() {
+                    // The drawer enters fast and settles without bounce. Closing
+                    // keeps the symmetric ease so the reverse motion is calm.
+                    let easing = if self.stage_transition_to >= 0.5 {
+                        Easing::OutCubic
+                    } else {
+                        Easing::InOutCubic
+                    };
                     let animation = Animation::from_spec(
-                        AnimationSpec::new(self.stage_transition_duration).ease(Easing::InOutCubic),
+                        AnimationSpec::new(self.stage_transition_duration).ease(easing),
                     )
                     .with_property(motion);
                     stage_layer
