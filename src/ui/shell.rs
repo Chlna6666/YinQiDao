@@ -2535,7 +2535,10 @@ impl MusicApp {
     /// Notify the shell instead of synchronously updating child entities from
     /// within an input handler (avoids GPUI prepaint/update reentrancy).
     fn reveal_stage_controls_from_click(&mut self, cx: &mut Context<Self>) {
-        if !self.stage_open || !stage_chrome::needs_wake_surface(self) {
+        if self.active_modal.is_some()
+            || !self.stage_open
+            || !stage_chrome::needs_wake_surface(self)
+        {
             return;
         }
         self.stage_suppress_wake_until = None;
@@ -2583,6 +2586,10 @@ impl MusicApp {
         pos: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
     ) {
+        if self.active_modal.is_some() {
+            self.stage_last_mouse_pos = Some(pos);
+            return;
+        }
         // Retain the pointer position even when hidden, but NEVER clear manual
         // suppression or reset the 20-second idle deadline from mouse motion.
         // Otherwise drifting the pointer over lyrics reopens the controls.
@@ -7104,6 +7111,7 @@ impl Render for MusicApp {
         }
 
         let is_idle = self.stage_open
+            && self.active_modal.is_none()
             && self.stage_last_user_activity.elapsed() >= stage_chrome::IDLE_TIMEOUT
             && !self.seeking
             && !self.volume_dragging

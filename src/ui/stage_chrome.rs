@@ -47,7 +47,18 @@ pub(super) fn target_visible(app: &MusicApp) -> bool {
 /// Whether the stage should reserve the next explicit interaction for waking chrome.
 #[inline]
 pub(super) fn needs_wake_surface(app: &MusicApp) -> bool {
-    app.stage_suppress_wake_until.is_some() || idle_hidden(app)
+    wake_surface_needed(
+        app.active_modal.is_some(),
+        app.stage_suppress_wake_until.is_some(),
+        idle_hidden(app),
+    )
+}
+
+/// A dialog owns the pointer while it is open. The transparent wake surface
+/// must never sit under it, otherwise a click inside the dialog can be
+/// interpreted as the first click that reveals or hides stage chrome.
+fn wake_surface_needed(modal_open: bool, manually_hidden: bool, idle_hidden: bool) -> bool {
+    !modal_open && (manually_hidden || idle_hidden)
 }
 
 /// Pointer motion may keep *visible* chrome active, but must never reveal
@@ -60,6 +71,14 @@ pub(super) fn pointer_motion_may_refresh_activity(app: &MusicApp) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_suppresses_stage_wake_surface() {
+        assert!(!wake_surface_needed(true, false, true));
+        assert!(!wake_surface_needed(true, true, false));
+        assert!(wake_surface_needed(false, false, true));
+        assert!(wake_surface_needed(false, true, false));
+    }
 
     #[test]
     fn rapid_chrome_reverse_advances_shared_epoch() {

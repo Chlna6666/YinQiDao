@@ -111,9 +111,14 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
         .items_center()
         .justify_center()
         .p_6()
+        .on_mouse_move(|_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(
             gpui::MouseButton::Left,
-            cx.listener(|app, _, _, cx| app.close_modal(cx)),
+            cx.listener(|app, _, _, cx| {
+                cx.stop_propagation();
+                app.close_modal(cx);
+            }),
         )
         .child(
             div()
@@ -131,6 +136,8 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap_4()
+                .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
