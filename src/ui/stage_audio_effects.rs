@@ -12,10 +12,7 @@ use crate::{
     settings::{SpectrumAlignment, SpectrumStyle},
 };
 
-use super::{
-    player_stage::{stage_cover_bounds, stage_lyrics_bounds},
-    shell::MusicApp,
-};
+use super::{player_stage::stage_cover_bounds, shell::MusicApp};
 
 // The analyzer publishes a new frame every 30 ms. Repainting faster only
 // replays identical uniforms and makes the retained shell miss its frame
@@ -64,9 +61,6 @@ impl Render for StageAudioEffectsView {
         let height = f32::from(viewport.height).max(1.0);
         let mut chrome_motion = app.stage_chrome_motion;
         chrome_motion.advance(window.animation_time());
-        let lyrics = stage_lyrics_bounds(width, height, chrome_motion.value());
-        let lyrics_left = f32::from(lyrics.origin.x);
-        let lyrics_width = f32::from(lyrics.size.width).max(1.0);
         let cover = stage_cover_bounds(width, height, chrome_motion.value());
         let palette = app
             .snapshot
@@ -98,8 +92,8 @@ impl Render for StageAudioEffectsView {
             layer = layer.child(
                 div()
                     .absolute()
-                    .left(px(lyrics_left))
-                    .w(px(lyrics_width))
+                    .left_0()
+                    .right_0()
                     .bottom_0()
                     .h(px(settings.glow_height))
                     .child(shader_effect_canvas(
@@ -123,7 +117,7 @@ impl Render for StageAudioEffectsView {
             let band_count = settings.spectrum_bands.clamp(16, 64) as f32;
             let bar_width = settings.spectrum_bar_width.clamp(2.0, 64.0);
             let group_width = (band_count * (bar_width + BAND_GAP) - BAND_GAP)
-                .min(lyrics_width)
+                .min(width)
                 .max(1.0);
             let cell_width = group_width / band_count;
             let style = match settings.spectrum_style {
@@ -137,8 +131,8 @@ impl Render for StageAudioEffectsView {
             };
             let mut dock = div()
                 .absolute()
-                .left(px(lyrics_left))
-                .w(px(lyrics_width))
+                .left_0()
+                .right_0()
                 .bottom_0()
                 .h(px(settings.spectrum_height))
                 .overflow_hidden()

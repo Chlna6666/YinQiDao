@@ -398,31 +398,6 @@ pub(super) fn stage_cover_bounds(
     )
 }
 
-/// Horizontal bounds of the lyric column. Bottom audio layers live inside this
-/// column so a bright spectrum/curve never runs through the artwork, progress
-/// bar or volume controls on the left.
-pub(super) fn stage_lyrics_bounds(
-    viewport_width: f32,
-    viewport_height: f32,
-    visible_progress: f32,
-) -> gpui::Bounds<gpui::Pixels> {
-    let layout = StageLayoutMetrics::compute(viewport_width, viewport_height, visible_progress);
-    let left = if layout.horizontal {
-        layout.gutter + layout.artwork_column_width + layout.column_gap
-    } else {
-        layout.gutter
-    };
-    let width = if layout.horizontal {
-        layout.lyrics_column_width
-    } else {
-        (viewport_width - 2.0 * layout.gutter).max(1.0)
-    };
-    gpui::Bounds::new(
-        gpui::point(px(left), px(0.0)),
-        gpui::size(px(width), px(viewport_height)),
-    )
-}
-
 struct StagePlayerView {
     parent: WeakEntity<MusicApp>,
     fluid_background: Entity<AppleFluidView>,
