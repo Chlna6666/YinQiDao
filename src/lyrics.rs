@@ -1,6 +1,7 @@
 use std::{fs, path::Path, sync::Arc};
 
 use lofty::{prelude::TaggedFileExt, tag::ItemKey};
+use serde_json::Value;
 
 mod formats;
 
@@ -114,7 +115,9 @@ impl LyricsDocument {
         source: impl Into<String>,
     ) -> Self {
         let source = source.into();
-        let timed = match (synced.as_deref(), translation.as_deref()) {
+        let plain = plain.map(|text| sanitize_plain_text(&text));
+        let translation = translation.map(|text| sanitize_plain_text(&text));
+        let mut timed = match (synced.as_deref(), translation.as_deref()) {
             (Some(original), Some(translated)) => pair_translated_synced(original, translated),
             (Some(original), None)
                 if is_legacy_bilingual_source(&source)
@@ -125,8 +128,9 @@ impl LyricsDocument {
             (Some(original), None) => parse_synced_lyrics(original),
             (None, Some(translated)) => parse_synced_lyrics(translated),
             (None, None) => Vec::new(),
-        }
-        .into();
+        };
+        sanitize_timed_lines(&mut timed);
+        let timed = timed.into();
         Self {
             plain,
             synced,
@@ -177,6 +181,113 @@ pub fn decode_bytes_to_string(bytes: &[u8]) -> String {
     }
     let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
     cow.into_owned()
+}
+
+/// Some plugin sources return provider metadata (credits, artist links) as a
+/// JSON object embedded in a lyric line. Rendering it verbatim leaks URLs and
+/// provider internals into the stage. Keep only the readable `tx`/`text`
+/// fragments and discard the rest.
+fn sanitize_timed_lines(lines: &mut [LyricLine]) {
+    for line in lines {
+        if let Some(cleaned) = embedded_json_text(&line.text) {
+            line.text = cleaned;
+            // Metadata JSON cannot carry trustworthy per-word timings.
+            line.words = Arc::from(Vec::new());
+            line.pitch = Arc::from(Vec::new());
+        }
+        if let Some(translation) = line.translation.take() {
+            line.translation = Some(clean_lyric_text(&translation));
+        }
+        if !line.background.is_empty() {
+            let mut backgrounds = line.background.to_vec();
+            for background in &mut backgrounds {
+                if let Some(cleaned) = embedded_json_text(&background.text) {
+                    background.text = cleaned;
+                    background.words = Arc::from(Vec::new());
+                    background.pitch = Arc::from(Vec::new());
+                }
+                if let Some(translation) = background.translation.take() {
+                    background.translation = Some(clean_lyric_text(&translation));
+                }
+            }
+            line.background = Arc::from(backgrounds);
+        }
+    }
+}
+
+fn sanitize_plain_text(input: &str) -> String {
+    input
+        .lines()
+        .map(clean_lyric_text)
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        )
+}
+
+fn clean_lyric_text(text: &str) -> String {
+    if let Some(cleaned) = embedded_json_text(text) {
+        return cleaned;
+    }
+    // Plain fallback sources may keep the LRC timestamp prefix in front of an
+    // embedded metadata object. Drop the prefix when the payload is JSON so a
+    // provider credit cannot leak as a raw line.
+    if let Some(payload) = strip_lyric_prefix(text)
+        && let Some(cleaned) = embedded_json_text(payload)
+    {
+        return cleaned;
+    }
+    text.to_owned()
+}
+
+fn strip_lyric_prefix(text: &str) -> Option<&str> {
+    let mut index = 0;
+    while text.as_bytes().get(index) == Some(&b'[') {
+        let end = text[index..].find(']')?;
+        index += end + 1;
+    }
+    (index > 0).then(|| text[index..].trim_start())
+}
+
+/// Returns `Some(readable_text)` only when the whole trimmed line is JSON.
+fn embedded_json_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    let value = serde_json::from_str::<Value>(trimmed).ok()?;
+    Some(json_readable_text(&value).trim().to_owned())
+}
+
+fn json_readable_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Object(map) => {
+            for key in ["tx", "text", "t"] {
+                if let Some(text) = map.get(key).and_then(Value::as_str) {
+                    return text.to_owned();
+                }
+            }
+            for key in ["c", "content", "lyric"] {
+                if let Some(nested) = map.get(key) {
+                    let text = json_readable_text(nested);
+                    if !text.is_empty() {
+                        return text;
+                    }
+                }
+            }
+            String::new()
+        }
+        Value::Array(items) => {
+            let mut output = String::new();
+            for item in items {
+                output.push_str(&json_readable_text(item));
+            }
+            output
+        }
+        _ => String::new(),
+    }
 }
 
 pub fn read_local(path: &Path) -> Option<LyricsDocument> {
@@ -483,6 +594,30 @@ fn clean_inline_tags(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_json_metadata_becomes_readable_credit_text() {
+        let raw = r#"{"c":[{"tx":"作词: "},{"tx":"GO哥_Official","li":"http://p1.music.126.net/cover.jpg","or":"orpheus://nm/artist/home?id=1"}]}"#;
+        assert_eq!(clean_lyric_text(raw), "作词: GO哥_Official");
+        assert_eq!(clean_lyric_text("普通歌词"), "普通歌词");
+        assert_eq!(
+            clean_lyric_text(&format!("[00:00.00]{raw}")),
+            "作词: GO哥_Official"
+        );
+
+        let mut lines = vec![LyricLine {
+            text: raw.to_owned(),
+            words: Arc::from(vec![LyricWord {
+                timestamp_ms: 0,
+                duration_ms: None,
+                text: raw.to_owned(),
+            }]),
+            ..LyricLine::default()
+        }];
+        sanitize_timed_lines(&mut lines);
+        assert_eq!(lines[0].text, "作词: GO哥_Official");
+        assert!(lines[0].words.is_empty());
+    }
 
     #[test]
     fn lrc_parser_orders_multiple_timestamps() {
