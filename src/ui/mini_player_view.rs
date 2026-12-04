@@ -59,7 +59,6 @@ struct MiniPlayerRenderKey {
     can_previous: bool,
     liked: bool,
     engagement_like: Option<u64>,
-    engagement_comment: Option<u64>,
     can_toggle_liked: bool,
     slider_volume_bits: u32,
     icon_volume_bits: u32,
@@ -144,7 +143,6 @@ pub(super) fn view(
                     can_previous: false,
                     liked: false,
                     engagement_like: None,
-                    engagement_comment: None,
                     can_toggle_liked: false,
                     slider_volume_bits: 1.0_f32.to_bits(),
                     icon_volume_bits: 1.0_f32.to_bits(),
@@ -201,7 +199,6 @@ pub(super) fn view(
         liked: app.current_liked_state().unwrap_or(false),
         can_toggle_liked: app.can_toggle_current_liked(),
         engagement_like: engagement.like_count,
-        engagement_comment: engagement.comment_count,
         slider_volume_bits: slider_volume.to_bits(),
         icon_volume_bits: icon_volume.to_bits(),
     };
@@ -345,7 +342,6 @@ impl Render for MiniPlayerView {
         let selected_quality = self.selected_quality.clone();
         let liked = self.key.liked;
         let engagement_like = self.key.engagement_like.filter(|count| *count > 0);
-        let engagement_comment = self.key.engagement_comment.filter(|count| *count > 0);
         let liked_epoch = self.liked_epoch;
         let filled_heart = lucide_gpui::filled_icon(icon!(heart), 20.0, ACCENT_RED.into());
         let filled_heart = if liked && liked_epoch > 0 {
@@ -485,41 +481,14 @@ impl Render for MiniPlayerView {
                                         )
                                     }),
                             )
-                            .children(
-                                (engagement_like.is_some() || engagement_comment.is_some()).then(
-                                    || {
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .flex_none()
-                                            .children(engagement_like.map(|count| {
-                                                div()
-                                                    .text_size(px(10.0))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(TEXT_TERTIARY)
-                                                    .child(format_engagement_count(count))
-                                            }))
-                                            .children(engagement_comment.map(|count| {
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_0p5()
-                                                    .child(themed_icon(
-                                                        icon!(message_circle),
-                                                        13.0,
-                                                        TEXT_TERTIARY.into(),
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(10.0))
-                                                            .text_color(TEXT_TERTIARY)
-                                                            .child(format_engagement_count(count)),
-                                                    )
-                                            }))
-                                    },
-                                ),
-                            ),
+                            .children(engagement_like.map(|count| {
+                                div()
+                                    .flex_none()
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(TEXT_TERTIARY)
+                                    .child(format_engagement_count(count))
+                            })),
                     )
                     .child(
                         div().flex().flex_col().items_center().gap_1().child(
