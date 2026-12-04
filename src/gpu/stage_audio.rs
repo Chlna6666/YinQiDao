@@ -48,6 +48,7 @@ pub(crate) fn stage_audio_params(
     viewport: Bounds<Pixels>,
     color: [f32; 3],
     intensity: f32,
+    spectrum_layout: [f32; 3],
 ) -> ShaderParams16 {
     let width = f32::from(viewport.size.width).max(1.0);
     let height = f32::from(viewport.size.height).max(1.0);
@@ -62,6 +63,12 @@ pub(crate) fn stage_audio_params(
     let mut extra = [[0.0; 4]; SHADER_EXTRA_COLUMNS];
     extra[0] = [frame.low, frame.mid, frame.high, intensity.clamp(0.0, 1.5)];
     extra[1] = [center.x, center.y, size.width, size.height];
+    extra[8] = [
+        spectrum_layout[0].max(0.0),
+        spectrum_layout[1].max(1.0),
+        spectrum_layout[2],
+        0.0,
+    ];
     for column in 0..6 {
         let base = column * 4;
         extra[2 + column] = [
@@ -101,11 +108,13 @@ mod tests {
             Bounds::new(point(px(0.0), px(0.0)), size(px(1_000.0), px(500.0))),
             [0.96, 0.25, 0.36],
             0.8,
+            [16.0, 40.0, 0.0],
         );
         assert!((params.extra()[1][0] - 0.2).abs() < 0.001);
         assert!((params.extra()[1][1] - 0.3).abs() < 0.001);
         assert!((params.extra()[1][2] - 0.2).abs() < 0.001);
         assert_eq!(params.extra()[0][3], 0.8);
+        assert_eq!(params.extra()[8], [16.0, 40.0, 0.0, 0.0]);
         assert_eq!(params.extra()[2][0], 0.9);
         assert_eq!(params.extra()[7][3], 0.1);
         assert_eq!(params.extra()[1], [0.2, 0.3, 0.2, 0.4]);

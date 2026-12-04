@@ -6,7 +6,10 @@ use crate::{
     desktop_lyrics::LyricsColorTarget,
     model::{SourceLayoutOverride, SpatialMotionMode, TransitionMode, VirtualBedMode},
     preferences::SpatialControl,
-    settings::{DesktopLyricsAlignment, StageLyricAlignment, StageLyricMotion},
+    settings::{
+        DesktopLyricsAlignment, SpectrumAlignment, SpectrumStyle, StageLyricAlignment,
+        StageLyricMotion,
+    },
 };
 
 use super::{
@@ -928,6 +931,69 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
                 ),
         );
     }
+    let mut spectrum_style = div().flex().gap_2();
+    for (value, label) in [
+        (SpectrumStyle::Bars, "阶梯"),
+        (SpectrumStyle::Curve, "曲线"),
+    ] {
+        let active = config.spectrum_style == value;
+        spectrum_style = spectrum_style.child(
+            div()
+                .id(SharedString::from(format!("stage-spectrum-style-{value:?}")))
+                .px_3()
+                .py_1p5()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if active {
+                    ACCENT_RED.into()
+                } else {
+                    theme::bg_hover()
+                })
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if active { TEXT_WHITE } else { TEXT_PRIMARY })
+                .transition(press_transition())
+                .child(label)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.set_stage_spectrum_style(value, cx)),
+                ),
+        );
+    }
+    let mut spectrum_alignment = div().flex().gap_2();
+    for (value, label) in [
+        (SpectrumAlignment::Left, "左"),
+        (SpectrumAlignment::Center, "居中"),
+        (SpectrumAlignment::Right, "右"),
+    ] {
+        let active = config.spectrum_alignment == value;
+        spectrum_alignment = spectrum_alignment.child(
+            div()
+                .id(SharedString::from(format!(
+                    "stage-spectrum-align-{value:?}"
+                )))
+                .px_3()
+                .py_1p5()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if active {
+                    ACCENT_RED.into()
+                } else {
+                    theme::bg_hover()
+                })
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(if active { TEXT_WHITE } else { TEXT_PRIMARY })
+                .transition(press_transition())
+                .child(label)
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_stage_spectrum_alignment(value, cx)
+                    }),
+                ),
+        );
+    }
     let mut motion = div().flex().gap_2();
     for (value, label) in [
         (StageLyricMotion::Full, "完整"),
@@ -1018,6 +1084,33 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
                 cx.listener(|this, _, _, cx| this.adjust_stage_spectrum_height(-8.0, cx)),
                 cx.listener(|this, _, _, cx| this.adjust_stage_spectrum_height(8.0, cx)),
             ))
+            .child(step_row(
+                "频谱粗细",
+                "阶梯柱宽或曲线线宽，2–64 px",
+                format!("{:.0} px", config.spectrum_bar_width),
+                "stage-spectrum-width-dec",
+                "stage-spectrum-width-inc",
+                cx.listener(|this, _, _, cx| this.adjust_stage_spectrum_bar_width(-2.0, cx)),
+                cx.listener(|this, _, _, cx| this.adjust_stage_spectrum_bar_width(2.0, cx)),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(label_block("频谱样式", "阶梯柱状或平滑曲线"))
+                    .child(spectrum_style),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(label_block("频谱对齐", "整组频谱在舞台底部的水平位置"))
+                    .child(spectrum_alignment),
+            )
             .child(crate::ui::stage_settings_panel::audio_effect_color_row(app, cx))
             .child(toggle_row(
                 "封面呼吸",

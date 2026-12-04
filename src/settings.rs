@@ -38,6 +38,25 @@ pub enum StageLyricMotion {
     Simplified,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpectrumStyle {
+    /// Stepped bars, one per analysed band.
+    #[default]
+    Bars,
+    /// Smooth interpolated curve across the same bands.
+    Curve,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpectrumAlignment {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct StageLyricsSettings {
@@ -83,6 +102,15 @@ pub struct StageSettings {
     /// Height of the bottom spectrum layer in logical pixels.
     #[serde(default = "default_stage_spectrum_height")]
     pub spectrum_height: f32,
+    /// Bars or a smooth curve.
+    #[serde(default)]
+    pub spectrum_style: SpectrumStyle,
+    /// Horizontal placement of the spectrum group.
+    #[serde(default)]
+    pub spectrum_alignment: SpectrumAlignment,
+    /// Bar thickness / curve sample spacing in logical pixels.
+    #[serde(default = "default_stage_spectrum_bar_width")]
+    pub spectrum_bar_width: f32,
 }
 
 impl Default for StageSettings {
@@ -95,6 +123,9 @@ impl Default for StageSettings {
             effect_color: None,
             effect_intensity: default_stage_effect_intensity(),
             spectrum_height: default_stage_spectrum_height(),
+            spectrum_style: SpectrumStyle::Bars,
+            spectrum_alignment: SpectrumAlignment::Center,
+            spectrum_bar_width: default_stage_spectrum_bar_width(),
         }
     }
 }
@@ -105,6 +136,10 @@ fn default_stage_effect_intensity() -> f32 {
 
 fn default_stage_spectrum_height() -> f32 {
     104.0
+}
+
+fn default_stage_spectrum_bar_width() -> f32 {
+    16.0
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -562,6 +597,11 @@ fn normalize_visual_config(config: &mut AppConfig) {
     } else {
         config.stage.spectrum_height = config.stage.spectrum_height.clamp(48.0, 220.0);
     }
+    if !config.stage.spectrum_bar_width.is_finite() {
+        config.stage.spectrum_bar_width = default_stage_spectrum_bar_width();
+    } else {
+        config.stage.spectrum_bar_width = config.stage.spectrum_bar_width.clamp(2.0, 64.0);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -719,6 +759,9 @@ mod tests {
         config.stage.effect_color = Some([12, 140, 220]);
         config.stage.effect_intensity = 1.1;
         config.stage.spectrum_height = 150.0;
+        config.stage.spectrum_style = SpectrumStyle::Curve;
+        config.stage.spectrum_alignment = SpectrumAlignment::Right;
+        config.stage.spectrum_bar_width = 22.0;
         store.save(&config).expect("save");
 
         let restored = store.load().expect("load");
@@ -747,6 +790,9 @@ mod tests {
         assert_eq!(restored.stage.effect_color, Some([12, 140, 220]));
         assert!((restored.stage.effect_intensity - 1.1).abs() < f32::EPSILON);
         assert_eq!(restored.stage.spectrum_height, 150.0);
+        assert_eq!(restored.stage.spectrum_style, SpectrumStyle::Curve);
+        assert_eq!(restored.stage.spectrum_alignment, SpectrumAlignment::Right);
+        assert_eq!(restored.stage.spectrum_bar_width, 22.0);
         fs::remove_file(path).expect("cleanup");
     }
 

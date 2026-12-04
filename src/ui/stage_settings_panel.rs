@@ -4,7 +4,7 @@ use gpui::{
 };
 use lucide_gpui::icon;
 
-use crate::settings::{StageLyricAlignment, StageLyricMotion};
+use crate::settings::{SpectrumAlignment, SpectrumStyle, StageLyricAlignment, StageLyricMotion};
 
 use super::{
     components::{modal::GlobalModal, tooltip::tooltip},
@@ -67,6 +67,7 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
     let brightness = settings.background_brightness;
     let intensity = settings.effect_intensity;
     let spectrum_height = settings.spectrum_height;
+    let spectrum_bar_width = settings.spectrum_bar_width;
     let blur_radius = app.config.blur_radius;
     let dynamic_blur = app.config.dynamic_blur;
     let parent = cx.weak_entity();
@@ -209,6 +210,34 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                         let enabled = !app.config.stage.bottom_spectrum;
                         app.set_stage_bottom_spectrum(enabled, cx);
                     }),
+                ))
+                .child(choice_row(
+                    "频谱样式",
+                    parent.clone(),
+                    [
+                        ("阶梯", SpectrumStyle::Bars),
+                        ("曲线", SpectrumStyle::Curve),
+                    ],
+                    settings.spectrum_style,
+                    |app, value, cx| app.set_stage_spectrum_style(value, cx),
+                ))
+                .child(choice_row(
+                    "频谱对齐",
+                    parent.clone(),
+                    [
+                        ("左", SpectrumAlignment::Left),
+                        ("居中", SpectrumAlignment::Center),
+                        ("右", SpectrumAlignment::Right),
+                    ],
+                    settings.spectrum_alignment,
+                    |app, value, cx| app.set_stage_spectrum_alignment(value, cx),
+                ))
+                .child(value_row(
+                    "频谱粗细",
+                    format!("{spectrum_bar_width:.0} px"),
+                    parent.clone(),
+                    |app, cx| app.adjust_stage_spectrum_bar_width(-2.0, cx),
+                    |app, cx| app.adjust_stage_spectrum_bar_width(2.0, cx),
                 ))
                 .child(value_row(
                     "效果强度",
@@ -457,10 +486,10 @@ fn step_button(
         .into_any_element()
 }
 
-fn choice_row<T: Copy + PartialEq + 'static>(
+fn choice_row<T: Copy + PartialEq + 'static, const N: usize>(
     label: &'static str,
     parent: WeakEntity<MusicApp>,
-    choices: [(&'static str, T); 2],
+    choices: [(&'static str, T); N],
     selected: T,
     select: impl Fn(&mut MusicApp, T, &mut Context<MusicApp>) + Clone + 'static,
 ) -> AnyElement {

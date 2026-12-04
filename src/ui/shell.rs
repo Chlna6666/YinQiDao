@@ -2429,6 +2429,30 @@ impl MusicApp {
         self.update_stage_settings(cx);
     }
 
+    pub(crate) fn set_stage_spectrum_style(
+        &mut self,
+        style: crate::settings::SpectrumStyle,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.stage.spectrum_style = style;
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn set_stage_spectrum_alignment(
+        &mut self,
+        alignment: crate::settings::SpectrumAlignment,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.stage.spectrum_alignment = alignment;
+        self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn adjust_stage_spectrum_bar_width(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.config.stage.spectrum_bar_width =
+            (self.config.stage.spectrum_bar_width + delta).clamp(2.0, 64.0);
+        self.update_stage_settings(cx);
+    }
+
     pub(crate) fn adjust_stage_brightness(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.config.stage.background_brightness =
             (self.config.stage.background_brightness + delta).clamp(0.4, 1.0);

@@ -3,7 +3,7 @@ struct EffectUniforms {
     bounds: vec4<f32>,
     viewport_time: vec4<f32>,
     // [low, mid, high, reserved], cover rect (center xy, size zw), spectrum.
-    audio: array<vec4<f32>, 8>,
+    audio: array<vec4<f32>, 9>,
 };
 @group(0) @binding(0) var<uniform> effect: EffectUniforms;
 

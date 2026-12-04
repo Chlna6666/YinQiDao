@@ -9,6 +9,7 @@ use crate::{
         stage_effect_color,
     },
     model::PlaybackState,
+    settings::{SpectrumAlignment, SpectrumStyle},
 };
 
 use super::{player_stage::stage_cover_bounds, shell::MusicApp};
@@ -68,27 +69,59 @@ impl Render for StageAudioEffectsView {
             layer = layer.child(shader_effect_canvas(
                 ShaderKind::StageBreath,
                 self.breath_effect_id,
-                stage_audio_params(frame, cover, viewport_bounds, color, intensity),
+                stage_audio_params(
+                    frame,
+                    cover,
+                    viewport_bounds,
+                    color,
+                    intensity,
+                    [0.0, 1.0, 0.0],
+                ),
                 None,
                 true,
             ));
         }
         if settings.bottom_spectrum {
-            layer = layer.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(settings.spectrum_height))
-                    .child(shader_effect_canvas(
-                        ShaderKind::StageSpectrum,
-                        self.spectrum_effect_id,
-                        stage_audio_params(frame, cover, viewport_bounds, color, intensity),
-                        None,
-                        true,
-                    )),
-            );
+            const BANDS: f32 = 24.0;
+            const BAND_GAP: f32 = 6.0;
+            let bar_width = settings.spectrum_bar_width.clamp(2.0, 64.0);
+            let group_width = (BANDS * (bar_width + BAND_GAP) - BAND_GAP)
+                .min(width)
+                .max(1.0);
+            let cell_width = group_width / BANDS;
+            let style = match settings.spectrum_style {
+                SpectrumStyle::Bars => 0.0,
+                SpectrumStyle::Curve => 1.0,
+            };
+            let mut dock = div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(settings.spectrum_height))
+                .overflow_hidden()
+                .flex();
+            dock = match settings.spectrum_alignment {
+                SpectrumAlignment::Left => dock.justify_start(),
+                SpectrumAlignment::Center => dock.justify_center(),
+                SpectrumAlignment::Right => dock.justify_end(),
+            };
+            layer = layer.child(dock.child(div().w(px(group_width)).h_full().child(
+                shader_effect_canvas(
+                    ShaderKind::StageSpectrum,
+                    self.spectrum_effect_id,
+                    stage_audio_params(
+                        frame,
+                        cover,
+                        viewport_bounds,
+                        color,
+                        intensity,
+                        [bar_width, cell_width, style],
+                    ),
+                    None,
+                    true,
+                ),
+            )));
         }
         layer.into_any_element()
     }
