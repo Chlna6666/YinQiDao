@@ -1405,6 +1405,18 @@ impl Render for StageLyricsView {
     }
 }
 
+/// A hover seek chip belongs to a real, currently visible lyric line. Empty
+/// instrumental rows and rows faded out at the viewport edge must not leave a
+/// floating timestamp over blank stage space.
+fn hover_time_label_visible(
+    interactive: bool,
+    hovered: bool,
+    natural_alpha: f32,
+    text: &str,
+) -> bool {
+    interactive && hovered && natural_alpha > 0.16 && !text.trim().is_empty()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_lyric_row(
     line: &StageLyricLine,
@@ -1464,6 +1476,7 @@ fn render_lyric_row(
         .map(|previous| lyric_focus_scale(index, previous, reading_mode))
         .unwrap_or(target_scale);
 
+    let natural_alpha = target_alpha;
     let target_alpha = if hovered { 1.0 } else { target_alpha };
     let previous_alpha = if hovered {
         1.0
@@ -1601,7 +1614,13 @@ fn render_lyric_row(
             .flex()
             .items_center()
             .justify_center()
-            .opacity(if interactive && hovered { 1.0 } else { 0.0 })
+            .opacity(
+                if hover_time_label_visible(interactive, hovered, natural_alpha, &line.text) {
+                    1.0
+                } else {
+                    0.0
+                },
+            )
             .transition(hover_transition())
             .bg(dark::scrim(0.28))
             .text_xs()
@@ -3245,6 +3264,15 @@ mod tests {
 
         assert!(!should_emphasize_sustained_word(&short));
         assert!(should_emphasize_sustained_word(&long));
+    }
+
+    #[test]
+    fn hover_time_chip_requires_a_visible_non_empty_line() {
+        assert!(hover_time_label_visible(true, true, 1.0, "歌词"));
+        assert!(!hover_time_label_visible(true, true, 1.0, "   "));
+        assert!(!hover_time_label_visible(true, true, 0.0, "歌词"));
+        assert!(!hover_time_label_visible(true, false, 1.0, "歌词"));
+        assert!(!hover_time_label_visible(false, true, 1.0, "歌词"));
     }
 
     #[test]
