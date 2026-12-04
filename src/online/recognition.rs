@@ -175,18 +175,12 @@ impl OnlineServices {
             None
         };
 
-        if fetch_lyrics {
-            if lyrics
-                .as_ref()
-                .is_none_or(|lyrics| !lyrics_have_word_timing(lyrics))
-                && let Some(word_timed) = self
-                    .fetch_word_timed_lyrics_for_track(&identity_track)
-                    .await
+        if fetch_lyrics && lyrics.is_none() {
+            if let Some(word_timed) = self
+                .fetch_word_timed_lyrics_for_track(&identity_track)
+                .await
             {
-                lyrics = Some(match lyrics {
-                    Some(primary) => prefer_richer_lyrics(primary, word_timed),
-                    None => word_timed,
-                });
+                lyrics = Some(word_timed);
             }
             if lyrics
                 .as_ref()

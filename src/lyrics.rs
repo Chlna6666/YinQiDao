@@ -152,6 +152,13 @@ impl LyricsDocument {
         &self.timed
     }
 
+    /// True when the document was produced by a plugin provider. Those lyrics
+    /// are authoritative for that platform and must not be cross-upgraded with
+    /// another platform's line segmentation or word timing.
+    pub fn is_plugin_sourced(&self) -> bool {
+        self.source.trim_start().starts_with("插件")
+    }
+
     pub fn has_translation(&self) -> bool {
         self.timed.iter().any(|line| {
             line.translation
@@ -594,6 +601,19 @@ fn clean_inline_tags(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_sourced_lyrics_are_marked_authoritative() {
+        let plugin = LyricsDocument::from_sources(
+            None,
+            None,
+            None,
+            "插件 netease · yinqidao-plugin-netease",
+        );
+        assert!(plugin.is_plugin_sourced());
+        let local = LyricsDocument::from_sources(None, None, None, "本地 LRC");
+        assert!(!local.is_plugin_sourced());
+    }
 
     #[test]
     fn embedded_json_metadata_becomes_readable_credit_text() {

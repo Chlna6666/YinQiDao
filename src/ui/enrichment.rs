@@ -73,8 +73,16 @@ impl MusicApp {
             // Older caches considered a successful online lookup final even when the selected
             // provider only supplied monolingual lyrics. Upgrade those entries once through the
             // translation-only provider path instead of refetching metadata and cover artwork.
+            // Plugin-authored lyrics stay on the plugin that owns the track. Mixing in a
+            // different platform's translation or word timing makes line boundaries and
+            // onsets drift even when both documents nominally describe the same song.
+            let plugin_lyrics = stored
+                .lyrics
+                .as_ref()
+                .is_some_and(LyricsDocument::is_plugin_sourced);
             let needs_translation_upgrade = stored.checked_online
                 && lyrics_enabled
+                && !plugin_lyrics
                 && stored
                     .lyrics
                     .as_ref()
@@ -85,6 +93,7 @@ impl MusicApp {
             // track/session when no authored word-timed source exists.
             let needs_word_timing_upgrade = stored.checked_online
                 && lyrics_enabled
+                && !plugin_lyrics
                 && stored.lyrics.as_ref().is_some_and(|lyrics| {
                     !lyrics.timed_lines().is_empty()
                         && !lyrics

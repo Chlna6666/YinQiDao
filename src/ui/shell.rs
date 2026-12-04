@@ -153,8 +153,10 @@ async fn load_online_lyrics_cached_or_remote(
     let Some(document) = result.value else {
         return Ok(None);
     };
-    let Some(document) =
-        crate::plugin::frontend::plugin_lyrics_to_player(document, &route.provider_id)?
+    let Some(document) = crate::plugin::frontend::plugin_lyrics_to_player(
+        document,
+        &format!("插件 {}", route.provider_id),
+    )?
     else {
         return Ok(None);
     };

@@ -386,19 +386,15 @@ impl OnlineServices {
             None
         };
 
-        if fetch_lyrics {
-            if lyrics
-                .as_ref()
-                .is_none_or(|lyrics| !lyrics_have_word_timing(lyrics))
-                && let Some(word_timed) = self
-                    .fetch_word_timed_lyrics_fallback(&identity_track, None)
-                    .await
-            {
-                lyrics = Some(match lyrics {
-                    Some(primary) => prefer_richer_lyrics(primary, word_timed),
-                    None => word_timed,
-                });
-            }
+        if fetch_lyrics && lyrics.is_none() {
+            // Once a plugin has produced lyrics for its own source, that document is
+            // authoritative. Do not replace line-level plugin lyrics with a word-timed
+            // result from another platform: the two services segment and time lines
+            // differently, which is exactly what makes the stage drift. Anonymous
+            // fallbacks are only used when the owning plugin returned nothing.
+            lyrics = self
+                .fetch_word_timed_lyrics_fallback(&identity_track, None)
+                .await;
             if lyrics
                 .as_ref()
                 .is_none_or(|lyrics| !lyrics.has_translation())
