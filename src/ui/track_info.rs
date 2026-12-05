@@ -41,60 +41,60 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
             format!("插件 · {provider} ({})", route.plugin_id)
         }
         (Some(track), None) if track.path.to_string_lossy().starts_with("remote://") => {
-            "插件 · 在线播放".to_owned()
+            crate::i18n::text("ui-plugin-online-stream-78f54b","插件 · 在线播放").to_owned()
         }
-        (Some(_), None) => "本地文件".to_owned(),
+        (Some(_), None) => crate::i18n::text("ui-local-file-57e88a","本地文件").to_owned(),
         (None, _) => String::new(),
     };
 
     let rows = vec![
-        ("来源", source),
+        (crate::i18n::text("ui-source-a488e9","来源"), source),
         (
-            "URL / 路径",
+            crate::i18n::text("ui-url-path-499c63", "URL / 路径"),
             track
                 .map(|track| track_location(track, online))
                 .unwrap_or_default(),
         ),
         (
-            "文件名",
+            crate::i18n::text("ui-filename-a6e48a","文件名"),
             track
                 .map(|track| file_name(track, online.is_some()))
                 .unwrap_or_default(),
         ),
         (
-            "歌曲名",
+            crate::i18n::text("ui-track-title-7ec515","歌曲名"),
             track.map(|track| track.title.clone()).unwrap_or_default(),
         ),
         (
-            "艺术家",
+            crate::i18n::text("ui-artist-810452","艺术家"),
             track.map(|track| track.artist.clone()).unwrap_or_default(),
         ),
         (
-            "专辑",
+            crate::i18n::text("ui-album-9e0707","专辑"),
             track.map(|track| track.album.clone()).unwrap_or_default(),
         ),
         (
-            "流派",
+            crate::i18n::text("ui-genre-05803f","流派"),
             track
                 .and_then(|track| track.genre.clone())
                 .unwrap_or_default(),
         ),
-        ("实际音质", track.map(actual_quality).unwrap_or_default()),
+        (crate::i18n::text("ui-actual-quality-2d071e","实际音质"), track.map(actual_quality).unwrap_or_default()),
         (
-            "音频长度",
+            crate::i18n::text("ui-track-duration-37c38b","音频长度"),
             track
                 .map(|track| format_duration(track.duration_ms))
                 .unwrap_or_default(),
         ),
         (
-            "日期",
+            crate::i18n::text("ui-date-70d0c1","日期"),
             track
                 .map(|track| track_date(track, online.is_some()))
                 .unwrap_or_default(),
         ),
-        ("文件大小", track.map(file_size).unwrap_or_default()),
+        (crate::i18n::text("ui-file-size-b9bf69","文件大小"), track.map(file_size).unwrap_or_default()),
         (
-            "曲目 ID",
+            crate::i18n::text("ui-track-id-a2b8cf","曲目 ID"),
             track.map(|track| track.id.to_string()).unwrap_or_default(),
         ),
     ];
@@ -157,13 +157,13 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
                                         .text_lg()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(dialog.text_primary)
-                                        .child("音频详细信息"),
+                                        .child(crate::i18n::text("ui-audio-details-739afc", "音频详细信息")),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(dialog.text_tertiary)
-                                        .child("当前实际播放流与来源元数据；缺失项留空"),
+                                        .child(crate::i18n::text("ui-current-playback-stream-and-source-metadata-50a049", "当前实际播放流与来源元数据；缺失项留空")),
                                 ),
                         )
                         .child(
@@ -207,7 +207,7 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
                     div()
                         .text_xs()
                         .text_color(dialog.text_quaternary)
-                        .child("实际音质以当前解码文件的编码、采样率、声道与文件大小估算结果为准"),
+                        .child(crate::i18n::text("ui-quality-is-estimated-from-codec-sample-rate-b4eb3e", "实际音质以当前解码文件的编码、采样率、声道与文件大小估算结果为准")),
                 ),
         )
         .into_any_element()

@@ -204,7 +204,7 @@ fn begin_options_refresh(generation: u64) -> Option<u64> {
     state.generation = generation;
     state.options_loading = true;
     state.options_request_id = state.options_request_id.wrapping_add(1);
-    state.status = "正在读取可认证的音乐 Provider…".into();
+    state.status = crate::i18n::text("ui-loading-music-providers-that-support-sign-in-289d0e", "正在读取可认证的音乐 Provider…").into();
     Some(state.options_request_id)
 }
 
@@ -334,7 +334,7 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
         .id("service-auth-scroll")
         .size_full()
         .overflow_y_scroll()
-        .bg(theme::BG_CANVAS)
+        .bg(theme::bg_canvas())
         .px_8()
         .py_6()
         .child(
@@ -359,20 +359,20 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
                                     div()
                                         .text_2xl()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(theme::TEXT_PRIMARY)
-                                        .child("账号认证"),
+                                        .text_color(theme::text_primary())
+                                        .child(crate::i18n::text("ui-account-sign-in-edd855", "账号认证")),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(theme::TEXT_SECONDARY)
-                                        .child("认证 UI 由 Host 统一渲染；插件只返回 challenge，Cookie/token 不写入普通配置。"),
+                                        .text_color(theme::text_secondary())
+                                        .child(crate::i18n::text("ui-the-host-renders-sign-in-plugins-provide-cha-5e7ebc", "认证 UI 由 Host 统一渲染；插件只返回 challenge，Cookie/token 不写入普通配置。")),
                                 ),
                         )
                         .child_if(snapshot.active_flow.is_none(), || {
                             action_button(
                                 SharedString::new_static("plugin-auth-refresh"),
-                                if snapshot.options_loading { "刷新中…" } else { "刷新 Provider" },
+                                if snapshot.options_loading { crate::i18n::text("ui-refreshing-7f3c83", "刷新中…") } else { crate::i18n::text("ui-refresh-providers-1317dd", "刷新 Provider") },
                                 snapshot.options_loading,
                                 cx.listener(|_, _, _, cx| refresh_options(cx)),
                             )
@@ -381,16 +381,16 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(if snapshot.status.contains("失败")
-                            || snapshot.status.contains("失效")
-                            || snapshot.status.contains("拒绝")
+                        .text_color(if snapshot.status.contains(crate::i18n::text("ui-failed-28384d","失败"))
+                            || snapshot.status.contains(crate::i18n::text("ui-expired-1559a0","失效"))
+                            || snapshot.status.contains(crate::i18n::text("ui-denied-136de7","拒绝"))
                         {
                             theme::ACCENT_RED
                         } else {
-                            theme::TEXT_TERTIARY
+                            theme::text_tertiary()
                         })
                         .child(if snapshot.status.is_empty() {
-                            "选择 Provider 登录方式后，Host 会创建带代际票据的认证 flow。".to_string()
+                            crate::i18n::text("ui-choose-a-provider-sign-in-method-to-start-1c91b2", "选择 Provider 登录方式后，Host 会创建带代际票据的认证 flow。").to_string()
                         } else {
                             snapshot.status
                         }),
@@ -400,11 +400,11 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
                     div()
                         .p_4()
                         .rounded_xl()
-                        .bg(theme::BG_CARD)
+                        .bg(theme::bg_card())
                         .border_1()
-                        .border_color(theme::BORDER_CARD)
+                        .border_color(theme::border_card())
                         .text_xs()
-                        .text_color(theme::TEXT_TERTIARY)
+                        .text_color(theme::text_tertiary())
                         .child("表单字段一律按敏感输入处理。输入字段按 Enter 后由 Host 暂存为可清零字节缓冲；字段齐备即提交，提交参数不会进入 config.toml。二维码 challenge 当前展示并可复制 payload；原生二维码栅格渲染器后续单独接入。"),
                 ),
         )
@@ -442,8 +442,8 @@ pub(crate) fn render_modal_content(cx: &mut Context<MusicApp>) -> gpui::AnyEleme
             .child(
                 div()
                     .text_sm()
-                    .text_color(theme::TEXT_SECONDARY)
-                    .child("正在创建认证 challenge…"),
+                    .text_color(theme::text_secondary())
+                    .child(crate::i18n::text("ui-starting-sign-in-c8ed77", "正在创建认证 challenge…")),
             )
             .into_any_element()
     } else {
@@ -460,17 +460,17 @@ pub(crate) fn render_modal_content(cx: &mut Context<MusicApp>) -> gpui::AnyEleme
             div()
                 .text_xs()
                 .text_color(
-                    if snapshot.status.contains("失败")
-                        || snapshot.status.contains("失效")
-                        || snapshot.status.contains("拒绝")
+                    if snapshot.status.contains(crate::i18n::text("ui-failed-28384d","失败"))
+                        || snapshot.status.contains(crate::i18n::text("ui-expired-1559a0","失效"))
+                        || snapshot.status.contains(crate::i18n::text("ui-denied-136de7","拒绝"))
                     {
                         theme::ACCENT_RED
                     } else {
-                        theme::TEXT_TERTIARY
+                        theme::text_tertiary()
                     },
                 )
                 .child(if snapshot.status.is_empty() {
-                    "请使用对应的认证方式完成登录".to_string()
+                    crate::i18n::text("ui-complete-sign-in-using-the-selected-method-31ec49", "请使用对应的认证方式完成登录").to_string()
                 } else {
                     snapshot.status
                 })
@@ -493,9 +493,9 @@ fn authenticated_user_card(
     div()
         .p_6()
         .rounded_xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::BORDER_CARD)
+        .border_color(theme::border_card())
         .flex()
         .flex_col()
         .items_center()
@@ -505,7 +505,7 @@ fn authenticated_user_card(
                 .relative()
                 .size(px(80.0))
                 .rounded_full()
-                .bg(theme::BG_CANVAS)
+                .bg(theme::bg_canvas())
                 .border_2()
                 .border_color(theme::success_tint(0.6))
                 .flex()
@@ -527,7 +527,7 @@ fn authenticated_user_card(
                         .rounded_full()
                         .bg(theme::SUCCESS_GREEN)
                         .border_2()
-                        .border_color(theme::BG_CARD)
+                        .border_color(theme::bg_card())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -548,13 +548,13 @@ fn authenticated_user_card(
                     div()
                         .text_lg()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::TEXT_PRIMARY)
+                        .text_color(theme::text_primary())
                         .child(display_name),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::TEXT_TERTIARY)
+                        .text_color(theme::text_tertiary())
                         .child(format!("用户 ID: {account_id}")),
                 ),
         )
@@ -574,7 +574,7 @@ fn authenticated_user_card(
         .child(
             div()
                 .text_xs()
-                .text_color(theme::TEXT_SECONDARY)
+                .text_color(theme::text_secondary())
                 .text_center()
                 .child("账号已加入 Host 音乐服务路由，可设为当前主账号或作为多账号之一随时切换。"),
         )
@@ -599,7 +599,7 @@ fn authenticated_user_card(
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::ACCENT_RED_HOVER))
                         .active(|s| s.scale(theme::PRESS_SUBTLE))
-                        .child("设为当前生效账号")
+                        .child(crate::i18n::text("ui-set-as-active-account-1cc595", "设为当前生效账号"))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(move |app, _, _, cx| {
@@ -622,15 +622,15 @@ fn authenticated_user_card(
                         .py_2()
                         .rounded_lg()
                         .border_1()
-                        .border_color(theme::BORDER_CARD)
-                        .bg(theme::BG_CANVAS)
+                        .border_color(theme::border_card())
+                        .bg(theme::bg_canvas())
                         .text_sm()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::TEXT_PRIMARY)
+                        .text_color(theme::text_primary())
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::bg_hover()))
                         .active(|s| s.scale(theme::PRESS_SUBTLE))
-                        .child("完成")
+                        .child(crate::i18n::text("ui-done-c0b3fb", "完成"))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|app, _, _, cx| {
@@ -660,9 +660,9 @@ fn provider_list(
         return div()
             .p_5()
             .rounded_xl()
-            .bg(theme::BG_CARD)
+            .bg(theme::bg_card())
             .border_1()
-            .border_color(theme::BORDER_CARD)
+            .border_color(theme::border_card())
             .flex()
             .flex_col()
             .gap_2()
@@ -670,14 +670,14 @@ fn provider_list(
                 div()
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::TEXT_PRIMARY)
+                    .text_color(theme::text_primary())
                     .child(if loading {
-                        "正在读取认证 Provider…"
+                        crate::i18n::text("ui-loading-sign-in-providers-ec9077","正在读取认证 Provider…")
                     } else {
-                        "当前没有可认证的 Provider"
+                        crate::i18n::text("ui-no-providers-available-for-sign-in-3b23e4","当前没有可认证的 Provider")
                     }),
             )
-            .child(div().text_xs().text_color(theme::TEXT_TERTIARY).child(
+            .child(div().text_xs().text_color(theme::text_tertiary()).child(
                 "Provider 必须已启用，并声明 authentication capability 与至少一种 auth method。",
             ))
             .into_any_element();
@@ -695,7 +695,7 @@ fn provider_list(
                     option.plugin_id, option.provider_id, method
                 )),
                 if option.plugin_id == "io.yinqidao.qqmusic" && method == AuthMethod::QrCode {
-                    "QQ 扫码登录"
+                    crate::i18n::text("ui-sign-in-with-qq-qr-code-18b086","QQ 扫码登录")
                 } else {
                     auth_method_label(method)
                 },
@@ -710,9 +710,9 @@ fn provider_list(
             div()
                 .p_4()
                 .rounded_xl()
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .border_1()
-                .border_color(theme::BORDER_CARD)
+                .border_color(theme::border_card())
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -732,20 +732,20 @@ fn provider_list(
                                     div()
                                         .text_sm()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::TEXT_PRIMARY)
-                                        .child(option.provider_name),
+                                        .text_color(theme::text_primary())
+                                        .child(crate::plugin::management::localized_provider_name(&option.plugin_id, &option.provider_id, &option.provider_name)),
                                 )
-                                .child(div().text_xs().text_color(theme::TEXT_TERTIARY).child(
+                                .child(div().text_xs().text_color(theme::text_tertiary()).child(
                                     format!(
                                         "{} · {}/{}",
-                                        option.service_name, option.plugin_id, option.provider_id
+                                        crate::plugin::management::localized_plugin_name(&option.plugin_id, &option.service_name), option.plugin_id, option.provider_id
                                     ),
                                 )),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_TERTIARY)
+                                .text_color(theme::text_tertiary())
                                 .child(format!("{} 种认证方式", option.methods.len())),
                         ),
                 )
@@ -780,7 +780,7 @@ fn begin_auth(
     cx.notify();
 
     let Some(frontend) = frontend::global() else {
-        finish_operation_error(request_id, "插件 Provider frontend 尚未初始化", cx);
+        finish_operation_error(request_id, crate::i18n::text("ui-plugin-provider-frontend-is-not-initialized-563282","插件 Provider frontend 尚未初始化"), cx);
         return;
     };
     let task = Tokio::spawn_result(cx, async move {
@@ -910,15 +910,15 @@ fn complete_begin(
                 None
             };
             state.status = match flow.challenge.kind {
-                AuthChallengeKind::Form => "认证表单已就绪；逐项输入并按 Enter 确认。".into(),
+                AuthChallengeKind::Form => crate::i18n::text("ui-enter-each-sign-in-field-and-press-enter-to-b64fd4", "认证表单已就绪；逐项输入并按 Enter 确认。").into(),
                 AuthChallengeKind::QrCode => {
                     if flow.plugin_id == "io.yinqidao.qqmusic" {
-                        "二维码已就绪，请使用手机 QQ 扫码并在手机上确认。".into()
+                        crate::i18n::text("ui-scan-with-qq-and-confirm-on-your-phone-059e7d", "二维码已就绪，请使用手机 QQ 扫码并在手机上确认。").into()
                     } else {
-                        "二维码已就绪，请使用对应的音乐 App 扫码登录。".into()
+                        crate::i18n::text("ui-scan-the-qr-code-with-the-music-service-app-4244f0", "二维码已就绪，请使用对应的音乐 App 扫码登录。").into()
                     }
                 }
-                _ => "认证 challenge 已就绪；完成外部操作后点击“检查状态”。".into(),
+                _ => crate::i18n::text("ui-complete-sign-in-externally-then-select-chec-578b81", "认证 challenge 已就绪；完成外部操作后点击“检查状态”。").into(),
             };
             state.active_flow = Some(flow);
         }
@@ -969,7 +969,7 @@ fn challenge_card(
                                 .bg(gpui::white())
                                 .rounded_xl()
                                 .border_1()
-                                .border_color(theme::BORDER_CARD)
+                                .border_color(theme::border_card())
                                 .shadow_sm()
                                 .child(
                                     img(EncodedImageBytes::new(ImageFormat::Png, png))
@@ -978,21 +978,21 @@ fn challenge_card(
                                         .rounded_md(),
                                 ),
                         )
-                        .child(div().text_xs().text_color(theme::TEXT_SECONDARY).child(
+                        .child(div().text_xs().text_color(theme::text_secondary()).child(
                             if flow.plugin_id == "io.yinqidao.qqmusic" {
-                                "请使用手机 QQ 扫码确认（支持自动轮询检测）"
+                                crate::i18n::text("ui-scan-and-confirm-in-qq-status-updates-automa-1ecda7", "请使用手机 QQ 扫码确认（支持自动轮询检测）")
                             } else {
-                                "请使用对应的音乐 App 扫码（支持自动轮询检测）"
+                                crate::i18n::text("ui-scan-with-the-music-service-app-status-updat-cdaf0d", "请使用对应的音乐 App 扫码（支持自动轮询检测）")
                             },
                         )),
                 );
             } else {
-                content = content.child(info_block("二维码 payload", payload));
+                content = content.child(info_block(crate::i18n::text("ui-qr-code-payload-11de43", "二维码 payload"), payload));
             }
 
             content = content.child(action_button(
                 SharedString::from(format!("plugin-auth-copy-qr-{flow_id}")),
-                "复制二维码载荷",
+                crate::i18n::text("ui-copy-qr-code-payload-e0ad94","复制二维码载荷"),
                 false,
                 move |_, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(payload_for_copy.clone()));
@@ -1003,10 +1003,10 @@ fn challenge_card(
             let url = flow.challenge.verification_uri.clone().unwrap_or_default();
             let url_for_open = url.clone();
             content = content
-                .child(info_block("浏览器登录地址", url))
+                .child(info_block(crate::i18n::text("ui-browser-sign-in-url-74d7dc", "浏览器登录地址"), url))
                 .child(action_button(
                     SharedString::from(format!("plugin-auth-open-browser-{flow_id}")),
-                    "打开登录页面",
+                    crate::i18n::text("ui-open-sign-in-page-1da8e8","打开登录页面"),
                     false,
                     move |_, _, cx| cx.open_url(&url_for_open),
                 ));
@@ -1017,8 +1017,8 @@ fn challenge_card(
             let url_for_open = url.clone();
             let code_for_copy = code.clone();
             content = content
-                .child(info_block("设备登录地址", url))
-                .child(info_block("设备码", code))
+                .child(info_block(crate::i18n::text("ui-device-sign-in-url-64e38a", "设备登录地址"), url))
+                .child(info_block(crate::i18n::text("ui-device-code-78ebef", "设备码"), code))
                 .child(
                     div()
                         .flex()
@@ -1026,13 +1026,13 @@ fn challenge_card(
                         .gap_2()
                         .child(action_button(
                             SharedString::from(format!("plugin-auth-open-device-{flow_id}")),
-                            "打开设备登录页",
+                            crate::i18n::text("ui-open-device-sign-in-page-cf66a4","打开设备登录页"),
                             false,
                             move |_, _, cx| cx.open_url(&url_for_open),
                         ))
                         .child(action_button(
                             SharedString::from(format!("plugin-auth-copy-device-{flow_id}")),
-                            "复制设备码",
+                            crate::i18n::text("ui-copy-device-code-96d325","复制设备码"),
                             false,
                             move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1048,9 +1048,9 @@ fn challenge_card(
                     div()
                         .p_3()
                         .rounded_lg()
-                        .bg(theme::BG_CANVAS)
+                        .bg(theme::bg_canvas())
                         .text_sm()
-                        .text_color(theme::TEXT_SECONDARY)
+                        .text_color(theme::text_secondary())
                         .child("表单已提交。若 Provider 仍返回 Pending，请使用“检查状态”；敏感字段已从 Host 暂存缓冲移除。"),
                 );
             } else {
@@ -1065,7 +1065,7 @@ fn challenge_card(
     let poll_button = can_poll.then(|| {
         action_button(
             SharedString::from(format!("plugin-auth-poll-{flow_id}")),
-            if busy { "检查中…" } else { "检查状态" },
+            if busy { crate::i18n::text("ui-checking-fb11aa", "检查中…") } else { crate::i18n::text("ui-check-status-90b0a9", "检查状态") },
             busy,
             cx.listener(move |_, _, _, cx| poll_auth(flow_id, cx)),
         )
@@ -1074,9 +1074,9 @@ fn challenge_card(
     div()
         .p_5()
         .rounded_xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::BORDER_CARD)
+        .border_color(theme::border_card())
         .flex()
         .flex_col()
         .gap_4()
@@ -1096,20 +1096,20 @@ fn challenge_card(
                             div()
                                 .text_base()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::TEXT_PRIMARY)
+                                .text_color(theme::text_primary())
                                 .child(format!("{} · {}", flow.plugin_id, flow.provider_id)),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_TERTIARY)
+                                .text_color(theme::text_tertiary())
                                 .child(format!("认证方式：{}", auth_method_label(flow.method))),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::TEXT_TERTIARY)
+                        .text_color(theme::text_tertiary())
                         .child(format!("Flow #{}", flow.flow_id)),
                 ),
         )
@@ -1122,7 +1122,7 @@ fn challenge_card(
                 .children(poll_button)
                 .child(action_button(
                     SharedString::from(format!("plugin-auth-cancel-{flow_id}")),
-                    "取消认证",
+                    crate::i18n::text("ui-cancel-sign-in-6f8046","取消认证"),
                     false,
                     cx.listener(move |this, _, _, cx| cancel_auth(this, flow_id, cx)),
                 )),
@@ -1148,15 +1148,15 @@ fn form_field_row(
             .child(
                 div()
                     .text_xs()
-                    .text_color(theme::TEXT_SECONDARY)
+                    .text_color(theme::text_secondary())
                     .child(field.value),
             )
             .child(input)
             .child(
                 div()
                     .text_xs()
-                    .text_color(theme::TEXT_TERTIARY)
-                    .child("敏感输入 · 按 Enter 确认此字段"),
+                    .text_color(theme::text_tertiary())
+                    .child(crate::i18n::text("ui-sensitive-field-press-enter-to-confirm-065317", "敏感输入 · 按 Enter 确认此字段")),
             )
             .into_any_element();
     }
@@ -1173,9 +1173,9 @@ fn form_field_row(
         .px_3()
         .py_3()
         .rounded_lg()
-        .bg(theme::BG_CANVAS)
+        .bg(theme::bg_canvas())
         .border_1()
-        .border_color(theme::BORDER_HAIRLINE)
+        .border_color(theme::border_hairline())
         .cursor_pointer()
         .hover(|style| style.bg(theme::bg_hover()))
         .flex()
@@ -1192,17 +1192,17 @@ fn form_field_row(
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::TEXT_PRIMARY)
+                        .text_color(theme::text_primary())
                         .child(label.clone()),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::TEXT_TERTIARY)
+                        .text_color(theme::text_tertiary())
                         .child(if committed {
-                            "已确认；点击可重新输入"
+                            crate::i18n::text("ui-confirmed-select-to-edit-751251","已确认；点击可重新输入")
                         } else {
-                            "点击输入；内容始终以 secret 模式显示"
+                            crate::i18n::text("ui-click-to-enter-your-input-stays-hidden-32b275", "点击输入；内容始终以 secret 模式显示")
                         }),
                 ),
         )
@@ -1212,9 +1212,9 @@ fn form_field_row(
                 .text_color(if committed {
                     theme::ACCENT_RED
                 } else {
-                    theme::TEXT_TERTIARY
+                    theme::text_tertiary()
                 })
-                .child(if committed { "已输入" } else { "待输入" }),
+                .child(if committed { crate::i18n::text("ui-entered-10d94d", "已输入") } else { crate::i18n::text("ui-awaiting-input-5266cc", "待输入") }),
         )
         .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
             activate_form_input(
@@ -1331,7 +1331,7 @@ fn commit_form_value(
             state.form_submitted = true;
             state.flow_request_id = state.flow_request_id.wrapping_add(1);
             request_id = state.flow_request_id;
-            state.status = "认证表单字段已齐备，正在提交…".into();
+            state.status = crate::i18n::text("ui-submitting-the-sign-in-form-79fdb0", "认证表单字段已齐备，正在提交…").into();
             submission = Some(values);
         }
     }
@@ -1350,7 +1350,7 @@ fn submit_form(
 ) {
     let Some(frontend) = frontend::global() else {
         wipe_submission(&mut values);
-        finish_operation_error(request_id, "插件 Provider frontend 尚未初始化", cx);
+        finish_operation_error(request_id, crate::i18n::text("ui-plugin-provider-frontend-is-not-initialized-563282","插件 Provider frontend 尚未初始化"), cx);
         return;
     };
     let task = Tokio::spawn_result(cx, async move {
@@ -1383,13 +1383,13 @@ fn poll_auth(flow_id: u64, cx: &mut Context<MusicApp>) {
         }
         state.flow_busy = true;
         state.flow_request_id = state.flow_request_id.wrapping_add(1);
-        state.status = "正在检查认证状态…".into();
+        state.status = crate::i18n::text("ui-checking-sign-in-d7c138","正在检查认证状态…").into();
         state.flow_request_id
     };
     cx.notify();
 
     let Some(frontend) = frontend::global() else {
-        finish_operation_error(request_id, "插件 Provider frontend 尚未初始化", cx);
+        finish_operation_error(request_id, crate::i18n::text("ui-plugin-provider-frontend-is-not-initialized-563282","插件 Provider frontend 尚未初始化"), cx);
         return;
     };
     let task = Tokio::spawn_result(cx, async move { frontend.auth_flow_poll(flow_id).await });
@@ -1462,7 +1462,7 @@ fn complete_flow_result(
             state.qr_png_bytes = None;
             state.form_values.clear();
             state.form_submitted = false;
-            state.status = "认证 challenge 已过期，请重新开始。".into();
+            state.status = crate::i18n::text("ui-sign-in-request-expired-start-again-27f178", "认证 challenge 已过期，请重新开始。").into();
         }
         Ok(AuthPollResult::Denied(reason)) => {
             terminal = true;
@@ -1512,7 +1512,7 @@ fn cancel_auth(app: &mut MusicApp, flow_id: u64, cx: &mut Context<MusicApp>) {
         state.form_submitted = false;
         state.flow_busy = false;
         state.flow_request_id = state.flow_request_id.wrapping_add(1);
-        state.status = "正在取消认证 flow…".into();
+        state.status = crate::i18n::text("ui-canceling-sign-in-224902", "正在取消认证 flow…").into();
         state.flow_request_id
     };
     clear_flow_inputs(flow_id);
@@ -1522,7 +1522,7 @@ fn cancel_auth(app: &mut MusicApp, flow_id: u64, cx: &mut Context<MusicApp>) {
     let Some(frontend) = frontend::global() else {
         finish_cancel(
             request_id,
-            Err(anyhow!("插件 Provider frontend 尚未初始化")),
+            Err(anyhow!(crate::i18n::text("ui-plugin-provider-frontend-is-not-initialized-563282", "插件 Provider frontend 尚未初始化"))),
             cx,
         );
         return;
@@ -1549,7 +1549,7 @@ pub(crate) fn cancel_active_if_any(cx: &mut Context<MusicApp>) {
         state.flow_busy = false;
         state.flow_request_id = state.flow_request_id.wrapping_add(1);
         if flow.is_some() {
-            state.status = "认证已取消".into();
+            state.status = crate::i18n::text("ui-sign-in-canceled-95ae14","认证已取消").into();
         }
         flow.map(|f| (f.flow_id, state.flow_request_id))
     };
@@ -1622,7 +1622,7 @@ fn info_block(label: &'static str, value: String) -> gpui::AnyElement {
     div()
         .p_3()
         .rounded_lg()
-        .bg(theme::BG_CANVAS)
+        .bg(theme::bg_canvas())
         .flex()
         .flex_col()
         .gap_1()
@@ -1630,10 +1630,10 @@ fn info_block(label: &'static str, value: String) -> gpui::AnyElement {
             div()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::TEXT_SECONDARY)
+                .text_color(theme::text_secondary())
                 .child(label),
         )
-        .child(div().text_sm().text_color(theme::TEXT_PRIMARY).child(value))
+        .child(div().text_sm().text_color(theme::text_primary()).child(value))
         .into_any_element()
 }
 
@@ -1652,13 +1652,13 @@ where
         .py_2()
         .rounded_lg()
         .border_1()
-        .border_color(theme::BORDER_CARD)
-        .bg(theme::BG_CARD)
+        .border_color(theme::border_card())
+        .bg(theme::bg_card())
         .text_sm()
         .text_color(if disabled {
-            theme::TEXT_TERTIARY
+            theme::text_tertiary()
         } else {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         })
         .child(label);
     if disabled {
@@ -1675,11 +1675,11 @@ where
 
 fn auth_method_label(method: AuthMethod) -> &'static str {
     match method {
-        AuthMethod::QrCode => "二维码",
-        AuthMethod::BrowserOAuth => "浏览器 OAuth",
-        AuthMethod::DeviceCode => "设备码",
-        AuthMethod::CookieImport => "Cookie 导入",
-        AuthMethod::CustomForm => "Host 表单",
+        AuthMethod::QrCode => crate::i18n::text("ui-qr-code-9b1cd3","二维码"),
+        AuthMethod::BrowserOAuth => crate::i18n::text("ui-browser-oauth-bd4d4e","浏览器 OAuth"),
+        AuthMethod::DeviceCode => crate::i18n::text("ui-device-code-78ebef","设备码"),
+        AuthMethod::CookieImport => crate::i18n::text("ui-import-cookies-4e16b1","Cookie 导入"),
+        AuthMethod::CustomForm => crate::i18n::text("ui-host-form-5705f6","Host 表单"),
     }
 }
 

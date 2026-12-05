@@ -23,8 +23,10 @@ use gfx_core::{
 };
 use gpui::{
     AnyElement, ExtensionDevice, RendererExtension, RendererExtensionContext,
-    RendererExtensionRenderer, Window, canvas, prelude::*,
+    RendererExtensionPass, RendererExtensionRenderer, Window, canvas, prelude::*,
 };
+
+use super::glass_preblur::GlassPreblur;
 
 mod shaders {
     #![allow(dead_code)]
@@ -96,8 +98,8 @@ impl ShaderParams16 {
 
 /// Optional host-owned backdrop snapshot for the unified glass material.
 ///
-/// A renderer that already owns a GPU backdrop may supply this; the shader then
-/// samples it for refraction, dispersion and optional blur. The transparent
+/// A producer supplies an immutable RGBA8 image snapshot; the renderer uploads
+/// new generations and optionally preblurs them in an FP16 GPU attachment. The transparent
 /// desktop-lyrics window passes `None`: it never captures or uploads CPU pixels,
 /// and the host compositor transmits the real desktop through the window. The
 /// shared 1x1 fallback binding keeps the pipeline valid in that path.
@@ -194,6 +196,45 @@ struct UniformSlot {
     bound_view: TextureViewId,
     backdrop: Option<BackdropTexture>,
     droplets: DropletMotion,
+    glass_spring: GlassSpring,
+    preblur: Option<GlassPreblur>,
+}
+
+/// Underdamped response sampled at presentation time. Retargeting preserves
+/// position and velocity, so rapid hover/press/release never restarts at zero.
+#[derive(Default)]
+struct GlassSpring {
+    position: f32,
+    velocity: f32,
+    target: f32,
+    last_sample: Option<Instant>,
+}
+
+impl GlassSpring {
+    fn sample(&mut self, target: f32, now: Instant, running: bool) -> f32 {
+        if !running {
+            self.position = target;
+            self.velocity = 0.0;
+            self.target = target;
+            self.last_sample = Some(now);
+            return target;
+        }
+        if let Some(last) = self.last_sample {
+            let dt = now.saturating_duration_since(last).as_secs_f32().min(1.0);
+            let decay = 13.0;
+            let frequency = 16.0;
+            let a = self.position - self.target;
+            let b = (self.velocity + decay * a) / frequency;
+            let (sin, cos) = (frequency * dt).sin_cos();
+            let envelope = (-decay * dt).exp();
+            let displacement = a * cos + b * sin;
+            self.position = self.target + envelope * displacement;
+            self.velocity = envelope * (frequency * (b * cos - a * sin) - decay * displacement);
+        }
+        self.target = target;
+        self.last_sample = Some(now);
+        self.position
+    }
 }
 
 /// Renderer-owned spring state for the liquid-glass droplet layer. Advancing it
@@ -334,12 +375,15 @@ struct EffectRenderer {
     programs: HashMap<ShaderKind, Program>,
     slots: HashMap<(ShaderKind, u64), UniformSlot>,
     last_slot_sweep: Option<Instant>,
+    preblur_passes: Vec<RendererExtensionPass>,
+    pending_preblur: Vec<((ShaderKind, u64), (u64, u32))>,
+    preblur_unavailable: bool,
     fallback_texture: TextureId,
     fallback_view: TextureViewId,
     sampler: SamplerId,
 }
 
-fn embedded_shader(
+pub(super) fn embedded_shader(
     backend: BackendKind,
     stage: ShaderStage,
     entry: &str,
@@ -363,7 +407,7 @@ fn embedded_shader(
     Ok(artifact.to_binary(stage, entry)?)
 }
 
-fn create_effect_bind_group(
+pub(super) fn create_effect_bind_group(
     device: &mut dyn ExtensionDevice,
     layout: BindGroupLayoutId,
     buffer: BufferId,
@@ -502,6 +546,9 @@ impl EffectRenderer {
             programs: HashMap::new(),
             slots: HashMap::new(),
             last_slot_sweep: None,
+            preblur_passes: Vec::new(),
+            pending_preblur: Vec::new(),
+            preblur_unavailable: false,
             fallback_texture,
             fallback_view,
             sampler,
@@ -621,6 +668,9 @@ impl EffectRenderer {
                 continue;
             }
             if let Some(slot) = self.slots.remove(&key) {
+                if let Some(preblur) = slot.preblur {
+                    preblur.destroy(device);
+                }
                 device.destroy_bind_group(slot.group)?;
                 device.destroy_buffer(slot.buffer)?;
                 if let Some(backdrop) = slot.backdrop {
@@ -679,6 +729,8 @@ impl EffectRenderer {
                     bound_view: fallback_view,
                     backdrop: None,
                     droplets: DropletMotion::default(),
+                    glass_spring: GlassSpring::default(),
+                    preblur: None,
                 });
                 Self::ensure_backdrop(slot, backdrop, device, layout, fallback_view, sampler)?;
                 Ok(slot)
@@ -705,6 +757,9 @@ impl EffectRenderer {
                 let old = std::mem::replace(&mut slot.group, group);
                 device.destroy_bind_group(old)?;
                 slot.bound_view = fallback_view;
+            }
+            if let Some(preblur) = slot.preblur.take() {
+                preblur.destroy(device);
             }
             if let Some(old) = slot.backdrop.take() {
                 device.destroy_texture_view(old.view)?;
@@ -756,6 +811,9 @@ impl EffectRenderer {
             let old_group = std::mem::replace(&mut slot.group, group);
             device.destroy_bind_group(old_group)?;
             slot.bound_view = view;
+            if let Some(preblur) = slot.preblur.take() {
+                preblur.destroy(device);
+            }
             let old = slot.backdrop.replace(BackdropTexture {
                 texture,
                 view,
@@ -833,26 +891,76 @@ impl RendererExtensionRenderer for EffectRenderer {
         let pipeline = self.ensure_pipeline(input.kind, device, &context)?;
         let now = context.frame_time();
         self.sweep_uniform_slots(now, device)?;
-        let slot = self.uniform_slot(
-            (input.kind, input.id),
-            input.backdrop.as_deref(),
-            now,
-            device,
-        )?;
-        // The droplet layer advances on the renderer owner: only one constant
-        // block changes, never layout, prepaint or paint.
-        let params = if input.kind == ShaderKind::LiquidGlass {
-            advance_droplets(&mut slot.droplets, &input.params, now, input.running)
-        } else {
-            input.params
-        };
+        let key = (input.kind, input.id);
+        let allow_preblur = !self.preblur_unavailable;
+        let layout = self.layout;
+        let pipeline_layout = self.pipeline_layout;
+        let sampler = self.sampler;
+        let preblur_pending = self.pending_preblur.iter().any(|(id, _)| *id == key);
+        let slot = self.uniform_slot(key, input.backdrop.as_deref(), now, device)?;
+        // The renderer owner advances interaction; only the constant block changes.
+        let mut params = input.params;
+        if input.kind == ShaderKind::LiquidGlass {
+            params = advance_droplets(&mut slot.droplets, &params, now, input.running);
+            params.extra[11][0] = slot
+                .glass_spring
+                .sample(params.extra[11][0], now, input.running);
+        }
         let buffer = slot.buffer;
-        let group = slot.group;
+        let mut group = slot.group;
+        let mut producer = None;
+        let mut preblur_failed = None;
+        if input.kind == ShaderKind::LiquidGlass && params.extra[0][3] == 1.0 {
+            if let Some(source) = slot.backdrop.as_ref() {
+                // A stable host generation already owns its blurred pixels. Pointer motion
+                // and repaint do not repeatedly blur a static snapshot.
+                if allow_preblur && params.extra[0][2] > 0.25 {
+                    if slot.preblur.is_none() {
+                        match GlassPreblur::new(
+                            device,
+                            &context,
+                            source.view,
+                            source.width,
+                            source.height,
+                            layout,
+                            pipeline_layout,
+                            buffer,
+                            sampler,
+                        ) {
+                            Ok(preblur) => slot.preblur = Some(preblur),
+                            Err(error) => preblur_failed = Some(error),
+                        }
+                    }
+                    if let Some(preblur) = slot.preblur.as_ref() {
+                        debug_assert_eq!(preblur.source, source.view);
+                        let blur = params.extra[0][2];
+                        let snapshot_key = (source.generation, blur.to_bits());
+                        if preblur.accepted_key != Some(snapshot_key) && !preblur_pending {
+                            producer = Some((preblur.plan(group), snapshot_key));
+                        }
+                        group = preblur.consumer();
+                        params.extra[11][1] = blur;
+                        params.extra[0][2] = 0.0; // one bilinear sample in the lens pixel shader
+                    }
+                }
+            } else {
+                // Malformed source metadata must not turn the surface into black glass.
+                params.extra[0][3] = 0.0;
+            }
+        }
+        if let Some(error) = preblur_failed {
+            self.preblur_unavailable = true;
+            tracing::warn!(%error, "FP16 glass backdrop unavailable; using direct GPU sampling");
+        }
         device.write_buffer(
             buffer,
             0,
             &Self::write_parameters(&params, input.running, input.sample_time, &context),
         )?;
+        if let Some((pass, generation)) = producer {
+            self.preblur_passes.push(pass);
+            self.pending_preblur.push((key, generation));
+        }
         steps.push(RenderCommand::Draw(DrawCommand {
             pipeline,
             bind_groups: bind_group_list([group]),
@@ -865,8 +973,38 @@ impl RendererExtensionRenderer for EffectRenderer {
         Ok(())
     }
 
+    fn drain_render_passes(&mut self, passes: &mut Vec<RendererExtensionPass>) {
+        passes.append(&mut self.preblur_passes);
+    }
+
+    fn render_passes_submitted(&mut self) {
+        for (key, generation) in self.pending_preblur.drain(..) {
+            if let Some(preblur) = self
+                .slots
+                .get_mut(&key)
+                .and_then(|slot| slot.preblur.as_mut())
+            {
+                preblur.accepted_key = Some(generation);
+                tracing::debug!(
+                    snapshot = generation.0,
+                    "liquid glass FP16 backdrop submitted"
+                );
+            }
+        }
+    }
+
+    fn render_passes_abandoned(&mut self, _may_have_submitted: bool) {
+        self.preblur_passes.clear();
+        self.pending_preblur.clear();
+    }
+
     fn destroy(&mut self, device: &mut dyn ExtensionDevice) -> gpui::Result<()> {
+        self.preblur_passes.clear();
+        self.pending_preblur.clear();
         for (_, slot) in self.slots.drain() {
+            if let Some(preblur) = slot.preblur {
+                preblur.destroy(device);
+            }
             device.destroy_bind_group(slot.group)?;
             device.destroy_buffer(slot.buffer)?;
             if let Some(backdrop) = slot.backdrop {
@@ -960,5 +1098,29 @@ mod tests {
         assert_eq!(later.columns, params.columns);
         assert_ne!(later.extra()[3][0], params.extra()[3][0]);
         assert!(later.extra()[3][3] > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod glass_spring_tests {
+    use super::*;
+
+    #[test]
+    fn retarget_preserves_the_presented_position_and_velocity() {
+        let start = Instant::now();
+        let mut spring = GlassSpring::default();
+        assert_eq!(spring.sample(0.0, start, false), 0.0);
+        spring.sample(1.0, start, true);
+        let mid = start + Duration::from_millis(55);
+        let position = spring.sample(1.0, mid, true);
+        let velocity = spring.velocity;
+        assert!(position > 0.25 && position < 0.9);
+        assert!(velocity > 0.0);
+        assert!((spring.sample(0.0, mid, true) - position).abs() < 1e-5);
+        assert!((spring.velocity - velocity).abs() < 1e-5);
+        assert_eq!(
+            spring.sample(0.0, mid + Duration::from_millis(520), false),
+            0.0
+        );
     }
 }

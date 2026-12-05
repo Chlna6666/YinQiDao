@@ -3,7 +3,7 @@ use gpui::{
 };
 use lucide_gpui::icon;
 
-use crate::settings::{SpectrumAlignment, SpectrumStyle, StageLyricAlignment, StageLyricMotion};
+use crate::settings::{SpectrumAlignment, SpectrumStyle, StageEffect, StageLyricAlignment, StageLyricMotion, StageSettings};
 
 use super::{
     components::{
@@ -29,16 +29,25 @@ pub(crate) enum StageSettingsTab {
 }
 
 impl StageSettingsTab {
-    const ALL: [(Self, &'static str); 5] = [
-        (Self::Lyrics, "歌词"),
-        (Self::Background, "背景"),
-        (Self::Audio, "音频"),
-        (Self::Spectrum, "频谱"),
-        (Self::Color, "颜色"),
-    ];
+    fn tabs() -> [(Self, &'static str); 5] {
+        [
+        (Self::Lyrics, crate::i18n::text("ui-lyrics-9dbfa9","歌词")),
+        (Self::Background, crate::i18n::text("ui-background-f4b669","背景")),
+        (Self::Audio, crate::i18n::text("ui-audio-296c63","音频")),
+        (Self::Spectrum, crate::i18n::text("ui-spectrum-6a7fbe","频谱")),
+        (Self::Color, crate::i18n::text("ui-color-070a80","颜色")),
+        ]
+    }
 }
 
-pub(super) fn render_trigger(parent: WeakEntity<MusicApp>, visibility: f32) -> AnyElement {
+pub(super) const STAGE_CAPSULE_BOTTOM_PX: f32 = 20.0;
+pub(super) const STAGE_CAPSULE_HEIGHT_PX: f32 = 38.0;
+
+pub(super) fn render_trigger(
+    parent: WeakEntity<MusicApp>,
+    visibility: f32,
+    show_translation: bool,
+) -> AnyElement {
     if visibility <= 0.01 {
         return div().into_any_element();
     }
@@ -47,8 +56,8 @@ pub(super) fn render_trigger(parent: WeakEntity<MusicApp>, visibility: f32) -> A
         .occlude()
         .absolute()
         .right(px(20.0))
-        .bottom(px(20.0))
-        .h(px(38.0))
+        .bottom(px(STAGE_CAPSULE_BOTTOM_PX))
+        .h(px(STAGE_CAPSULE_HEIGHT_PX))
         .rounded_full()
         .flex()
         .items_center()
@@ -61,13 +70,25 @@ pub(super) fn render_trigger(parent: WeakEntity<MusicApp>, visibility: f32) -> A
         .hover(|style| style.opacity(visibility).bg(dark::scrim(0.46)))
         .transition(theme::press_transition())
         .child(capsule_button(
-            "stage-track-info-capsule",
-            icon!(audio_lines),
-            "音频详细信息",
+            "stage-translation-trigger",
+            icon!(languages),
+            if show_translation { crate::i18n::text("ui-hide-lyric-translation-fe2de0","隐藏歌词翻译") } else { crate::i18n::text("ui-show-lyric-translation-aa7b37","显示歌词翻译") },
+            show_translation,
             parent.clone(),
             |app, _, _, cx| {
                 cx.stop_propagation();
-                app.open_modal(GlobalModal::TrackInfo, cx);
+                app.toggle_stage_translation(cx);
+            },
+        ))
+        .child(capsule_button(
+            "stage-queue-trigger",
+            icon!(list_music),
+            crate::i18n::text("ui-play-queue-f01b68","播放队列"),
+            false,
+            parent.clone(),
+            |app, _, _, cx| {
+                cx.stop_propagation();
+                app.toggle_queue_drawer(cx);
             },
         ))
         .child(
@@ -80,7 +101,8 @@ pub(super) fn render_trigger(parent: WeakEntity<MusicApp>, visibility: f32) -> A
         .child(capsule_button(
             "stage-settings-trigger",
             icon!(sliders_horizontal),
-            "舞台设置",
+            crate::i18n::text("ui-stage-settings-21b1bf","舞台设置"),
+            false,
             parent,
             |app, _, _, cx| {
                 cx.stop_propagation();
@@ -99,6 +121,7 @@ fn capsule_button(
     id: &'static str,
     icon_path: &'static str,
     label: &'static str,
+    selected: bool,
     parent: WeakEntity<MusicApp>,
     action: impl Fn(&mut MusicApp, &gpui::MouseDownEvent, &mut gpui::Window, &mut Context<MusicApp>)
     + 'static,
@@ -111,11 +134,20 @@ fn capsule_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .hover(|style| style.bg(dark::white(0.12)))
+        .when(selected, |button| button.bg(dark::white(0.19)))
+        .hover(move |style| style.bg(dark::white(if selected { 0.28 } else { 0.12 })))
         .focusable()
         .focus(|style| style.bg(dark::white(0.12)))
         .transition(theme::press_transition())
-        .child(themed_icon(icon_path, 16.0, TEXT_WHITE.into()))
+        .child(themed_icon(
+            icon_path,
+            16.0,
+            if id == "stage-translation-trigger" && !selected {
+                dark::white(0.56)
+            } else {
+                TEXT_WHITE.into()
+            },
+        ))
         .tooltip(tooltip(label))
         .on_mouse_down(
             gpui::MouseButton::Left,
@@ -133,7 +165,6 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
     let settings = &app.config.stage;
     let font_size = settings.lyrics.font_size;
     let brightness = settings.background_brightness;
-    let intensity = settings.effect_intensity;
     let spectrum_height = settings.spectrum_height;
     let spectrum_bar_width = settings.spectrum_bar_width;
     let spectrum_bands = settings.spectrum_bands;
@@ -149,28 +180,28 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
             .child(
                 panel_card()
                     .child(value_row(
-                        "歌词字号",
+                        crate::i18n::text("ui-lyric-size-7eb039","歌词字号"),
                         format!("{font_size:.0} px"),
                         parent.clone(),
                         |app, cx| app.adjust_stage_font_size(-2.0, cx),
                         |app, cx| app.adjust_stage_font_size(2.0, cx),
                     ))
                     .child(choice_row(
-                        "歌词对齐",
+                        crate::i18n::text("ui-lyric-alignment-f5f431","歌词对齐"),
                         parent.clone(),
                         [
-                            ("左对齐", StageLyricAlignment::Left),
-                            ("居中", StageLyricAlignment::Center),
+                            (crate::i18n::text("ui-left-aligned-2bd744","左对齐"), StageLyricAlignment::Left),
+                            (crate::i18n::text("ui-centered-4cc388","居中"), StageLyricAlignment::Center),
                         ],
                         settings.lyrics.alignment,
                         |app, value, cx| app.set_stage_alignment(value, cx),
                     ))
                     .child(choice_row(
-                        "歌词动效",
+                        crate::i18n::text("ui-lyric-animation-be8047","歌词动效"),
                         parent,
                         [
-                            ("完整", StageLyricMotion::Full),
-                            ("简化", StageLyricMotion::Simplified),
+                            (crate::i18n::text("ui-full-088b27","完整"), StageLyricMotion::Full),
+                            (crate::i18n::text("ui-reduced-eafbcb","简化"), StageLyricMotion::Simplified),
                         ],
                         settings.lyrics.motion,
                         |app, value, cx| app.set_stage_motion(value, cx),
@@ -181,21 +212,22 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
             .child(
                 panel_card()
                     .child(value_row(
-                        "背景亮度",
+                        crate::i18n::text("ui-background-brightness-544406","背景亮度"),
                         format!("{:.0}%", brightness * 100.0),
                         parent.clone(),
                         |app, cx| app.adjust_stage_brightness(-0.1, cx),
                         |app, cx| app.adjust_stage_brightness(0.1, cx),
                     ))
                     .child(effect_toggle_row(
-                        "动态弥散背景",
-                        "开启后流体背景随时间流动，关闭后固定为静态封面渐变",
+                        crate::i18n::text("ui-animated-ambient-background-675ecc","动态弥散背景"),
+                        crate::i18n::text("ui-animate-the-fluid-background-or-keep-a-stati-3fa9ef","开启后流体背景随时间流动，关闭后固定为静态封面渐变"),
                         "stage-dynamic-blur",
                         dynamic_blur,
                         cx.listener(|app, _, _, cx| app.toggle_blur(cx)),
                     ))
+                    .child(strength_row(settings, StageEffect::FluidPulse, parent.clone()))
                     .child(value_row(
-                        "背景模糊",
+                        crate::i18n::text("ui-background-blur-80faf2","背景模糊"),
                         format!("{blur_radius:.0} px"),
                         parent,
                         |app, cx| app.adjust_blur_radius(-2.0, cx),
@@ -207,8 +239,8 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
             .child(
                 panel_card()
                     .child(effect_toggle_row(
-                        "封面呼吸",
-                        "低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色",
+                        crate::i18n::text("ui-cover-pulse-934d8e","封面呼吸"),
+                        crate::i18n::text("ui-bass-expands-the-cover-glow-while-mids-and-h-f5f164","低频扩大封面柔光，中高频轻提亮度，歌词背景保持暗色"),
                         "stage-cover-breath",
                         settings.cover_breath,
                         cx.listener(|app, _, _, cx| {
@@ -216,9 +248,10 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                             app.set_stage_cover_breath(enabled, cx);
                         }),
                     ))
+                    .child(strength_row(settings, StageEffect::CoverBreath, parent.clone()))
                     .child(effect_toggle_row(
-                        "底部频谱",
-                        "舞台底部低频到高频，位于模糊背景之上；默认关闭",
+                        crate::i18n::text("ui-bottom-spectrum-0d6b20","底部频谱"),
+                        crate::i18n::text("ui-show-low-to-high-frequencies-over-the-blurre-7bea86","舞台底部低频到高频，位于模糊背景之上；默认关闭"),
                         "stage-bottom-spectrum",
                         settings.bottom_spectrum,
                         cx.listener(|app, _, _, cx| {
@@ -226,9 +259,10 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                             app.set_stage_bottom_spectrum(enabled, cx);
                         }),
                     ))
+                    .child(strength_row(settings, StageEffect::BottomSpectrum, parent.clone()))
                     .child(effect_toggle_row(
-                        "底部光晕",
-                        "低矮柔边，只随低频在底部轻微起伏；与频谱共用颜色",
+                        crate::i18n::text("ui-bottom-glow-166268","底部光晕"),
+                        crate::i18n::text("ui-a-soft-glow-moves-with-the-bass-adjust-color-82f68a","低矮柔边，随低频在底部起伏；颜色与强度可独立设置"),
                         "stage-bottom-glow",
                         settings.bottom_glow,
                         cx.listener(|app, _, _, cx| {
@@ -236,15 +270,9 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                             app.set_stage_bottom_glow(enabled, cx);
                         }),
                     ))
+                    .child(strength_row(settings, StageEffect::BottomGlow, parent.clone()))
                     .child(value_row(
-                        "效果强度",
-                        format!("{:.0}%", intensity * 100.0),
-                        parent.clone(),
-                        |app, cx| app.adjust_stage_effect_intensity(-0.1, cx),
-                        |app, cx| app.adjust_stage_effect_intensity(0.1, cx),
-                    ))
-                    .child(value_row(
-                        "光晕高度",
+                        crate::i18n::text("ui-glow-height-fb2eb1","光晕高度"),
                         format!("{glow_height:.0} px"),
                         parent,
                         |app, cx| app.adjust_stage_glow_height(-8.0, cx),
@@ -256,42 +284,42 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
             .child(
                 panel_card()
                     .child(choice_row(
-                        "频谱样式",
+                        crate::i18n::text("ui-spectrum-style-b44264","频谱样式"),
                         parent.clone(),
                         [
-                            ("阶梯", SpectrumStyle::Bars),
-                            ("曲线", SpectrumStyle::Curve),
+                            (crate::i18n::text("ui-stepped-f5fad3","阶梯"), SpectrumStyle::Bars),
+                            (crate::i18n::text("ui-curve-937dc7","曲线"), SpectrumStyle::Curve),
                         ],
                         settings.spectrum_style,
                         |app, value, cx| app.set_stage_spectrum_style(value, cx),
                     ))
                     .child(choice_row(
-                        "频谱对齐",
+                        crate::i18n::text("ui-spectrum-alignment-75f1c4","频谱对齐"),
                         parent.clone(),
                         [
-                            ("左", SpectrumAlignment::Left),
-                            ("居中", SpectrumAlignment::Center),
-                            ("右", SpectrumAlignment::Right),
+                            (crate::i18n::text("ui-left-e2e0c4","左"), SpectrumAlignment::Left),
+                            (crate::i18n::text("ui-centered-4cc388","居中"), SpectrumAlignment::Center),
+                            (crate::i18n::text("ui-right-14ab1f","右"), SpectrumAlignment::Right),
                         ],
                         settings.spectrum_alignment,
                         |app, value, cx| app.set_stage_spectrum_alignment(value, cx),
                     ))
                     .child(value_row(
-                        "频谱粗细",
+                        crate::i18n::text("ui-spectrum-weight-b3cd16","频谱粗细"),
                         format!("{spectrum_bar_width:.0} px"),
                         parent.clone(),
                         |app, cx| app.adjust_stage_spectrum_bar_width(-2.0, cx),
                         |app, cx| app.adjust_stage_spectrum_bar_width(2.0, cx),
                     ))
                     .child(value_row(
-                        "频谱条数",
+                        crate::i18n::text("ui-spectrum-bands-4dc142","频谱条数"),
                         format!("{spectrum_bands} 条"),
                         parent.clone(),
                         |app, cx| app.adjust_stage_spectrum_bands(-8, cx),
                         |app, cx| app.adjust_stage_spectrum_bands(8, cx),
                     ))
                     .child(value_row(
-                        "频谱高度",
+                        crate::i18n::text("ui-spectrum-height-9bffa0","频谱高度"),
                         format!("{spectrum_height:.0} px"),
                         parent,
                         |app, cx| app.adjust_stage_spectrum_height(-8.0, cx),
@@ -311,7 +339,7 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                 div()
                     .text_xs()
                     .text_color(dialog.text_tertiary)
-                    .child("每种效果独立取色；跟随封面时会从当前封面主色推导。"),
+                    .child(crate::i18n::text("ui-set-each-effect-s-color-or-use-the-current-c-899380", "每种效果独立取色；跟随封面时会从当前封面主色推导。")),
             )
             .into_any_element(),
     };
@@ -373,13 +401,13 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                                         .text_lg()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(dialog.text_primary)
-                                        .child("舞台设置"),
+                                        .child(crate::i18n::text("ui-stage-settings-21b1bf", "舞台设置")),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(dialog.text_tertiary)
-                                        .child("按 Tab 调整，修改即时预览；不暂停播放"),
+                                        .child(crate::i18n::text("ui-use-tab-to-navigate-changes-preview-without-049291","按 Tab 调整，修改即时预览；不暂停播放")),
                                 ),
                         )
                         .child(
@@ -427,7 +455,7 @@ fn tab_bar(active: StageSettingsTab, cx: &mut Context<MusicApp>) -> AnyElement {
         .bg(dialog.raised)
         .border_1()
         .border_color(dialog.raised_border);
-    for (tab, label) in StageSettingsTab::ALL {
+    for (tab, label) in StageSettingsTab::tabs() {
         let selected = tab == active;
         bar = bar.child(
             div()
@@ -492,18 +520,20 @@ fn section_label(label: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-const EFFECT_COLOR_PRESETS: [(&str, [u8; 3]); 10] = [
-    ("白色", [246, 246, 248]),
-    ("奶油", [246, 229, 190]),
-    ("琥珀", [255, 184, 92]),
-    ("珊瑚", [255, 120, 96]),
-    ("玫瑰", [240, 90, 130]),
-    ("紫罗兰", [184, 120, 255]),
-    ("天蓝", [100, 160, 255]),
-    ("青色", [74, 214, 232]),
-    ("薄荷", [96, 222, 164]),
-    ("青柠", [206, 230, 118]),
-];
+fn effect_color_presets() -> [(&'static str, [u8; 3]); 10] {
+    [
+    (crate::i18n::text("ui-white-f56e7e","白色"), [246, 246, 248]),
+    (crate::i18n::text("ui-cream-ed3cdb","奶油"), [246, 229, 190]),
+    (crate::i18n::text("ui-amber-089f62","琥珀"), [255, 184, 92]),
+    (crate::i18n::text("ui-coral-87af97","珊瑚"), [255, 120, 96]),
+    (crate::i18n::text("ui-rose-a6664d","玫瑰"), [240, 90, 130]),
+    (crate::i18n::text("ui-violet-2a2e1b","紫罗兰"), [184, 120, 255]),
+    (crate::i18n::text("ui-sky-blue-2484e2","天蓝"), [100, 160, 255]),
+    (crate::i18n::text("ui-cyan-d76f2c","青色"), [74, 214, 232]),
+    (crate::i18n::text("ui-mint-ae5067","薄荷"), [96, 222, 164]),
+    (crate::i18n::text("ui-lime-0b83f9","青柠"), [206, 230, 118]),
+]
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StageColorTarget {
@@ -516,10 +546,10 @@ pub(crate) enum StageColorTarget {
 impl StageColorTarget {
     fn label(self) -> &'static str {
         match self {
-            Self::Fluid => "流体颜色",
-            Self::Breath => "封面呼吸颜色",
-            Self::Spectrum => "频谱颜色",
-            Self::Glow => "底部光晕颜色",
+            Self::Fluid => crate::i18n::text("ui-fluid-color-b2b902","流体颜色"),
+            Self::Breath => crate::i18n::text("ui-cover-pulse-color-1a5191","封面呼吸颜色"),
+            Self::Spectrum => crate::i18n::text("ui-spectrum-color-c1a1c8","频谱颜色"),
+            Self::Glow => crate::i18n::text("ui-bottom-glow-color-2e5001","底部光晕颜色"),
         }
     }
 
@@ -547,7 +577,7 @@ pub(crate) fn stage_color_row(
     let cover_color = crate::gpu::stage_effect_color(palette, None);
     let selected = target.selected(app);
     let current = match selected {
-        None => SharedString::from("跟随封面"),
+        None => SharedString::from(crate::i18n::text("ui-match-cover-e4cf49","跟随封面")),
         Some([red, green, blue]) => SharedString::from(format!("#{red:02X}{green:02X}{blue:02X}")),
     };
     let label_color = dialog.text_secondary;
@@ -556,7 +586,7 @@ pub(crate) fn stage_color_row(
     let mut swatches = div().flex().flex_wrap().items_center().gap_2();
     swatches = swatches.child(color_swatch(
         SharedString::from(format!("stage-color-{target:?}-cover")),
-        "跟随封面",
+        crate::i18n::text("ui-match-cover-e4cf49","跟随封面"),
         cover_color,
         selected.is_none(),
         None,
@@ -564,9 +594,9 @@ pub(crate) fn stage_color_row(
         dialog,
         cx,
     ));
-    for (name, color) in EFFECT_COLOR_PRESETS {
+    for (index, (name, color)) in effect_color_presets().into_iter().enumerate() {
         swatches = swatches.child(color_swatch(
-            SharedString::from(format!("stage-color-{target:?}-{name}")),
+            SharedString::from(format!("stage-color-{target:?}-{index}")),
             name,
             color.map(|channel| f32::from(channel) / 255.0),
             selected == Some(color),
@@ -636,6 +666,20 @@ fn color_swatch(
             }),
         )
         .into_any_element()
+}
+
+fn strength_row(
+    settings: &StageSettings,
+    effect: StageEffect,
+    parent: WeakEntity<MusicApp>,
+) -> AnyElement {
+    value_row(
+        effect.strength_label(),
+        format!("{:.0}%", settings.effect_strength(effect) * 100.0),
+        parent,
+        move |app, cx| app.adjust_stage_effect_strength(effect, -0.1, cx),
+        move |app, cx| app.adjust_stage_effect_strength(effect, 0.1, cx),
+    )
 }
 
 fn value_row(

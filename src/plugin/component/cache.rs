@@ -323,6 +323,7 @@ mod tests {
         let plugin = InstalledPlugin {
             package_dir: fs::canonicalize(package_dir).expect("canonical package"),
             component_path: fs::canonicalize(component_path).expect("canonical component"),
+            localizations: Default::default(),
             manifest: PluginManifest {
                 id: "plugin.test".into(),
                 name: "Test".into(),

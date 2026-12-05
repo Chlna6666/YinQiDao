@@ -61,11 +61,22 @@ fn source_index(display_index: u32, band_count: u32) -> u32 {
     );
 }
 
+// Preserve the low-end response and compress peaks without flattening high gains.
+fn soft_response(value: f32) -> f32 {
+    let knee = 0.65;
+    let room = 0.35;
+    let excess = max(value - knee, 0.0);
+    return min(value, knee) + room * excess / (room + excess);
+}
+
 @fragment
 fn fs_stage_spectrum(input: SpectrumVarying) -> @location(0) vec4<f32> {
     let levels = effect.audio[0];
     let spectrum_layout = effect.audio[18];
-    let intensity = clamp(levels.w, 0.0, 1.5);
+    let intensity = max(levels.w, 0.0);
+    if intensity <= 0.0 {
+        return vec4<f32>(0.0);
+    }
     let bar_px = max(spectrum_layout.x, 1.0);
     let cell_px = max(spectrum_layout.y, 1.0);
     let style = spectrum_layout.z;
@@ -77,7 +88,7 @@ fn fs_stage_spectrum(input: SpectrumVarying) -> @location(0) vec4<f32> {
     if style < 0.5 {
         let display_index = min(u32(input.uv.x * count_f), band_count - 1u);
         let band = band_value(source_index(display_index, band_count)) * envelope;
-        let bar = clamp(pow(band, 1.35) * 0.95 * intensity, 0.0, 1.0);
+        let bar = soft_response(pow(band, 1.35) * 0.95 * intensity);
         if input.uv.y < 1.0 - bar {
             return vec4<f32>(0.0);
         }
@@ -90,7 +101,7 @@ fn fs_stage_spectrum(input: SpectrumVarying) -> @location(0) vec4<f32> {
         let vertical = smoothstep(1.0 - bar, 1.0 - bar + 0.04, input.uv.y);
         let canvas_fade = smoothstep(0.0, 0.045, input.uv.x)
             * smoothstep(1.0, 0.955, input.uv.x);
-        let alpha = edge * vertical * (0.34 + band * 0.58) * intensity * canvas_fade;
+        let alpha = soft_response(edge * vertical * (0.34 + band * 0.58) * intensity * canvas_fade);
         let color = mix(input.color, vec3<f32>(1.0), 0.16 + band * 0.34);
         return vec4<f32>(color * alpha, alpha);
     }
@@ -112,14 +123,14 @@ fn fs_stage_spectrum(input: SpectrumVarying) -> @location(0) vec4<f32> {
     // zero alone still painted a horizontal baseline along the bottom corners,
     // which read as a stray border rather than part of the curve.
     let edge_fade = smoothstep(0.0, 0.07, input.uv.x) * smoothstep(1.0, 0.93, input.uv.x);
-    let level = clamp(raw_level * envelope * intensity * ends, 0.0, 1.0);
+    let level = soft_response(raw_level * envelope * intensity * ends);
     let line_y = 1.0 - level;
     let half_px = clamp(bar_px * 0.12, 0.8, 2.5);
     let half_uv = half_px / max(effect.bounds.w, 1.0);
     let distance_to_line = abs(input.uv.y - line_y);
     let line = 1.0 - smoothstep(half_uv, half_uv + 0.05, distance_to_line);
     let glow = 1.0 - smoothstep(0.0, 0.10, distance_to_line);
-    let alpha = (line * 0.86 + glow * 0.12) * intensity * edge_fade;
+    let alpha = soft_response((line * 0.86 + glow * 0.12) * intensity * edge_fade);
     let color = mix(input.color, vec3<f32>(1.0), 0.14 + level * 0.30);
     return vec4<f32>(color * alpha, alpha);
 }

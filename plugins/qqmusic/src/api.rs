@@ -141,7 +141,11 @@ pub fn auth_begin(provider_id: &str, method: types::AuthMethod) -> ApiResult<typ
         qr_payload: None,
         fields: vec![types::KeyValue {
             key: "cookie".into(),
-            value: "QQ音乐 Web Cookie（music.y.qq.com 登录后复制）".into(),
+            value: if host::interface_locale().split('-').next() == Some("en") {
+                "QQ Music web cookie (copy after signing in at music.y.qq.com)"
+            } else {
+                "QQ音乐 Web Cookie（music.y.qq.com 登录后复制）"
+            }.into(),
         }],
         expires_at_ms: None,
     })

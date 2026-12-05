@@ -72,6 +72,7 @@ pub struct HostTextInput {
     focus_handle: FocusHandle,
     value: SharedString,
     placeholder: SharedString,
+    toolbar_search: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -97,6 +98,7 @@ impl HostTextInput {
             focus_handle: cx.focus_handle(),
             value,
             placeholder: placeholder.into(),
+            toolbar_search: false,
             selected_range: end..end,
             selection_reversed: false,
             marked_range: None,
@@ -111,6 +113,11 @@ impl HostTextInput {
 
     pub fn with_on_change(mut self, on_change: HostTextInputCommitHandler) -> Self {
         self.on_change = Some(on_change);
+        self
+    }
+
+    pub fn with_toolbar_search(mut self) -> Self {
+        self.toolbar_search = true;
         self
     }
 
@@ -587,7 +594,7 @@ impl Element for TextElement {
             len: display_text.len(),
             font: style.font(),
             color: if placeholder_active {
-                theme::TEXT_TERTIARY.into()
+                theme::text_tertiary().into()
             } else {
                 style.color
             },
@@ -709,17 +716,22 @@ impl Render for HostTextInput {
             .items_center()
             .px_3()
             .py_1p5()
-            .rounded_lg()
+            .when(self.toolbar_search, |input| input.rounded_full())
+            .when(!self.toolbar_search, |input| input.rounded_lg())
             .overflow_hidden()
-            .bg(theme::BG_CARD)
+            .bg(if self.toolbar_search {
+                theme::bg_hover()
+            } else {
+                theme::bg_card().into()
+            })
             .border_1()
             .border_color(if focused {
                 theme::ACCENT_RED
             } else {
-                theme::BORDER_CARD
+                theme::border_card()
             })
             .text_xs()
-            .text_color(theme::TEXT_PRIMARY)
+            .text_color(theme::text_primary())
             .key_context("HostTextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)

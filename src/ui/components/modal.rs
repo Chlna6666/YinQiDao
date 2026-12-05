@@ -194,9 +194,9 @@ fn render_service_auth_modal(cx: &mut Context<MusicApp>) -> AnyElement {
                 .max_w_full()
                 .max_h(px(720.0))
                 .overflow_y_scroll()
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .border_1()
-                .border_color(theme::BORDER_CARD)
+                .border_color(theme::border_card())
                 .rounded_2xl()
                 .shadow_lg()
                 .p_6()
@@ -215,7 +215,7 @@ fn render_service_auth_modal(cx: &mut Context<MusicApp>) -> AnyElement {
                             div()
                                 .text_lg()
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::TEXT_PRIMARY)
+                                .text_color(theme::text_primary())
                                 .child("服务账号登录与认证"),
                         )
                         .child(
@@ -228,7 +228,7 @@ fn render_service_auth_modal(cx: &mut Context<MusicApp>) -> AnyElement {
                                 .child(theme::themed_icon(
                                     icon!(x),
                                     16.0,
-                                    theme::TEXT_SECONDARY.into(),
+                                    theme::text_secondary().into(),
                                 ))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
@@ -264,12 +264,12 @@ impl Render for SidebarModuleDragPreview {
             .px_3()
             .py_2()
             .rounded_lg()
-            .bg(theme::BG_CARD)
+            .bg(theme::bg_card())
             .border_1()
-            .border_color(theme::BORDER_CARD)
+            .border_color(theme::border_card())
             .shadow_md()
             .text_sm()
-            .text_color(theme::TEXT_PRIMARY)
+            .text_color(theme::text_primary())
             .child(self.label)
     }
 }
@@ -286,7 +286,7 @@ fn render_sidebar_modules_modal(app: &MusicApp, cx: &mut Context<MusicApp>) -> A
         .max_h(px(480.0))
         .overflow_y_scroll()
         .rounded_xl()
-        .bg(theme::BG_SIDEBAR)
+        .bg(theme::bg_sidebar())
         .p_2()
         .flex()
         .flex_col()
@@ -325,9 +325,9 @@ fn render_sidebar_modules_modal(app: &MusicApp, cx: &mut Context<MusicApp>) -> A
                 .occlude()
                 .w(px(430.0))
                 .max_w_full()
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .border_1()
-                .border_color(theme::BORDER_CARD)
+                .border_color(theme::border_card())
                 .rounded_2xl()
                 .shadow_lg()
                 .p_5()
@@ -349,7 +349,7 @@ fn render_sidebar_modules_modal(app: &MusicApp, cx: &mut Context<MusicApp>) -> A
                                 .text_center()
                                 .text_lg()
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(theme::TEXT_PRIMARY)
+                                .text_color(theme::text_primary())
                                 .child("编辑我的模块"),
                         )
                         .child(
@@ -362,7 +362,7 @@ fn render_sidebar_modules_modal(app: &MusicApp, cx: &mut Context<MusicApp>) -> A
                                 .child(theme::themed_icon(
                                     icon!(x),
                                     16.0,
-                                    theme::TEXT_SECONDARY.into(),
+                                    theme::text_secondary().into(),
                                 ))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
@@ -377,7 +377,7 @@ fn render_sidebar_modules_modal(app: &MusicApp, cx: &mut Context<MusicApp>) -> A
                         .w_full()
                         .text_center()
                         .text_xs()
-                        .text_color(theme::TEXT_TERTIARY)
+                        .text_color(theme::text_tertiary())
                         .child("拖动可调整功能常驻和排列顺序"),
                 )
                 .child(list)
@@ -451,13 +451,13 @@ fn sidebar_module_editor_row(
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(theme::themed_icon(icon, 14.0, theme::TEXT_SECONDARY.into()))
-                .child(div().text_sm().text_color(theme::TEXT_PRIMARY).child(label)),
+                .child(theme::themed_icon(icon, 14.0, theme::text_secondary().into()))
+                .child(div().text_sm().text_color(theme::text_primary()).child(label)),
         )
         .child(theme::themed_icon(
             icon!(grip_vertical),
             16.0,
-            theme::TEXT_TERTIARY.into(),
+            theme::text_tertiary().into(),
         ))
         .into_any_element()
 }
@@ -487,7 +487,7 @@ fn sidebar_module_editor_divider(weak: &WeakEntity<MusicApp>) -> AnyElement {
         .child(
             div()
                 .text_xs()
-                .text_color(theme::TEXT_TERTIARY)
+                .text_color(theme::text_tertiary())
                 .child("移到下方的功能折叠后收起"),
         )
         .into_any_element()
@@ -560,7 +560,7 @@ fn render_plugin_import_modal(
             div()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::TEXT_SECONDARY)
+                .text_color(theme::text_secondary())
                 .child("提供者与服务能力"),
         );
         for provider in &candidate.providers {
@@ -573,7 +573,7 @@ fn render_plugin_import_modal(
                         .rounded_md()
                         .bg(theme::bg_pill())
                         .text_xs()
-                        .text_color(theme::TEXT_PRIMARY)
+                        .text_color(theme::text_primary())
                         .child(cap.clone()),
                 );
             }
@@ -593,9 +593,9 @@ fn render_plugin_import_modal(
                 div()
                     .p_3()
                     .rounded_xl()
-                    .bg(theme::BG_CANVAS)
+                    .bg(theme::bg_canvas())
                     .border_1()
-                    .border_color(theme::BORDER_CARD)
+                    .border_color(theme::border_card())
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -603,7 +603,7 @@ fn render_plugin_import_modal(
                         div()
                             .text_sm()
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::TEXT_PRIMARY)
+                            .text_color(theme::text_primary())
                             .child(format!("{} ({})", provider.display_name, provider.id)),
                     )
                     .child(caps_row),
@@ -619,11 +619,11 @@ fn render_plugin_import_modal(
                     .px_2()
                     .py(px(2.0))
                     .rounded_md()
-                    .bg(theme::BG_CANVAS)
+                    .bg(theme::bg_canvas())
                     .border_1()
-                    .border_color(theme::BORDER_CARD)
+                    .border_color(theme::border_card())
                     .text_xs()
-                    .text_color(theme::TEXT_SECONDARY)
+                    .text_color(theme::text_secondary())
                     .child(domain.clone()),
             );
         }
@@ -635,7 +635,7 @@ fn render_plugin_import_modal(
                 div()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(theme::TEXT_SECONDARY)
+                    .text_color(theme::text_secondary())
                     .child("网络访问权限 (Host 白名单放行域名)"),
             )
             .child(domains_row)
@@ -643,7 +643,7 @@ fn render_plugin_import_modal(
         div().flex().items_center().gap_1().child(
             div()
                 .text_xs()
-                .text_color(theme::TEXT_TERTIARY)
+                .text_color(theme::text_tertiary())
                 .child("该插件无外部网络访问权限（Host 沙盒完全离线隔离）"),
         )
     };
@@ -673,9 +673,9 @@ fn render_plugin_import_modal(
                 .max_w_full()
                 .max_h(px(660.0))
                 .overflow_y_scroll()
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .border_1()
-                .border_color(theme::BORDER_CARD)
+                .border_color(theme::border_card())
                 .rounded_2xl()
                 .shadow_lg()
                 .p_6()
@@ -699,7 +699,7 @@ fn render_plugin_import_modal(
                                     div()
                                         .text_lg()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(theme::TEXT_PRIMARY)
+                                        .text_color(theme::text_primary())
                                         .child("确认导入插件"),
                                 )
                                 .child(
@@ -723,7 +723,7 @@ fn render_plugin_import_modal(
                                 .child(theme::themed_icon(
                                     icon!(x),
                                     16.0,
-                                    theme::TEXT_TERTIARY.into(),
+                                    theme::text_tertiary().into(),
                                 ))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
@@ -749,9 +749,9 @@ fn render_plugin_import_modal(
                     div()
                         .p_4()
                         .rounded_xl()
-                        .bg(theme::BG_CANVAS)
+                        .bg(theme::bg_canvas())
                         .border_1()
-                        .border_color(theme::BORDER_CARD)
+                        .border_color(theme::border_card())
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -764,32 +764,32 @@ fn render_plugin_import_modal(
                                     div()
                                         .text_base()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::TEXT_PRIMARY)
+                                        .text_color(theme::text_primary())
                                         .child(candidate.name.clone()),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(theme::TEXT_SECONDARY)
+                                        .text_color(theme::text_secondary())
                                         .child(format!("v{}", candidate.version)),
                                 ),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_SECONDARY)
+                                .text_color(theme::text_secondary())
                                 .child(format!("插件 ID: {}", candidate.plugin_id)),
                         )
                         .children((!candidate.description.trim().is_empty()).then(|| {
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_SECONDARY)
+                                .text_color(theme::text_secondary())
                                 .child(candidate.description.clone())
                         }))
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_TERTIARY)
+                                .text_color(theme::text_tertiary())
                                 .child(format!(
                                     "组件文件: {} ({})",
                                     candidate.component_file,
@@ -799,7 +799,7 @@ fn render_plugin_import_modal(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_TERTIARY)
+                                .text_color(theme::text_tertiary())
                                 .truncate()
                                 .child(format!("来源目录: {}", candidate.package_dir.display())),
                         ),
@@ -884,10 +884,10 @@ where
         .py_2()
         .rounded_lg()
         .border_1()
-        .border_color(theme::BORDER_CARD)
-        .bg(theme::BG_CANVAS)
+        .border_color(theme::border_card())
+        .bg(theme::bg_canvas())
         .text_sm()
-        .text_color(theme::TEXT_PRIMARY)
+        .text_color(theme::text_primary())
         .child(label);
     if disabled {
         button.opacity(0.45).into_any_element()
@@ -930,9 +930,9 @@ fn render_context_menu_modal(data: &ContextMenuData, cx: &mut Context<MusicApp>)
                 .left(position.x)
                 .top(position.y)
                 .w(px(160.0))
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .border_1()
-                .border_color(theme::BORDER_CARD)
+                .border_color(theme::border_card())
                 .rounded_xl()
                 .shadow_lg()
                 .p_1p5()
@@ -958,13 +958,13 @@ fn render_context_menu_modal(data: &ContextMenuData, cx: &mut Context<MusicApp>)
                         .child(theme::themed_icon(
                             item.icon,
                             14.0,
-                            theme::TEXT_SECONDARY.into(),
+                            theme::text_secondary().into(),
                         ))
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme::TEXT_PRIMARY)
+                                .text_color(theme::text_primary())
                                 .child(item.label),
                         )
                         .on_mouse_down(

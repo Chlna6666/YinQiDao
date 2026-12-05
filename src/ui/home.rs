@@ -15,7 +15,7 @@ use super::{
     components::scrollbar::{scrollbar_geometry, scrollbar_progress_for_pointer},
     shell::{MusicApp, app_listener},
     theme::{
-        self, ACCENT_RED, BORDER_CARD, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TEXT_WHITE,
+        self, ACCENT_RED, border_card, text_primary, text_secondary, text_tertiary, TEXT_WHITE,
         dark, elegant_gradient_for, format_time, press_transition, themed_icon,
     },
 };
@@ -59,6 +59,8 @@ impl HomeLibrarySummary {
         summary
     }
 }
+
+pub(super) const FEATURE_CARD_COUNT: usize = 6;
 
 pub(super) fn render<V: 'static>(
     app: &MusicApp,
@@ -178,8 +180,8 @@ fn home_scrollbar(app: &MusicApp, view: &WeakEntity<MusicApp>) -> gpui::AnyEleme
         .w(px(HOME_SCROLL_THUMB_WIDTH))
         .h(px(geometry.thumb_height))
         .rounded_full()
-        .bg(theme::TEXT_TERTIARY)
-        .hover(|style| style.bg(theme::TEXT_SECONDARY));
+        .bg(theme::text_tertiary())
+        .hover(|style| style.bg(theme::text_secondary()));
     let mut rail = div()
         .id("home-scrollbar")
         .absolute()
@@ -298,9 +300,9 @@ fn login_invitation_card(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
         .flex_none()
         .p_6()
         .rounded_2xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(BORDER_CARD)
+        .border_color(border_card())
         .flex()
         .items_center()
         .justify_between()
@@ -332,13 +334,13 @@ fn login_invitation_card(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
                             div()
                                 .text_base()
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(TEXT_PRIMARY)
+                                .text_color(text_primary())
                                 .child("登录网易云音乐 · 解锁在线推荐与云端曲库"),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(TEXT_SECONDARY)
+                                .text_color(text_secondary())
                                 .child("支持扫码、Cookie、手机号等快捷认证；登录后即可同步每日推荐、私人雷达、云端歌单与 SQ 无损试听。"),
                         ),
                 ),
@@ -403,10 +405,10 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                     div()
                         .text_2xl()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(text_primary())
                         .child(greeting),
                 )
-                .child(div().text_sm().text_color(TEXT_SECONDARY).child(
+                .child(div().text_sm().text_color(text_secondary()).child(
                     if app.has_online_plugins && app.online_authenticated {
                         if app.online_recommendations_loading {
                             format!("正在同步{platform_name}每日推荐与个性化歌单…")
@@ -549,17 +551,17 @@ fn platform_switcher(app: &MusicApp, view: &WeakEntity<MusicApp>) -> Option<gpui
                     .bg(if active {
                         theme::accent_red_muted()
                     } else {
-                        theme::BG_CARD.into()
+                        theme::bg_card().into()
                     })
                     .border_1()
                     .border_color(if active {
                         theme::accent_red_border()
                     } else {
-                        BORDER_CARD.into()
+                        border_card().into()
                     })
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if active { ACCENT_RED } else { TEXT_SECONDARY })
+                    .text_color(if active { ACCENT_RED } else { text_secondary() })
                     .hover(|style| style.bg(theme::accent_red_active()))
                     .transition(press_transition())
                     .child(label)
@@ -941,7 +943,7 @@ fn discover_feature_cards<V: 'static>(
 
     const CARD_STEP: f32 = 184.0;
     const VISIBLE_CARDS: usize = 4;
-    let max_index = 6usize.saturating_sub(VISIBLE_CARDS);
+    let max_index = FEATURE_CARD_COUNT.saturating_sub(VISIBLE_CARDS);
     let current = app.home_carousel_index.min(max_index);
     let previous = app.home_carousel_previous_index.min(max_index);
     let animation = Animation::new(Duration::from_millis(320)).with_property(
@@ -1165,7 +1167,7 @@ where
                 .rounded(px(theme::RADIUS_XL))
                 .overflow_hidden()
                 .border_1()
-                .border_color(BORDER_CARD)
+                .border_color(border_card())
                 .child(bg_element)
                 .child(div().absolute().inset_0().bg(dark::scrim(0.25)))
                 .child(
@@ -1218,7 +1220,7 @@ where
             .overflow_hidden()
             .border_1()
             .border_color(ACCENT_RED)
-            .bg(theme::BG_CARD)
+            .bg(theme::bg_card())
             .shadow_lg();
         overlay = if expand_left {
             overlay.right(px(0.0))
@@ -1349,20 +1351,20 @@ fn recommended_playlists_section<V: 'static>(
                         div()
                             .size(px(150.0))
                             .rounded_xl()
-                            .bg(theme::BG_CANVAS)
+                            .bg(theme::bg_canvas())
                             .border_1()
-                            .border_color(BORDER_CARD)
+                            .border_color(border_card())
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(themed_icon(icon!(music), 24.0, TEXT_TERTIARY.into())),
+                            .child(themed_icon(icon!(music), 24.0, text_tertiary().into())),
                     )
                     .child(
                         div()
                             .h(px(14.0))
                             .w(px(110.0))
                             .rounded_md()
-                            .bg(theme::BG_CANVAS),
+                            .bg(theme::bg_canvas()),
                     ),
             );
         }
@@ -1405,7 +1407,7 @@ fn recommended_playlists_section<V: 'static>(
                             .relative()
                             .overflow_hidden()
                             .border_1()
-                            .border_color(BORDER_CARD)
+                            .border_color(border_card())
                             .child(image_cache::render_remote_cover(
                                 cover_url, 150.0, 150.0, 12.0, cx,
                             ))
@@ -1442,7 +1444,7 @@ fn recommended_playlists_section<V: 'static>(
                                 div()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(TEXT_PRIMARY)
+                                    .text_color(text_primary())
                                     .line_clamp(2)
                                     .child(title),
                             )
@@ -1456,7 +1458,7 @@ fn recommended_playlists_section<V: 'static>(
                             .mt_0p5()
                             .w(px(150.0))
                             .text_xs()
-                            .text_color(TEXT_TERTIARY)
+                            .text_color(text_tertiary())
                             .truncate()
                             .child(subtitle),
                     )
@@ -1513,10 +1515,10 @@ fn recommended_playlists_section<V: 'static>(
                                 div()
                                     .text_xl()
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(TEXT_PRIMARY)
+                                    .text_color(text_primary())
                                     .child("推荐歌单"),
                             )
-                            .child(themed_icon(icon!(chevron_right), 18.0, TEXT_PRIMARY.into())),
+                            .child(themed_icon(icon!(chevron_right), 18.0, text_primary().into())),
                     )
                     .child(
                         div()
@@ -1528,7 +1530,7 @@ fn recommended_playlists_section<V: 'static>(
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .child(themed_icon(icon!(refresh_cw), 15.0, TEXT_SECONDARY.into()))
+                            .child(themed_icon(icon!(refresh_cw), 15.0, text_secondary().into()))
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
                                 app_listener(view, |this, _, _, cx| {
@@ -1679,11 +1681,11 @@ fn daily_recommended_tracks_section<V: 'static>(
                     .px_3()
                     .py_2()
                     .rounded_xl()
-                    .bg(theme::BG_CARD)
+                    .bg(theme::bg_card())
                     .border_1()
-                    .border_color(BORDER_CARD)
+                    .border_color(border_card())
                     .gap_3()
-                    .child(div().size(px(44.0)).rounded_lg().bg(theme::BG_CANVAS))
+                    .child(div().size(px(44.0)).rounded_lg().bg(theme::bg_canvas()))
                     .child(
                         div()
                             .flex_1()
@@ -1695,14 +1697,14 @@ fn daily_recommended_tracks_section<V: 'static>(
                                     .h(px(14.0))
                                     .w(px(120.0))
                                     .rounded_md()
-                                    .bg(theme::BG_CANVAS),
+                                    .bg(theme::bg_canvas()),
                             )
                             .child(
                                 div()
                                     .h(px(11.0))
                                     .w(px(80.0))
                                     .rounded_md()
-                                    .bg(theme::BG_CANVAS),
+                                    .bg(theme::bg_canvas()),
                             ),
                     ),
             );
@@ -1737,9 +1739,9 @@ fn daily_recommended_tracks_section<V: 'static>(
                 .px_3()
                 .py_2()
                 .rounded_xl()
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .border_1()
-                .border_color(BORDER_CARD)
+                .border_color(border_card())
                 .hover(|s| s.bg(theme::bg_hover()).border_color(ACCENT_RED))
                 .transition(press_transition())
                 .cursor_pointer()
@@ -1769,7 +1771,7 @@ fn daily_recommended_tracks_section<V: 'static>(
                                             div()
                                                 .text_sm()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(TEXT_PRIMARY)
+                                                .text_color(text_primary())
                                                 .truncate()
                                                 .child(title),
                                         )
@@ -1789,7 +1791,7 @@ fn daily_recommended_tracks_section<V: 'static>(
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(TEXT_SECONDARY)
+                                        .text_color(text_secondary())
                                         .truncate()
                                         .child(artist_line),
                                 ),
@@ -1810,7 +1812,7 @@ fn daily_recommended_tracks_section<V: 'static>(
                                 .justify_center()
                                 .child(themed_icon(icon!(play), 13.0, ACCENT_RED.into())),
                         )
-                        .child(div().text_xs().text_color(TEXT_TERTIARY).child(duration)),
+                        .child(div().text_xs().text_color(text_tertiary()).child(duration)),
                 )
                 .on_mouse_down(
                     gpui::MouseButton::Left,
@@ -1863,13 +1865,13 @@ fn daily_recommended_tracks_section<V: 'static>(
                                 div()
                                     .text_xl()
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(TEXT_PRIMARY)
+                                    .text_color(text_primary())
                                     .child("每日推荐歌曲"),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(TEXT_SECONDARY)
+                                    .text_color(text_secondary())
                                     .child("基于你的音乐品味每日更新 · 精选高保真原声"),
                             ),
                     )
@@ -1921,14 +1923,14 @@ fn daily_recommended_tracks_section<V: 'static>(
                                     .px_3()
                                     .py_1p5()
                                     .rounded_full()
-                                    .bg(theme::BG_CANVAS)
+                                    .bg(theme::bg_canvas())
                                     .border_1()
-                                    .border_color(BORDER_CARD)
-                                    .text_color(TEXT_PRIMARY)
+                                    .border_color(border_card())
+                                    .text_color(text_primary())
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme::bg_hover()))
                                     .transition(press_transition())
-                                    .child(themed_icon(icon!(eye), 13.0, TEXT_SECONDARY.into()))
+                                    .child(themed_icon(icon!(eye), 13.0, text_secondary().into()))
                                     .child(
                                         div()
                                             .text_xs()
@@ -1983,9 +1985,9 @@ fn stat_badge(label: &'static str, val: String, icon: &'static str) -> impl Into
         .px_4()
         .py_2p5()
         .rounded_xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(BORDER_CARD)
+        .border_color(border_card())
         .child(
             div()
                 .size(px(32.0))
@@ -2000,12 +2002,12 @@ fn stat_badge(label: &'static str, val: String, icon: &'static str) -> impl Into
             div()
                 .flex()
                 .flex_col()
-                .child(div().text_xs().text_color(TEXT_TERTIARY).child(label))
+                .child(div().text_xs().text_color(text_tertiary()).child(label))
                 .child(
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(text_primary())
                         .child(val),
                 ),
         )
@@ -2036,13 +2038,13 @@ fn featured_albums_section(
                     div()
                         .text_lg()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(text_primary())
                         .child("精选与专辑推荐"),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(TEXT_TERTIARY)
+                        .text_color(text_tertiary())
                         .child("点击卡片畅享整张专辑"),
                 ),
         )
@@ -2128,14 +2130,14 @@ fn album_card(track: &Track, app: &MusicApp, view: &WeakEntity<MusicApp>) -> imp
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(text_primary())
                         .truncate()
                         .child(track.album.clone()),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(TEXT_SECONDARY)
+                        .text_color(text_secondary())
                         .truncate()
                         .child(track.artist.clone()),
                 ),
@@ -2166,7 +2168,7 @@ fn recent_tracks_section(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl In
                     div()
                         .text_lg()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(text_primary())
                         .child("最近收录歌曲"),
                 )
                 .child(
@@ -2246,7 +2248,7 @@ pub(super) fn track_row(
         .border_color(if is_current {
             theme::accent_red_border()
         } else {
-            BORDER_CARD.into()
+            border_card().into()
         })
         .hover(|s| s.bg(theme::bg_hover()))
         .transition(press_transition())
@@ -2274,14 +2276,14 @@ pub(super) fn track_row(
                                 } else {
                                     gpui::FontWeight::MEDIUM
                                 })
-                                .text_color(if is_current { ACCENT_RED } else { TEXT_PRIMARY })
+                                .text_color(if is_current { ACCENT_RED } else { text_primary() })
                                 .truncate()
                                 .child(track.title.clone()),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(TEXT_SECONDARY)
+                                .text_color(text_secondary())
                                 .truncate()
                                 .child(format!("{} · {}", track.artist, track.album)),
                         ),
@@ -2304,7 +2306,7 @@ pub(super) fn track_row(
                         .justify_center()
                         .rounded_full()
                         .hover(|s| s.bg(theme::bg_active()))
-                        .child(themed_icon(icon!(plus), 14.0, theme::TEXT_TERTIARY.into()))
+                        .child(themed_icon(icon!(plus), 14.0, theme::text_tertiary().into()))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             app_listener(view, move |this, _, _, cx| {
@@ -2315,7 +2317,7 @@ pub(super) fn track_row(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(TEXT_TERTIARY)
+                        .text_color(text_tertiary())
                         .child(format_time(track.duration_ms)),
                 ),
         )
@@ -2335,9 +2337,9 @@ fn empty_state(_app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement
         .justify_center()
         .gap_4()
         .rounded_2xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(BORDER_CARD)
+        .border_color(border_card())
         .child(
             div()
                 .size(px(56.0))
@@ -2352,13 +2354,13 @@ fn empty_state(_app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement
             div()
                 .text_lg()
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(TEXT_PRIMARY)
+                .text_color(text_primary())
                 .child("尚未添加本地歌曲"),
         )
         .child(
             div()
                 .text_sm()
-                .text_color(TEXT_SECONDARY)
+                .text_color(text_secondary())
                 .child("选择一个包含音频的文件夹，音栖岛会自动提取元数据并建立本地音乐索引库"),
         )
         .child(
@@ -2391,7 +2393,7 @@ fn empty_state(_app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement
         .child(
             div()
                 .text_xs()
-                .text_color(TEXT_TERTIARY)
+                .text_color(text_tertiary())
                 .child("全面支持 FLAC、WAV、APE、ALAC、MP3、M4A、AAC、OGG 等高保真无损格式"),
         )
 }

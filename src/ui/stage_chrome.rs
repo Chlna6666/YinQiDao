@@ -31,6 +31,7 @@ fn idle_hidden(app: &MusicApp) -> bool {
         && !app.seeking
         && !app.volume_dragging
         && !app.stage_controls_hovered
+        && !app.queue_drawer_open
 }
 
 /// Whether the retained stage chrome should target full visibility.

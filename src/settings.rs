@@ -63,6 +63,7 @@ pub struct StageLyricsSettings {
     pub font_size: f32,
     pub alignment: StageLyricAlignment,
     pub motion: StageLyricMotion,
+    pub show_translation: bool,
 }
 
 impl Default for StageLyricsSettings {
@@ -71,6 +72,7 @@ impl Default for StageLyricsSettings {
             font_size: 28.0,
             alignment: StageLyricAlignment::Left,
             motion: StageLyricMotion::Full,
+            show_translation: true,
         }
     }
 }
@@ -79,6 +81,53 @@ impl StageLyricsSettings {
     pub fn line_height(&self) -> f32 {
         (self.font_size * 38.0 / 28.0).clamp(26.0, 62.0)
     }
+}
+
+pub const MAX_STAGE_EFFECT_STRENGTH: f32 = 3.0;
+const DEFAULT_STAGE_EFFECT_STRENGTH: f32 = 0.80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StageEffect {
+    CoverBreath,
+    BottomSpectrum,
+    BottomGlow,
+    FluidPulse,
+}
+
+impl StageEffect {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::CoverBreath, Self::BottomSpectrum, Self::BottomGlow, Self::FluidPulse,
+    ];
+
+    pub(crate) fn strength_label(self) -> &'static str {
+        match self {
+            Self::CoverBreath => "呼吸强度",
+            Self::BottomSpectrum => "频谱强度",
+            Self::BottomGlow => "光晕强度",
+            Self::FluidPulse => "流体律动强度",
+        }
+    }
+}
+
+pub(crate) fn normalize_stage_effect_strength(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, MAX_STAGE_EFFECT_STRENGTH)
+    } else {
+        DEFAULT_STAGE_EFFECT_STRENGTH
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+struct StageEffectStrengths {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cover_breath: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bottom_spectrum: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bottom_glow: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fluid_pulse: Option<f32>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -102,9 +151,10 @@ pub struct StageSettings {
     pub spectrum_color: Option<[u8; 3]>,
     #[serde(default)]
     pub bottom_glow_color: Option<[u8; 3]>,
-    /// Shared strength for the audio-reactive glow, spectrum and fluid pulse.
-    #[serde(default = "default_stage_effect_intensity")]
-    pub effect_intensity: f32,
+    /// Fallback for settings saved before each visual effect had its own control.
+    #[serde(rename = "effect_intensity", skip_serializing_if = "Option::is_none")]
+    legacy_effect_intensity: Option<f32>,
+    effect_strengths: StageEffectStrengths,
     /// Height of the bottom spectrum layer in logical pixels.
     #[serde(default = "default_stage_spectrum_height")]
     pub spectrum_height: f32,
@@ -139,7 +189,8 @@ impl Default for StageSettings {
             cover_breath_color: None,
             spectrum_color: None,
             bottom_glow_color: None,
-            effect_intensity: default_stage_effect_intensity(),
+            legacy_effect_intensity: None,
+            effect_strengths: StageEffectStrengths::default(),
             spectrum_height: default_stage_spectrum_height(),
             spectrum_style: SpectrumStyle::Bars,
             spectrum_alignment: SpectrumAlignment::Center,
@@ -151,8 +202,39 @@ impl Default for StageSettings {
     }
 }
 
-fn default_stage_effect_intensity() -> f32 {
-    0.80
+impl StageSettings {
+    pub(crate) fn effect_strength(&self, effect: StageEffect) -> f32 {
+        let strengths = &self.effect_strengths;
+        let value = match effect {
+            StageEffect::CoverBreath => strengths.cover_breath,
+            StageEffect::BottomSpectrum => strengths.bottom_spectrum,
+            StageEffect::BottomGlow => strengths.bottom_glow,
+            StageEffect::FluidPulse => strengths.fluid_pulse,
+        };
+        normalize_stage_effect_strength(
+            value.or(self.legacy_effect_intensity).unwrap_or(DEFAULT_STAGE_EFFECT_STRENGTH),
+        )
+    }
+
+    pub(crate) fn set_effect_strength(&mut self, effect: StageEffect, value: f32) {
+        let strengths = &mut self.effect_strengths;
+        let slot = match effect {
+            StageEffect::CoverBreath => &mut strengths.cover_breath,
+            StageEffect::BottomSpectrum => &mut strengths.bottom_spectrum,
+            StageEffect::BottomGlow => &mut strengths.bottom_glow,
+            StageEffect::FluidPulse => &mut strengths.fluid_pulse,
+        };
+        *slot = Some(normalize_stage_effect_strength(value));
+    }
+
+    fn migrate_effect_strengths(&mut self) {
+        if self.legacy_effect_intensity.is_some() {
+            for effect in StageEffect::ALL {
+                self.set_effect_strength(effect, self.effect_strength(effect));
+            }
+            self.legacy_effect_intensity = None;
+        }
+    }
 }
 
 fn default_stage_spectrum_height() -> f32 {
@@ -190,6 +272,9 @@ pub struct DesktopLyricsConfig {
     pub inactive_color: u32,
     pub translation_color: u32,
     pub background_opacity: f32,
+    /// Prefer the OS compositor backdrop when supported.
+    #[serde(alias = "desktop_refraction")]
+    pub desktop_native_blur: bool,
     pub show_translation: bool,
     pub two_line: bool,
     pub alignment: DesktopLyricsAlignment,
@@ -212,6 +297,7 @@ impl Default for DesktopLyricsConfig {
             inactive_color: 0xf2_f2_f7,
             translation_color: 0xb8_c0_cc,
             background_opacity: 0.22,
+            desktop_native_blur: true,
             show_translation: true,
             two_line: true,
             alignment: DesktopLyricsAlignment::Center,
@@ -341,10 +427,86 @@ fn default_sidebar_my_collapsed() -> Vec<SidebarMyModule> {
     vec![SidebarMyModule::LocalMusic, SidebarMyModule::CloudDrive]
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct PlayerChromeSettings {
+    pub floating_transport: bool,
+    pub liquid_glass: bool,
+    pub liquid_blur: u8,
+    pub frosted_blur: u8,
+    pub floating_width_percent: u8,
+    pub floating_corner_radius: u8,
+}
+
+impl Default for PlayerChromeSettings {
+    fn default() -> Self {
+        Self {
+            floating_transport: false,
+            liquid_glass: false,
+            liquid_blur: 5,
+            frosted_blur: 14,
+            floating_width_percent: 100,
+            floating_corner_radius: 22,
+        }
+    }
+}
+
+impl PlayerChromeSettings {
+    pub const MAX_BLUR: u8 = 32;
+    // Half the 72px floating transport height; larger values render the same shape.
+    pub const MAX_FLOAT_RADIUS: u8 = 36;
+
+    pub fn floating_corner_radius(self) -> u8 {
+        self.floating_corner_radius.min(Self::MAX_FLOAT_RADIUS)
+    }
+
+    pub fn floating_radius_from_slider(ratio: f32) -> u8 {
+        (ratio.clamp(0.0, 1.0) * f32::from(Self::MAX_FLOAT_RADIUS)).round() as u8
+    }
+
+    pub fn floating_width_percent(self) -> u8 {
+        self.floating_width_percent.clamp(60, 100)
+    }
+
+    pub fn blur(self, liquid: bool) -> u8 {
+        if liquid {
+            self.liquid_blur
+        } else {
+            self.frosted_blur
+        }
+        .min(Self::MAX_BLUR)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearancePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnboardingStatus {
+    /// Pre-existing profile without an explicit first-run decision.
+    #[default]
+    Legacy,
+    Pending,
+    Finished,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AppConfig {
     #[serde(default = "current_schema_version")]
     pub schema_version: u32,
+    #[serde(default)]
+    pub interface_language: crate::i18n::Language,
+    #[serde(default)]
+    pub appearance: AppearancePreference,
+    #[serde(default)]
+    pub onboarding: OnboardingStatus,
     #[serde(default)]
     pub music_dirs: Vec<PathBuf>,
     #[serde(default = "default_volume")]
@@ -363,6 +525,8 @@ pub struct AppConfig {
     pub desktop_lyrics: DesktopLyricsConfig,
     #[serde(default)]
     pub stage: StageSettings,
+    #[serde(default)]
+    pub player_chrome: PlayerChromeSettings,
     #[serde(default)]
     pub lyrics_shortcuts: LyricsShortcutSettings,
     #[serde(default)]
@@ -486,6 +650,9 @@ impl AppConfigV1 {
         let spatial_defaults = SpatialSettings::default();
         AppConfig {
             schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
+            interface_language: crate::i18n::Language::default(),
+            appearance: AppearancePreference::System,
+            onboarding: OnboardingStatus::Legacy,
             music_dirs: self.music_dirs,
             volume: self.volume,
             output_device: self.output_device,
@@ -502,6 +669,7 @@ impl AppConfigV1 {
             transition: TrackTransitionSettings::default(),
             desktop_lyrics: DesktopLyricsConfig::default(),
             stage: StageSettings::default(),
+            player_chrome: PlayerChromeSettings::default(),
             lyrics_shortcuts: LyricsShortcutSettings::default(),
             repeat: self.repeat,
             shuffle: self.shuffle,
@@ -575,6 +743,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             schema_version: CURRENT_CONFIG_SCHEMA_VERSION,
+            interface_language: crate::i18n::Language::default(),
+            appearance: AppearancePreference::System,
+            onboarding: OnboardingStatus::Pending,
             music_dirs: Vec::new(),
             volume: default_volume(),
             output_device: None,
@@ -584,6 +755,7 @@ impl Default for AppConfig {
             transition: TrackTransitionSettings::default(),
             desktop_lyrics: DesktopLyricsConfig::default(),
             stage: StageSettings::default(),
+            player_chrome: PlayerChromeSettings::default(),
             lyrics_shortcuts: LyricsShortcutSettings::default(),
             repeat: RepeatMode::Off,
             shuffle: false,
@@ -616,11 +788,7 @@ fn normalize_visual_config(config: &mut AppConfig) {
     } else if config.blur_radius > MAX_BLUR_RADIUS {
         config.blur_radius = MAX_BLUR_RADIUS;
     }
-    if !config.stage.effect_intensity.is_finite() {
-        config.stage.effect_intensity = default_stage_effect_intensity();
-    } else {
-        config.stage.effect_intensity = config.stage.effect_intensity.clamp(0.0, 1.5);
-    }
+    config.stage.migrate_effect_strengths();
     if !config.stage.spectrum_height.is_finite() {
         config.stage.spectrum_height = default_stage_spectrum_height();
     } else {
@@ -703,6 +871,7 @@ impl ConfigStore {
                 );
                 let mut guarded = AppConfig::default();
                 guarded.schema_version = version;
+                guarded.onboarding = OnboardingStatus::Legacy;
                 Ok(guarded)
             }
         }
@@ -747,6 +916,22 @@ mod tests {
 
     use super::*;
     use crate::model::{SpatialMotionMode, TransitionMode};
+
+    #[test]
+    fn player_glass_blur_defaults_and_bounds() {
+        let legacy: PlayerChromeSettings =
+            toml::from_str("floating_transport = true\nliquid_glass = true").unwrap();
+        assert!(legacy.floating_transport && legacy.liquid_glass);
+        assert_eq!((legacy.blur(true), legacy.blur(false)), (5, 14));
+        let adjusted = PlayerChromeSettings {
+            liquid_blur: 0,
+            frosted_blur: 255,
+            ..legacy
+        };
+        let saved = toml::to_string(&adjusted).unwrap();
+        let loaded: PlayerChromeSettings = toml::from_str(&saved).unwrap();
+        assert_eq!((loaded.blur(true), loaded.blur(false)), (0, 32));
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         let suffix = SystemTime::now()
@@ -795,7 +980,8 @@ mod tests {
         config.stage.cover_breath_color = Some([220, 140, 12]);
         config.stage.spectrum_color = Some([12, 220, 140]);
         config.stage.bottom_glow_color = Some([140, 12, 220]);
-        config.stage.effect_intensity = 1.1;
+        config.stage.set_effect_strength(StageEffect::BottomGlow, 2.7);
+        config.stage.set_effect_strength(StageEffect::BottomSpectrum, 0.0);
         config.stage.spectrum_height = 150.0;
         config.stage.spectrum_style = SpectrumStyle::Curve;
         config.stage.spectrum_alignment = SpectrumAlignment::Right;
@@ -832,7 +1018,10 @@ mod tests {
         assert_eq!(restored.stage.cover_breath_color, Some([220, 140, 12]));
         assert_eq!(restored.stage.spectrum_color, Some([12, 220, 140]));
         assert_eq!(restored.stage.bottom_glow_color, Some([140, 12, 220]));
-        assert!((restored.stage.effect_intensity - 1.1).abs() < f32::EPSILON);
+        assert_eq!(restored.stage.effect_strength(StageEffect::BottomGlow), 2.7);
+        assert_eq!(restored.stage.effect_strength(StageEffect::BottomSpectrum), 0.0);
+        assert_eq!(restored.stage.effect_strength(StageEffect::CoverBreath), 0.8);
+        assert_eq!(restored.stage.effect_strength(StageEffect::FluidPulse), 0.8);
         assert_eq!(restored.stage.spectrum_height, 150.0);
         assert_eq!(restored.stage.spectrum_style, SpectrumStyle::Curve);
         assert_eq!(restored.stage.spectrum_alignment, SpectrumAlignment::Right);
@@ -841,6 +1030,23 @@ mod tests {
         assert!(restored.stage.bottom_glow);
         assert_eq!(restored.stage.glow_height, 160.0);
         fs::remove_file(path).expect("cleanup");
+    }
+
+    #[test]
+    fn legacy_stage_gain_seeds_each_effect_and_remains_independent() {
+        let mut stage: StageSettings = toml::from_str(
+            "effect_intensity = 1.1\n[effect_strengths]\nbottom_spectrum = 2.6\n",
+        ).unwrap();
+        stage.migrate_effect_strengths();
+        assert_eq!(stage.effect_strength(StageEffect::CoverBreath), 1.1);
+        assert_eq!(stage.effect_strength(StageEffect::BottomSpectrum), 2.6);
+        stage.set_effect_strength(StageEffect::BottomGlow, f32::NAN);
+        stage.set_effect_strength(StageEffect::FluidPulse, 9.0);
+        assert_eq!(stage.effect_strength(StageEffect::BottomGlow), 0.8);
+        assert_eq!(stage.effect_strength(StageEffect::FluidPulse), 3.0);
+        assert_eq!(stage.effect_strength(StageEffect::BottomSpectrum), 2.6);
+        let saved = toml::to_string(&stage).unwrap();
+        assert!(!saved.contains("effect_intensity"));
     }
 
     #[test]

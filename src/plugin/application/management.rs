@@ -13,6 +13,13 @@ use super::{
     runtime_ports,
 };
 
+#[path = "management/builtin.rs"]
+mod builtin;
+pub(crate) use builtin::{
+    BuiltinPlugin, BuiltinPluginStatus, authorize_builtin_plugin_network,
+    builtin_plugin_network_domains, builtin_plugin_status, install_builtin_plugin,
+};
+
 #[path = "management/zip_import.rs"]
 mod zip_import;
 
@@ -55,6 +62,7 @@ pub enum PluginInstallStatus {
 pub struct PluginImportCandidate {
     pub source_path: PathBuf,
     pub package_dir: PathBuf,
+    manifest_name: String,
     pub plugin_id: String,
     pub name: String,
     pub version: String,
@@ -93,10 +101,10 @@ fn manager() -> Result<std::sync::Arc<PluginPackageManager>> {
 /// 按 Host 包变更 generation 缓存的来源显示名映射；列表/行渲染可每帧调用而不重复克隆目录。
 pub fn provider_display_labels() -> std::collections::BTreeMap<String, String> {
     use std::sync::Mutex;
-    type ProviderLabelCache = (u64, std::collections::BTreeMap<String, String>);
+    type ProviderLabelCache = ((u64, &'static str), std::collections::BTreeMap<String, String>);
     static CACHE: std::sync::OnceLock<Mutex<Option<ProviderLabelCache>>> =
         std::sync::OnceLock::new();
-    let revision = runtime_ports::package_mutation_generation();
+    let revision = (runtime_ports::package_mutation_generation(), crate::i18n::locale_tag());
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock()
         && let Some((cached_revision, labels)) = guard.as_ref()
@@ -121,9 +129,8 @@ pub fn quality_profiles_for(
     super::host::catalog::global()
         .and_then(|host| {
             host.read().ok().and_then(|host| {
-                host.catalog()
-                    .provider(plugin_id, provider_id)
-                    .map(|provider| provider.quality_profiles.clone())
+                let plugin = host.catalog().plugin(plugin_id)?;
+                Some(plugin.quality_profiles(plugin.provider(provider_id)?, crate::i18n::locale_tag()))
             })
         })
         .unwrap_or_default()
@@ -155,10 +162,32 @@ pub fn provider_display_names() -> Result<std::collections::BTreeMap<String, Str
         for descriptor in &plugin.manifest.providers {
             names
                 .entry(descriptor.id.clone())
-                .or_insert_with(|| descriptor.display_name.clone());
+                .or_insert_with(|| plugin.provider_display_name(descriptor, crate::i18n::locale_tag()).to_owned());
         }
     }
     Ok(names)
+}
+
+/// Resolve cached plugin rows against the current locale at paint time.
+pub(crate) fn localized_plugin_name(plugin_id: &str, fallback: &str) -> String {
+    super::host::catalog::global()
+        .and_then(|host| {
+            let host = host.read().ok()?;
+            let plugin = host.catalog().plugin(plugin_id)?;
+            Some(plugin.display_name(crate::i18n::locale_tag()).to_owned())
+        })
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Resolve a provider label without modifying provider ids or provider-owned metadata.
+pub(crate) fn localized_provider_name(plugin_id: &str, provider_id: &str, fallback: &str) -> String {
+    super::host::catalog::global()
+        .and_then(|host| {
+            let host = host.read().ok()?;
+            let plugin = host.catalog().plugin(plugin_id)?;
+            Some(plugin.provider_display_name(plugin.provider(provider_id)?, crate::i18n::locale_tag()).to_owned())
+        })
+        .unwrap_or_else(|| fallback.to_owned())
 }
 
 pub fn list_installed() -> Result<Vec<PluginSummary>> {
@@ -197,7 +226,7 @@ pub fn import_candidate(candidate: &PluginImportCandidate) -> Result<PluginImpor
     // The source could change while the confirmation dialog is open.
     let current = inspect_plugin_file(&candidate.source_path)?;
     if current.plugin_id != candidate.plugin_id
-        || current.name != candidate.name
+        || current.manifest_name != candidate.manifest_name
         || current.version != candidate.version
         || current.component_file != candidate.component_file
         || current.component_bytes != candidate.component_bytes
@@ -416,6 +445,16 @@ pub fn inspect_plugin_file(file_path: &Path) -> Result<PluginImportCandidate> {
     let package: super::host::catalog::PluginPackageFile = toml::from_str(&manifest_content)
         .with_context(|| format!("解析插件清单失败: {}", manifest_path.display()))?;
 
+    use super::host::catalog::{localized_value, validate_localizations};
+    validate_localizations(&package.manifest, &package.localizations)?;
+    let locale = crate::i18n::locale_tag();
+    let display_name = localized_value(&package.localizations, locale, |t| t.name.as_deref())
+        .unwrap_or(&package.manifest.name)
+        .to_owned();
+    let description = localized_value(&package.localizations, locale, |t| t.description.as_deref())
+        .unwrap_or(&package.manifest.description)
+        .to_owned();
+
     if package.manifest.name.trim().is_empty() {
         bail!("插件清单中的 name 不能为空");
     }
@@ -479,7 +518,9 @@ pub fn inspect_plugin_file(file_path: &Path) -> Result<PluginImportCandidate> {
         .iter()
         .map(|p| PluginCandidateProvider {
             id: p.id.clone(),
-            display_name: p.display_name.clone(),
+            display_name: localized_value(&package.localizations, locale, |t| {
+                t.providers.get(&p.id)?.display_name.as_deref()
+            }).unwrap_or(&p.display_name).to_owned(),
             capabilities: p
                 .capabilities
                 .iter()
@@ -499,9 +540,10 @@ pub fn inspect_plugin_file(file_path: &Path) -> Result<PluginImportCandidate> {
         source_path: canonical,
         package_dir,
         plugin_id: package.manifest.id,
-        name: package.manifest.name,
+        manifest_name: package.manifest.name,
+        name: display_name,
         version: package.manifest.version,
-        description: package.manifest.description,
+        description,
         homepage: package.manifest.homepage,
         component_file: package.component,
         component_bytes: comp_meta.len(),

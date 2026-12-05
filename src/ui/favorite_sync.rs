@@ -83,7 +83,7 @@ pub(super) async fn read_complete(route: &PluginRoute) -> anyhow::Result<Vec<Rem
     const PAGE: u16 = 200;
     const MAX_PAGES: usize = 26;
 
-    let frontend = crate::plugin::frontend::global().ok_or_else(|| anyhow!("插件前端未初始化"))?;
+    let frontend = crate::plugin::frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-60badd", "插件前端未初始化")))?;
     for attempt in 0..2 {
         let mut all = Vec::new();
         let mut seen = HashSet::new();

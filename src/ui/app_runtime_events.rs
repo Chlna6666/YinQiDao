@@ -257,11 +257,12 @@ fn apply_runtime_event(app: &mut MusicApp, event: &AppRuntimeEvent, cx: &mut Con
         AppRuntimeEvent::Audio(AudioUiEvent::Error(error)) => {
             app.clear_pending_track_ack_on_error(cx);
             app.status.clone_from(error);
+            crate::desktop::playback_error(cx);
             cx.notify();
         }
         AppRuntimeEvent::LibraryChanged => {
             app.artwork_missing.clear();
-            app.refresh_tracks_async(cx, Some("歌库已更新".into()));
+            app.refresh_tracks_async(cx, Some(crate::i18n::text("ui-library-updated-9fee12", "歌库已更新").into()));
         }
         AppRuntimeEvent::SystemMedia(event) => apply_system_media_event(app, event, cx),
     }

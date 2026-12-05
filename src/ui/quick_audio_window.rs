@@ -49,7 +49,7 @@ pub(super) fn open(parent: Entity<MusicApp>, cx: &mut Context<MusicApp>) -> Resu
     #[cfg(windows)]
     {
         options.titlebar = Some(gpui::TitlebarOptions {
-            title: Some("实时音效调节".into()),
+            title: Some(crate::i18n::text("ui-live-audio-effects-fced32","实时音效调节").into()),
             appears_transparent: true,
             ..Default::default()
         });
@@ -120,8 +120,8 @@ impl Render for QuickAudioView {
             .unwrap_or_else(|| {
                 div()
                     .p_5()
-                    .text_color(theme::TEXT_SECONDARY)
-                    .child("播放器已关闭")
+                    .text_color(theme::text_secondary())
+                    .child(crate::i18n::text("ui-the-player-has-closed-d29c0b", "播放器已关闭"))
                     .into_any_element()
             });
 
@@ -131,7 +131,7 @@ impl Render for QuickAudioView {
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .bg(theme::BG_CANVAS)
+            .bg(theme::bg_canvas())
             // Dedicated 38px chrome: no duplicate OS caption above this row.
             .child(
                 div()
@@ -142,9 +142,9 @@ impl Render for QuickAudioView {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .bg(theme::BG_CANVAS)
+                    .bg(theme::bg_canvas())
                     .border_b_1()
-                    .border_color(theme::BORDER_HAIRLINE)
+                    .border_color(theme::border_hairline())
                     .child(
                         div()
                             .id("quick-audio-title-drag")
@@ -158,8 +158,8 @@ impl Render for QuickAudioView {
                                 div()
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme::TEXT_SECONDARY)
-                                    .child("实时音效调节"),
+                                    .text_color(theme::text_secondary())
+                                    .child(crate::i18n::text("ui-live-audio-effects-fced32", "实时音效调节")),
                             )
                             .on_mouse_down(gpui::MouseButton::Left, |event, window, _cx| {
                                 if event.click_count >= 2 {
@@ -219,19 +219,19 @@ impl Render for QuickAudioView {
                     .pt_4()
                     .pb_4()
                     .border_b_1()
-                    .border_color(theme::BORDER_HAIRLINE)
+                    .border_color(theme::border_hairline())
                     .child(
                         div()
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(theme::TEXT_PRIMARY)
-                            .child("音效控制"),
+                            .text_color(theme::text_primary())
+                            .child(crate::i18n::text("ui-audio-effects-b2b213", "音效控制")),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme::TEXT_SECONDARY)
-                            .child("均衡器与空间音效 · 与主播放器实时同步"),
+                            .text_color(theme::text_secondary())
+                            .child(crate::i18n::text("ui-equalizer-and-spatial-audio-syncs-live-with-0c513f", "均衡器与空间音效 · 与主播放器实时同步")),
                     ),
             )
             .child(
@@ -258,7 +258,7 @@ fn quick_audio_window_button(
         .rounded_full()
         .bg(color)
         .border_1()
-        .border_color(theme::BORDER_HAIRLINE)
+        .border_color(theme::border_hairline())
         .cursor_pointer()
         .occlude()
         .window_control_area(WindowControlArea::Client)

@@ -2,7 +2,7 @@ use std::sync::{Mutex, OnceLock};
 
 use gpui::{Context, IntoElement, div, prelude::*, px};
 
-use super::{components, plugin_settings, route, shell, theme};
+use super::{components, plugin_settings, shell, theme};
 use shell::MusicApp;
 
 #[path = "plugin/service_accounts.rs"]
@@ -47,15 +47,13 @@ pub(crate) fn workspace() -> SettingsWorkspace {
         .unwrap_or(SettingsWorkspace::Preferences)
 }
 
-pub(crate) fn select_workspace(target: SettingsWorkspace, cx: &mut Context<MusicApp>) {
+pub(super) fn set_workspace(target: SettingsWorkspace) {
     if let Ok(mut workspace) = SETTINGS_WORKSPACE
         .get_or_init(|| Mutex::new(SettingsWorkspace::Preferences))
         .lock()
     {
         *workspace = target;
     }
-    route::navigate_to(cx, route::AppRoute::Settings);
-    cx.notify();
 }
 
 pub(crate) fn render_quick_audio_content(
@@ -86,7 +84,7 @@ pub(super) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
         .min_h(px(0.0))
         .flex()
         .flex_col()
-        .bg(theme::BG_CANVAS)
+        .bg(theme::bg_canvas())
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body))
         .into_any_element()
 }

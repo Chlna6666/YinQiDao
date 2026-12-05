@@ -549,12 +549,13 @@ impl gpui::Render for DesktopLyricsView {
                     tint: [1.0, 1.0, 1.0],
                     transmission: 0.0,
                     droplet_blend: 9.0,
+                    interaction: 0.0,
                     host_blur_px: 18.0,
                 },
                 (logical_width, logical_height),
                 window.scale_factor(),
                 &[],
-                desktop_window_backdrop(),
+                desktop_window_backdrop(false),
                 false,
             ));
         }

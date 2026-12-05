@@ -4,7 +4,7 @@ use gpui::{
 };
 
 use crate::audio::{AudioDebugSnapshot, AudioDebugStage};
-use crate::ui::theme::{STAGE_BG, STAGE_BG_SUNKEN, TEXT_SECONDARY, TEXT_TERTIARY, dark};
+use crate::ui::theme::{STAGE_BG, STAGE_BG_SUNKEN, text_secondary, text_tertiary, dark};
 
 const DB_FLOOR: f32 = -120.0;
 
@@ -37,7 +37,7 @@ pub(super) fn stage_card(
                         .text_color(accent)
                         .child(title),
                 )
-                .child(div().text_xs().text_color(TEXT_TERTIARY).child(subtitle)),
+                .child(div().text_xs().text_color(text_tertiary()).child(subtitle)),
         )
         .child(metric_row([
             ("Peak", format_db(stage.peak_dbfs)),
@@ -70,7 +70,7 @@ pub(super) fn analysis_sections(snapshot: AudioDebugSnapshot) -> gpui::Div {
         .flex_col()
         .gap_4()
         .child(panel(
-            "频谱 A/B/C · 20 Hz → Nyquist-safe",
+            crate::i18n::text("ui-spectrum-a-b-c-20-hz-to-nyquist-349b7e", "频谱 A/B/C · 20 Hz → Nyquist-safe"),
             Some(format!(
                 "ΔRMS EQ {:+.2} dB · Spatial {:+.2} dB",
                 snapshot.eq.rms_dbfs - snapshot.source.rms_dbfs,
@@ -178,7 +178,7 @@ fn panel(title: &'static str, subtitle: Option<String>, body: gpui::AnyElement) 
         .gap_3()
         .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title));
     if let Some(subtitle) = subtitle {
-        header = header.child(div().text_xs().text_color(TEXT_TERTIARY).child(subtitle));
+        header = header.child(div().text_xs().text_color(text_tertiary()).child(subtitle));
     }
 
     div()
@@ -221,7 +221,7 @@ fn metric(label: &'static str, value: String) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap_0p5()
-        .child(div().text_xs().text_color(TEXT_SECONDARY).child(label))
+        .child(div().text_xs().text_color(text_secondary()).child(label))
         .child(
             div()
                 .text_sm()

@@ -9,7 +9,7 @@ use crate::{
         stage_effect_color,
     },
     model::PlaybackState,
-    settings::{SpectrumAlignment, SpectrumStyle},
+    settings::{SpectrumAlignment, SpectrumStyle, StageEffect},
 };
 
 use super::{player_stage::stage_cover_bounds, shell::MusicApp};
@@ -70,11 +70,13 @@ impl Render for StageAudioEffectsView {
         let breath_color = stage_effect_color(palette, settings.cover_breath_color);
         let spectrum_color = stage_effect_color(palette, settings.spectrum_color);
         let glow_color = stage_effect_color(palette, settings.bottom_glow_color);
-        let intensity = settings.effect_intensity;
+        let breath = settings.effect_strength(StageEffect::CoverBreath);
+        let spectrum = settings.effect_strength(StageEffect::BottomSpectrum);
+        let glow = settings.effect_strength(StageEffect::BottomGlow);
         let frame = visualizer::latest();
         let viewport_bounds = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), viewport);
         let mut layer = div().absolute().inset_0();
-        if settings.cover_breath {
+        if settings.cover_breath && breath > 0.0 {
             layer = layer.child(shader_effect_canvas(
                 ShaderKind::StageBreath,
                 self.breath_effect_id,
@@ -83,14 +85,14 @@ impl Render for StageAudioEffectsView {
                     cover,
                     viewport_bounds,
                     breath_color,
-                    intensity,
+                    breath,
                     [0.0, 1.0, 0.0, 0.0, 0.0],
                 ),
                 None,
                 true,
             ));
         }
-        if settings.bottom_glow {
+        if settings.bottom_glow && glow > 0.0 {
             layer = layer.child(
                 div()
                     .absolute()
@@ -106,7 +108,7 @@ impl Render for StageAudioEffectsView {
                             cover,
                             viewport_bounds,
                             glow_color,
-                            intensity,
+                            glow,
                             [0.0, 1.0, 0.0, 0.0, 0.0],
                         ),
                         None,
@@ -114,7 +116,7 @@ impl Render for StageAudioEffectsView {
                     )),
             );
         }
-        if settings.bottom_spectrum {
+        if settings.bottom_spectrum && spectrum > 0.0 {
             const BAND_GAP: f32 = 6.0;
             let band_count = settings.spectrum_bands.clamp(16, 64) as f32;
             let bar_width = settings.spectrum_bar_width.clamp(2.0, 64.0);
@@ -153,7 +155,7 @@ impl Render for StageAudioEffectsView {
                         cover,
                         viewport_bounds,
                         spectrum_color,
-                        intensity,
+                        spectrum,
                         [bar_width, cell_width, style, band_count, alignment],
                     ),
                     None,

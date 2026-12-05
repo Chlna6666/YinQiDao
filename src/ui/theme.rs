@@ -1,13 +1,31 @@
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{Easing, Hsla, Rgba, Styled, Svg, Transition, TransitionProperty, hsla, px, rgb, svg};
 
 // ============================================================================
-// 色彩 · 浅色页面（Apple Music Light & Clean Premium Palette）
+// 色彩 · 桌面界面（亮色与暗色语义调色板）
 // 语义：ACCENT 交互强调 / BG 分层表面 / BORDER 发丝边界 / TEXT 文字层级
 // ============================================================================
+
+// Appearance is process-wide by design: all GPUI app windows share one setting.
+static DARK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_dark(dark: bool) -> bool {
+    DARK.swap(dark, Ordering::Relaxed) != dark
+}
+
+#[inline]
+pub fn is_dark() -> bool {
+    DARK.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn color(light: u32, dark: u32) -> Rgba {
+    rgb(if is_dark() { dark } else { light })
+}
 
 /// Apple Music 标志性纯正红
 pub const ACCENT_RED: Rgba = rgb(0xfa_23_3b);
@@ -28,6 +46,9 @@ pub fn accent_red_border() -> Hsla {
 
 /// 强调色柔和高亮底（选中播放列表药丸），比 muted 更实的粉底
 pub fn accent_red_soft() -> Hsla {
+    if is_dark() {
+        return rgb(0x49_24_32).into();
+    }
     hsla(348.0, 0.90, 0.95, 1.0)
 }
 
@@ -38,6 +59,9 @@ pub fn accent_red_soft_border() -> Hsla {
 
 /// 语义状态前景/底色（成功/警告/错误），供状态药丸与提示组件使用
 pub fn success_fg() -> Hsla {
+    if is_dark() {
+        return rgb(0x6f_d5_91).into();
+    }
     hsla(140.0, 0.45, 0.36, 1.0)
 }
 
@@ -46,6 +70,9 @@ pub fn success_tint(alpha: f32) -> Hsla {
 }
 
 pub fn warning_fg() -> Hsla {
+    if is_dark() {
+        return rgb(0xff_c0_62).into();
+    }
     hsla(38.0, 0.75, 0.36, 1.0)
 }
 
@@ -58,6 +85,9 @@ pub fn error_tint(alpha: f32) -> Hsla {
 }
 
 pub fn info_fg() -> Hsla {
+    if is_dark() {
+        return rgb(0x75_b4_ff).into();
+    }
     hsla(210.0, 0.75, 0.45, 1.0)
 }
 
@@ -75,34 +105,58 @@ pub const TRAFFIC_LIGHT_RED: Rgba = rgb(0xff_5f_56);
 pub const TRAFFIC_LIGHT_AMBER: Rgba = rgb(0xff_bd_2e);
 pub const TRAFFIC_LIGHT_GREEN: Rgba = rgb(0x27_c9_3f);
 
-/// 页面基准底色 (暖调浅灰，苹果桌面级纯净表面)
-pub const BG_CANVAS: Rgba = rgb(0xf5_f5_f7);
-pub const BG_CANVAS_ALT: Rgba = rgb(0xf0_f0_f3);
+/// 页面基准底色
+pub fn bg_canvas() -> Rgba {
+    color(0xf5_f5_f7, 0x14_15_18)
+}
+pub fn bg_canvas_alt() -> Rgba {
+    color(0xf0_f0_f3, 0x19_1a_1f)
+}
 
 /// 侧边栏微半透明磨砂底色
-pub const BG_SIDEBAR: Rgba = rgb(0xf4_f5_f8);
+pub fn bg_sidebar() -> Rgba {
+    color(0xf4_f5_f8, 0x1b_1c_21)
+}
 
-/// 高层级卡片与面板白底 (Elevated Card)
-pub const BG_CARD: Rgba = rgb(0xff_ff_ff);
+/// 高层级卡片与面板
+pub fn bg_card() -> Rgba {
+    color(0xff_ff_ff, 0x23_24_2a)
+}
 
-/// 叠放提示的奶白卡片与后层淡玫瑰洗色（Toast stack fan-out）。
-pub const TOAST_CARD: Rgba = rgb(0xff_fa_f8);
-pub const TOAST_WASH: Rgba = rgb(0xf8_d3_dc);
+/// 叠放提示的卡片与后层洗色（Toast stack fan-out）。
+pub fn toast_card() -> Rgba {
+    color(0xff_fa_f8, 0x2c_23_28)
+}
+pub fn toast_wash() -> Rgba {
+    color(0xf8_d3_dc, 0x4a_29_37)
+}
 
 pub fn bg_card_transparent() -> Hsla {
+    if is_dark() {
+        return hsla(0.66, 0.09, 0.14, 0.82);
+    }
     hsla(0.0, 0.0, 1.0, 0.78)
 }
 
 /// 交互状态背景
 pub fn bg_hover() -> Hsla {
+    if is_dark() {
+        return hsla(0.0, 0.0, 1.0, 0.075);
+    }
     hsla(220.0, 0.12, 0.92, 0.70)
 }
 
 pub fn bg_active() -> Hsla {
+    if is_dark() {
+        return hsla(0.0, 0.0, 1.0, 0.13);
+    }
     hsla(220.0, 0.16, 0.88, 0.85)
 }
 
 pub fn bg_pill() -> Hsla {
+    if is_dark() {
+        return rgb(0x2c_2d_35).into();
+    }
     hsla(220.0, 0.10, 0.94, 1.0)
 }
 
@@ -112,13 +166,23 @@ pub fn transparent() -> Hsla {
 }
 
 /// 发丝级边框与微弱分割线 (Hairline divider)
-pub const BORDER_HAIRLINE: Rgba = rgb(0xe6_e7_eb);
-pub const BORDER_CARD: Rgba = rgb(0xec_ee_f2);
+pub fn border_hairline() -> Rgba {
+    color(0xe6_e7_eb, 0x36_37_40)
+}
+pub fn border_card() -> Rgba {
+    color(0xec_ee_f2, 0x30_31_39)
+}
 
 /// 文字色彩层级 (Apple Typography Hierarchy)
-pub const TEXT_PRIMARY: Rgba = rgb(0x1d_1d_1f); // 高雅深灰黑 (非粗暴纯黑)
-pub const TEXT_SECONDARY: Rgba = rgb(0x86_86_8b); // 经典次级辅助中性灰
-pub const TEXT_TERTIARY: Rgba = rgb(0xa1_a1_a6); // 轻量提示灰
+pub fn text_primary() -> Rgba {
+    color(0x1d_1d_1f, 0xf3_f3_f5)
+}
+pub fn text_secondary() -> Rgba {
+    color(0x86_86_8b, 0xad_ae_b8)
+}
+pub fn text_tertiary() -> Rgba {
+    color(0xa1_a1_a6, 0x8d_8f_9a)
+}
 pub const TEXT_WHITE: Rgba = rgb(0xff_ff_ff);
 
 // ============================================================================
@@ -223,18 +287,42 @@ pub const DURATION_STANDARD: Duration = Duration::from_millis(150);
 pub const DURATION_EMPHASIZED: Duration = Duration::from_millis(220);
 pub const DURATION_LAYOUT: Duration = Duration::from_millis(300);
 
+/// Small, reversible changes within an existing surface.
+pub const DURATION_FACE: Duration = Duration::from_millis(160);
+pub const DURATION_POPOVER: Duration = Duration::from_millis(180);
+
+pub fn prefers_reduced_motion() -> bool {
+    crate::window_platform::prefers_reduced_motion()
+}
+
 /// 按钮点击压感过渡
 pub fn press_transition() -> Transition {
-    Transition::new(DURATION_FAST)
+    let duration = if prefers_reduced_motion() {
+        Duration::from_millis(1)
+    } else {
+        DURATION_FAST
+    };
+    Transition::new(duration)
         .ease(Easing::OutCubic)
         .properties([TransitionProperty::Opacity, TransitionProperty::Transform])
 }
 
 /// 悬停色彩平滑过渡
 pub fn hover_transition() -> Transition {
+    if prefers_reduced_motion() {
+        return Transition::new(Duration::from_millis(1)).properties([
+            TransitionProperty::Opacity,
+            TransitionProperty::Color,
+            TransitionProperty::Transform,
+        ]);
+    }
     Transition::new(DURATION_STANDARD)
         .ease(Easing::OutCubic)
-        .properties([TransitionProperty::Opacity, TransitionProperty::Transform])
+        .properties([
+            TransitionProperty::Opacity,
+            TransitionProperty::Color,
+            TransitionProperty::Transform,
+        ])
 }
 
 /// 按压缩放 token（收敛历史 0.90–0.995 九档）
@@ -292,7 +380,7 @@ impl SampledMotion {
         }
     }
 
-    fn sample(&self, now: Instant) -> f32 {
+    pub fn sample(&self, now: Instant) -> f32 {
         let Some(started_at) = self.started_at else {
             return self.value;
         };
@@ -306,6 +394,10 @@ impl SampledMotion {
     }
 
     /// 重定向到 0/1 目标；返回 true 表示开启了新的运动段。
+    pub fn jump_to(&mut self, visible: bool) {
+        *self = Self::new(self.base_duration, self.ease, visible);
+    }
+
     pub fn set_target(&mut self, visible: bool) -> bool {
         let target = if visible { 1.0 } else { 0.0 };
         if (self.to - target).abs() <= 0.001 {

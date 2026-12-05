@@ -48,7 +48,7 @@ pub(crate) fn apple_fluid_params(
         audio[0].clamp(0.0, 1.0),
         audio[1].clamp(0.0, 1.0),
         audio[2].clamp(0.0, 1.0),
-        audio_intensity.clamp(0.0, 1.5),
+        crate::settings::normalize_stage_effect_strength(audio_intensity),
     ];
 
     ShaderParams16::from_columns([
@@ -60,9 +60,13 @@ pub(crate) fn apple_fluid_params(
     .with_extra(extra)
 }
 
+const PALETTE_FADE: Duration = Duration::from_millis(360);
+
 pub(crate) struct AppleFluidView {
     track_id: i64,
     palette: Option<ArtworkPalette>,
+    field_track_id: i64,
+    palette_transition: Option<(ArtworkPalette, Instant)>,
     dynamic: bool,
     blur_radius: f32,
     fluid_color: Option<[u8; 3]>,
@@ -97,6 +101,8 @@ impl AppleFluidView {
         Self {
             track_id: 0,
             palette: None,
+            field_track_id: 0,
+            palette_transition: None,
             dynamic: true,
             blur_radius: 16.0,
             fluid_color: None,
@@ -132,8 +138,17 @@ impl AppleFluidView {
             || self.fluid_color != fluid_color
             || (self.audio_intensity - audio_intensity).abs() > f32::EPSILON
             || visibility_changed;
+        let now = Instant::now();
         if self.stage_visible && !stage_visible {
-            self.freeze_animation_clock(Instant::now());
+            self.freeze_animation_clock(now);
+        }
+        if !self.stage_visible || !stage_visible {
+            self.field_track_id = track_id;
+            self.palette_transition = None;
+        } else if self.palette != palette {
+            // The palette often arrives a frame or more after the track ID. Fade from
+            // the currently displayed color, including when the previous fade is in flight.
+            self.palette_transition = Some((self.displayed_palette(now), now));
         }
         self.track_id = track_id;
         self.palette = palette;
@@ -159,6 +174,14 @@ impl AppleFluidView {
         cx.notify();
     }
 
+    fn displayed_palette(&self, now: Instant) -> ArtworkPalette {
+        let target = self.palette.clone().unwrap_or_default();
+        self.palette_transition.as_ref().map_or_else(
+            || target.clone(),
+            |(from, started)| blend_palette(from, &target, now.saturating_duration_since(*started)),
+        )
+    }
+
     fn start_clock(&mut self, interval: Duration, cx: &mut Context<Self>) {
         if self.timer_started {
             return;
@@ -169,8 +192,9 @@ impl AppleFluidView {
             loop {
                 Timer::after(interval).await;
                 let Ok(active) = this.update(cx, |this, cx| {
-                    let active =
-                        this.stage_visible && this.dynamic && this.playing && !this.minimized;
+                    let active = this.stage_visible
+                        && !this.minimized
+                        && ((this.dynamic && this.playing) || this.palette_transition.is_some());
                     if active {
                         cx.notify();
                     } else {
@@ -186,6 +210,18 @@ impl AppleFluidView {
             }
         })
         .detach();
+    }
+}
+
+fn blend_palette(from: &ArtworkPalette, to: &ArtworkPalette, elapsed: Duration) -> ArtworkPalette {
+    let phase = (elapsed.as_secs_f32() / PALETTE_FADE.as_secs_f32()).clamp(0.0, 1.0);
+    let t = phase * phase * (3.0 - 2.0 * phase);
+    ArtworkPalette {
+        dominant_rgb: mix_rgb(from.dominant_rgb, to.dominant_rgb, t),
+        secondary_rgb: mix_rgb(from.secondary_rgb, to.secondary_rgb, t),
+        dark_ambient_rgb: mix_rgb(from.dark_ambient_rgb, to.dark_ambient_rgb, t),
+        brightness: from.brightness + (to.brightness - from.brightness) * t,
+        mask_alpha: from.mask_alpha + (to.mask_alpha - from.mask_alpha) * t,
     }
 }
 
@@ -242,7 +278,6 @@ impl Render for AppleFluidView {
             // transport: paused freezes the current phase, resumed playback
             // continues it. Drive the retained view at the display's own cadence,
             // not a fixed 60 Hz poll.
-            self.start_clock(self.frame_interval, cx);
             if self.running_since.is_none() {
                 self.running_since = Some(now);
             }
@@ -257,7 +292,17 @@ impl Render for AppleFluidView {
         } else {
             Default::default()
         };
-        let mut palette = self.palette.clone().unwrap_or_default();
+        if self
+            .palette_transition
+            .as_ref()
+            .is_some_and(|(_, started)| now.saturating_duration_since(*started) >= PALETTE_FADE)
+        {
+            self.palette_transition = None;
+        }
+        if running || (self.stage_visible && !self.minimized && self.palette_transition.is_some()) {
+            self.start_clock(self.frame_interval, cx);
+        }
+        let mut palette = self.displayed_palette(now);
         if let Some([red, green, blue]) = self.fluid_color {
             let tint = [red, green, blue];
             palette.dominant_rgb = mix_rgb(palette.dominant_rgb, tint, 0.55);
@@ -267,7 +312,7 @@ impl Render for AppleFluidView {
             ShaderKind::Fluid,
             self.effect_id,
             apple_fluid_params(
-                self.track_id,
+                self.field_track_id,
                 Some(&palette),
                 self.current_animation_seconds(now),
                 self.dynamic,
@@ -280,7 +325,6 @@ impl Render for AppleFluidView {
             running,
         );
 
-        let palette = self.palette.clone().unwrap_or_default();
         let dark = ((palette.dark_ambient_rgb[0] as u32) << 16)
             | ((palette.dark_ambient_rgb[1] as u32) << 8)
             | palette.dark_ambient_rgb[2] as u32;
@@ -313,6 +357,21 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn stage_palette_has_exact_endpoints_and_smooth_midpoint() {
+        let a = ArtworkPalette::default();
+        let b = ArtworkPalette {
+            dominant_rgb: [250, 250, 250],
+            ..a.clone()
+        };
+        assert_eq!(blend_palette(&a, &b, Duration::ZERO), a);
+        assert_eq!(blend_palette(&a, &b, PALETTE_FADE), b);
+        assert_eq!(
+            blend_palette(&a, &b, PALETTE_FADE / 2).dominant_rgb,
+            [235, 145, 155]
+        );
+    }
 
     #[test]
     fn fluid_clock_follows_transport_and_visibility() {

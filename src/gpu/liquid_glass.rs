@@ -11,10 +11,10 @@
 //!   screen-space refraction, dispersion and optional blur.
 //! * [`LiquidGlassBackdrop::HostCompositor`] asks the host (for example GPUI's
 //!   native backdrop-blur primitive) to supply the blurred scene; the shader
-//!   draws only optical highlights over it.
+//!   draws the translucent material and highlights over it.
 //! * [`LiquidGlassBackdrop::Unavailable`] is the standalone transparent-window
 //!   path. The window transmits the real desktop through the OS compositor;
-//!   the material is an optical decoration and is never claimed to refract the
+//!   the material is a translucent optical decoration and is never claimed to refract the
 //!   desktop. No CPU pixels are captured or uploaded.
 
 use std::sync::Arc;
@@ -60,6 +60,8 @@ pub(crate) enum LiquidGlassBackdrop {
     Texture(Arc<ShaderBackdrop>),
     /// The host compositor already sampled the scene behind this element.
     HostCompositor,
+    /// The operating system has already blurred the desktop behind the window.
+    NativeCompositor,
     /// No sampleable backdrop exists. Optical decoration only.
     Unavailable,
 }
@@ -69,29 +71,42 @@ impl LiquidGlassBackdrop {
         match self {
             Self::Texture(_) => 1.0,
             Self::HostCompositor => 2.0,
+            Self::NativeCompositor => 3.0,
             Self::Unavailable => 0.0,
         }
     }
 }
 
-/// Backdrop capability for the standalone transparent desktop-lyrics window.
-///
-/// DWM composites that NOACTIVATE HWND after this application submits its
-/// swapchain. The pinned Nova renderer-extension device exposes neither the DWM
-/// shared surface nor shared-texture import, so a shader cannot sample the
-/// external desktop, and this project does not fall back to GPU readback or CPU
-/// pixel copies. The honest result is the explicit optical-decoration mode: the
-/// OS transmits the real desktop through the window and the material adds only
-/// light. Callers must not describe this path as desktop refraction.
-pub(crate) fn desktop_window_backdrop() -> LiquidGlassBackdrop {
-    LiquidGlassBackdrop::Unavailable
+/// The system compositor prepares the native material behind the window.
+/// In either mode the shader receives no desktop texture and never samples
+/// other windows. It only contributes the GPU glaze and rim light.
+pub(crate) fn desktop_window_backdrop(native_blur: bool) -> LiquidGlassBackdrop {
+    if native_blur {
+        LiquidGlassBackdrop::NativeCompositor
+    } else {
+        LiquidGlassBackdrop::Unavailable
+    }
+}
+
+/// Shared by the real popup and the visual GPU regression fixture.
+pub(crate) fn desktop_glass_style(opacity: f32, interaction: f32) -> LiquidGlassStyle {
+    LiquidGlassStyle {
+        opacity,
+        thickness: 26.0,
+        bevel_width: 22.0,
+        tint: [0.76, 0.87, 1.0],
+        transmission: 0.90,
+        reflection: 1.35,
+        interaction,
+        ..LiquidGlassStyle::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LiquidGlassStyle {
     pub shape: LiquidGlassShape,
     pub corner_radius: f32,
-    /// Body strength, 0..=0.85. In transparent mode this only adds white light.
+    /// Material strength, 0..=0.85. Zero leaves the underlying scene unchanged.
     pub opacity: f32,
     /// Base height amplitude. Participates in the analytic height field.
     pub thickness: f32,
@@ -112,6 +127,8 @@ pub(crate) struct LiquidGlassStyle {
     pub droplet_blend: f32,
     /// Host-compositor blur radius used only by [`LiquidGlassBackdrop::HostCompositor`].
     pub host_blur_px: f32,
+    /// 0 = idle, 0.55 = hovering, 1 = pressed.
+    pub interaction: f32,
 }
 
 impl Default for LiquidGlassStyle {
@@ -135,8 +152,22 @@ impl Default for LiquidGlassStyle {
             transmission: 0.0,
             droplet_blend: 9.0,
             host_blur_px: 18.0,
+            interaction: 0.0,
         }
     }
+}
+
+/// Keep the shader rim aligned with Windows' compositor-controlled radius.
+pub(crate) fn desktop_window_glass_style(
+    opacity: f32,
+    interaction: f32,
+    native_blur: bool,
+) -> LiquidGlassStyle {
+    let mut style = desktop_glass_style(opacity, interaction);
+    if cfg!(windows) && native_blur {
+        style.corner_radius = 8.0;
+    }
+    style
 }
 
 /// Draws the unified glass + droplet material as one retained Nova draw.
@@ -152,7 +183,9 @@ pub(crate) fn liquid_glass_view(
     let params = liquid_glass_params(style, logical_size, device_scale, droplets, &backdrop);
     let texture = match &backdrop {
         LiquidGlassBackdrop::Texture(texture) => Some(texture.clone()),
-        LiquidGlassBackdrop::HostCompositor | LiquidGlassBackdrop::Unavailable => None,
+        LiquidGlassBackdrop::HostCompositor
+        | LiquidGlassBackdrop::NativeCompositor
+        | LiquidGlassBackdrop::Unavailable => None,
     };
     let canvas = shader_effect_canvas(ShaderKind::LiquidGlass, effect_id, params, texture, running);
 
@@ -178,9 +211,9 @@ pub(crate) fn liquid_glass_params(
 ) -> ShaderParams16 {
     let (backdrop_origin, backdrop_size) = match backdrop {
         LiquidGlassBackdrop::Texture(backdrop) => (backdrop.origin_in_overlay, backdrop.size),
-        LiquidGlassBackdrop::HostCompositor | LiquidGlassBackdrop::Unavailable => {
-            ([0.0, 0.0], [0.0, 0.0])
-        }
+        LiquidGlassBackdrop::HostCompositor
+        | LiquidGlassBackdrop::NativeCompositor
+        | LiquidGlassBackdrop::Unavailable => ([0.0, 0.0], [0.0, 0.0]),
     };
 
     let mut extra = [[0.0_f32; 4]; SHADER_EXTRA_COLUMNS];
@@ -201,8 +234,9 @@ pub(crate) fn liquid_glass_params(
         style.roughness.clamp(0.0, 1.0),
         style.f0_scale.clamp(0.0, 2.0),
         style.reflection.clamp(0.0, 2.0),
-        device_scale.max(1.0),
+        device_scale.max(0.5),
     ];
+    extra[11][0] = style.interaction.clamp(0.0, 1.0);
     for (index, droplet) in droplets.iter().take(count).enumerate() {
         extra[3 + index] = [
             droplet.centre[0],
@@ -294,6 +328,23 @@ mod tests {
     }
 
     #[test]
+    fn native_desktop_blur_does_not_bind_a_desktop_texture() {
+        let blur = desktop_window_backdrop(true);
+        let plain = desktop_window_backdrop(false);
+        assert!(matches!(blur, LiquidGlassBackdrop::NativeCompositor));
+        assert!(matches!(plain, LiquidGlassBackdrop::Unavailable));
+        let params = liquid_glass_params(
+            &desktop_glass_style(0.22, 0.0),
+            (760.0, 148.0),
+            1.5,
+            &[],
+            &blur,
+        );
+        assert_eq!(params.extra()[0][3], 3.0);
+        assert_eq!(params.columns()[2], [0.0; 4]);
+    }
+
+    #[test]
     fn shape_kind_reaches_the_shader_without_rescaling_geometry() {
         let params = liquid_glass_params(
             &LiquidGlassStyle {
@@ -334,6 +385,15 @@ mod optical_invariants {
     }
 
     #[test]
+    fn quintic_has_no_curvature_step_at_either_edge() {
+        let curvature = |t: f32| 60.0 * t * (1.0 - t) * (1.0 - 2.0 * t);
+        assert_eq!(curvature(0.0), 0.0);
+        assert_eq!(curvature(1.0), 0.0);
+        assert!(curvature(0.00001).abs() < 0.001);
+        assert!(curvature(0.99999).abs() < 0.001);
+    }
+
+    #[test]
     fn quartic_droplet_cap_has_finite_slope() {
         let mut maximum = 0.0_f32;
         for step in 0..=10_000 {
@@ -363,11 +423,11 @@ mod optical_invariants {
     fn premultiplied_decoration_output_never_exceeds_alpha() {
         for opacity in [0.0_f32, 0.22, 0.5, 0.85] {
             for reflection in [0.0_f32, 0.05, 0.4, 0.95] {
-                let body_alpha = opacity * 0.10;
+                let body_alpha = opacity * 0.94;
                 let reflection_alpha = reflection * (1.0 - body_alpha);
                 let alpha = body_alpha + reflection_alpha;
-                let rgb = body_alpha + reflection_alpha;
-                assert!(rgb <= alpha + 1e-5);
+                let rgb = 0.17 * body_alpha + reflection_alpha;
+                assert!(rgb >= 0.0 && rgb <= alpha + 1e-5);
             }
         }
     }

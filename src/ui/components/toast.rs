@@ -25,7 +25,7 @@ use gpui::{
 };
 use lucide_gpui::icon;
 
-use crate::ui::theme::{self, ACCENT_RED, INFO_BLUE, SUCCESS_GREEN, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::ui::theme::{self, ACCENT_RED, INFO_BLUE, SUCCESS_GREEN, text_primary, text_secondary};
 
 const TOAST_W: f32 = 300.0;
 const TOAST_H: f32 = 56.0;
@@ -245,7 +245,7 @@ impl ToastStack {
             44.0
         };
         let accent = kind_color(entry.kind);
-        let card_bg = theme::TOAST_CARD.blend(theme::TOAST_WASH.alpha(tuck.clamp(0.0, 1.0)));
+        let card_bg = theme::toast_card().blend(theme::toast_wash().alpha(tuck.clamp(0.0, 1.0)));
         let close_hovered = self.close_hovered == Some(entry.id);
 
         div()
@@ -310,14 +310,14 @@ impl ToastStack {
                         div()
                             .text_size(px(14.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(TEXT_PRIMARY)
+                            .text_color(text_primary())
                             .truncate()
                             .child(entry.title.clone()),
                     )
                     .child(
                         div()
                             .text_size(px(13.0))
-                            .text_color(TEXT_SECONDARY)
+                            .text_color(text_secondary())
                             .truncate()
                             .child(entry.message.clone()),
                     ),
@@ -407,7 +407,7 @@ impl ToastStack {
                     .absolute()
                     .inset_0()
                     .rounded_full()
-                    .bg(theme::TOAST_WASH)
+                    .bg(theme::toast_wash())
                     .opacity(if hovered { 1.0 } else { 0.0 })
                     .transition(
                         Transition::new(Duration::from_millis(CLOSE_HOVER_SECS))
@@ -425,9 +425,9 @@ impl ToastStack {
                         icon!(x),
                         14.0,
                         if hovered {
-                            TEXT_PRIMARY.into()
+                            text_primary().into()
                         } else {
-                            TEXT_SECONDARY.into()
+                            text_secondary().into()
                         },
                     )),
             )

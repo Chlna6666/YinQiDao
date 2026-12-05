@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Component, Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
@@ -19,6 +19,7 @@ const PLUGIN_ACCOUNT_STORE_SCHEMA_VERSION: u32 = 1;
 const PLUGIN_ACCOUNT_STORE_FILE: &str = "plugin-accounts.json";
 const MAX_IDENTIFIER_BYTES: usize = 128;
 const MAX_MANIFEST_NAME_BYTES: usize = 256;
+const MAX_PACKAGE_LOCALES: usize = 16;
 const MAX_MANIFEST_VERSION_BYTES: usize = 128;
 const MAX_MANIFEST_DESCRIPTION_BYTES: usize = 8 * 1_024;
 const MAX_MANIFEST_HOMEPAGE_BYTES: usize = 2 * 1_024;
@@ -40,7 +41,45 @@ pub(crate) struct PluginPackageFile {
     pub(crate) component: String,
     #[serde(flatten)]
     pub(crate) manifest: PluginManifest,
+    #[serde(default)]
+    pub(crate) localizations: PackageLocalizations,
 }
+
+/// Presentation-only translations. Routing, capability, and permission data live in the manifest.
+pub(crate) type PackageLocalizations = BTreeMap<egpui::manifest::LocaleId, PackageTranslation>;
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PackageTranslation {
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
+    #[serde(default)]
+    pub(crate) providers: BTreeMap<String, ProviderTranslation>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProviderTranslation {
+    pub(crate) display_name: Option<String>,
+    #[serde(default)]
+    quality_labels: BTreeMap<String, String>,
+}
+
+pub(crate) fn localized_value<'a>(
+    translations: &'a PackageLocalizations,
+    mut locale: &str,
+    find: impl Fn(&'a PackageTranslation) -> Option<&'a str>,
+) -> Option<&'a str> {
+    loop {
+        if let Ok(id) = egpui::manifest::LocaleId::new(locale)
+            && let Some(label) = translations.get(&id).and_then(&find)
+        {
+            return Some(label);
+        }
+        (locale, _) = locale.rsplit_once('-')?;
+    }
+}
+
 
 fn default_package_schema_version() -> u32 {
     PLUGIN_PACKAGE_SCHEMA_VERSION
@@ -51,9 +90,32 @@ pub struct InstalledPlugin {
     pub package_dir: PathBuf,
     pub component_path: PathBuf,
     pub manifest: PluginManifest,
+    pub(crate) localizations: PackageLocalizations,
 }
 
 impl InstalledPlugin {
+    pub(crate) fn display_name(&self, locale: &str) -> &str {
+        localized_value(&self.localizations, locale, |translation| translation.name.as_deref())
+            .unwrap_or(&self.manifest.name)
+    }
+
+    pub(crate) fn provider_display_name<'a>(&'a self, provider: &'a ProviderDescriptor, locale: &str) -> &'a str {
+        localized_value(&self.localizations, locale, |translation| {
+            translation.providers.get(&provider.id)?.display_name.as_deref()
+        }).unwrap_or(&provider.display_name)
+    }
+
+    pub(crate) fn quality_profiles(&self, provider: &ProviderDescriptor, locale: &str) -> Vec<crate::plugin::abi::StreamQualityProfile> {
+        provider.quality_profiles.iter().cloned().map(|mut profile| {
+            if let Some(label) = localized_value(&self.localizations, locale, |translation| {
+                translation.providers.get(&provider.id)?.quality_labels.get(&profile.id).map(String::as_str)
+            }) {
+                profile.label = label.to_owned();
+            }
+            profile
+        }).collect()
+    }
+
     pub fn provider(&self, provider_id: &str) -> Option<&ProviderDescriptor> {
         self.manifest
             .providers
@@ -165,7 +227,7 @@ impl PluginCatalog {
     }
 }
 
-fn load_plugin_package(package_dir: &Path, descriptor_path: &Path) -> Result<InstalledPlugin> {
+pub(super) fn load_plugin_package(package_dir: &Path, descriptor_path: &Path) -> Result<InstalledPlugin> {
     let content = fs::read_to_string(descriptor_path)
         .with_context(|| format!("读取插件清单失败: {}", descriptor_path.display()))?;
     let package: PluginPackageFile = toml::from_str(&content)
@@ -179,6 +241,7 @@ fn load_plugin_package(package_dir: &Path, descriptor_path: &Path) -> Result<Ins
         );
     }
     validate_manifest(&package.manifest)?;
+    validate_localizations(&package.manifest, &package.localizations)?;
 
     let package_dir_name = package_dir
         .file_name()
@@ -223,7 +286,36 @@ fn load_plugin_package(package_dir: &Path, descriptor_path: &Path) -> Result<Ins
         package_dir: canonical_package_dir,
         component_path: canonical_component,
         manifest: package.manifest,
+        localizations: package.localizations,
     })
+}
+
+pub(crate) fn validate_localizations(manifest: &PluginManifest, locales: &PackageLocalizations) -> Result<()> {
+    if locales.len() > MAX_PACKAGE_LOCALES {
+        bail!("too many plugin locales (max {MAX_PACKAGE_LOCALES})");
+    }
+    let invalid = |text: &str, max| text.trim().is_empty() || text.len() > max || text.contains('\0');
+    for (locale, data) in locales {
+        if data.name.as_deref().is_some_and(|s| invalid(s, MAX_MANIFEST_NAME_BYTES))
+            || data.description.as_deref().is_some_and(|s| invalid(s, MAX_MANIFEST_DESCRIPTION_BYTES))
+        {
+            bail!("invalid localized plugin name or description for {locale}");
+        }
+        for (provider_id, labels) in &data.providers {
+            let Some(provider) = manifest.providers.iter().find(|provider| provider.id == *provider_id) else {
+                bail!("unknown localized provider {provider_id} for {locale}");
+            };
+            if labels.display_name.as_deref().is_some_and(|s| invalid(s, MAX_PROVIDER_DISPLAY_NAME_BYTES)) {
+                bail!("invalid localized provider name for {provider_id} ({locale})");
+            }
+            for (id, label) in &labels.quality_labels {
+                if invalid(label, 80) || !provider.quality_profiles.iter().any(|profile| profile.id == *id) {
+                    bail!("invalid localized quality label {id} for {provider_id} ({locale})");
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
@@ -1137,6 +1229,33 @@ auth_methods = ["qr_code"]
         assert!(provider.auth_methods.contains(&AuthMethod::CustomForm));
 
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn plugin_package_localization_falls_back_per_field() {
+        let package: PluginPackageFile = toml::from_str(include_str!("../../../plugins/netease/plugin.toml")).unwrap();
+        validate_localizations(&package.manifest, &package.localizations).unwrap();
+        let plugin = InstalledPlugin {
+            package_dir: PathBuf::new(), component_path: PathBuf::new(),
+            manifest: package.manifest, localizations: package.localizations,
+        };
+        let provider = plugin.provider("netease").unwrap();
+        assert_eq!(plugin.display_name("en-GB"), "NetEase Music");
+        assert_eq!(plugin.display_name("zh-CN"), "网易云音乐");
+        assert_eq!(plugin.provider_display_name(provider, "en-US"), "NetEase Music");
+        let english = plugin.quality_profiles(provider, "en");
+        assert_eq!(english[0].id, "standard");
+        assert_eq!(english[0].label, "Standard · 128 kbps");
+        assert_eq!(english[4].label, provider.quality_profiles[4].label); // untranslated Hi-Res
+    }
+
+    #[test]
+    fn plugin_package_localization_cannot_invent_provider_or_quality_ids() {
+        let mut package: PluginPackageFile = toml::from_str(include_str!("../../../plugins/qqmusic/plugin.toml")).unwrap();
+        let locale = egpui::manifest::LocaleId::new("en").unwrap();
+        package.localizations.get_mut(&locale).unwrap().providers.get_mut("qqmusic").unwrap()
+            .quality_labels.insert("nonexistent".to_owned(), "Invalid".to_owned());
+        assert!(validate_localizations(&package.manifest, &package.localizations).is_err());
     }
 
     #[test]

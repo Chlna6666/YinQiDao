@@ -31,7 +31,7 @@ use crate::{
 use super::{
     app_runtime_events, app_ui_events,
     components::{
-        scrollbar::{scrollbar_geometry, scrollbar_progress_for_pointer},
+        scrollbar::{scrollbar_geometry_with_thumb_limit, scrollbar_progress_for_pointer},
         sortable_header::SortState,
         toast::{ToastAction, ToastKind, ToastStack},
     },
@@ -148,7 +148,7 @@ async fn load_online_lyrics_cached_or_remote(
     }
 
     let frontend =
-        crate::plugin::frontend::global().ok_or_else(|| anyhow!("插件前端尚未初始化"))?;
+        crate::plugin::frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
     let result = frontend.lyrics_for_route(&route, &source).await?;
     let Some(document) = result.value else {
         return Ok(None);
@@ -206,6 +206,16 @@ pub(crate) struct OnlinePlaylistQueue {
     pub current_index: usize,
 }
 
+struct NavigationSnapshot {
+    page: AppPage,
+    tab: LibraryTab,
+    query: String,
+    workspace: settings_page::SettingsWorkspace,
+    home_offset: gpui::Point<gpui::Pixels>,
+    playlist: Option<OnlinePlaylistViewData>,
+    playlist_request: u64,
+}
+
 pub struct MusicApp {
     pub(crate) config_store: ConfigStore,
     pub(crate) config: AppConfig,
@@ -217,6 +227,7 @@ pub struct MusicApp {
     pub(crate) track_index_by_id: Arc<HashMap<TrackId, usize>>,
     pub(crate) output_devices: Vec<crate::audio::OutputDeviceInfo>,
     pub(crate) page: AppPage,
+    navigation_history: route::BackStack<NavigationSnapshot>,
     pub(crate) library_tab: LibraryTab,
     pub(crate) search: String,
     pub(crate) search_active: bool,
@@ -234,6 +245,8 @@ pub struct MusicApp {
     /// never raise a toast.
     toast_stack: Option<Entity<ToastStack>>,
     pub(crate) scan_in_progress: bool,
+    pub(super) onboarding: Option<super::onboarding::Session>,
+    appearance_subscription: Option<gpui::Subscription>,
     pub(crate) last_scan: Option<ScanReport>,
     pub(crate) position_ms: u64,
     pub(crate) snapshot: PlayerSnapshot,
@@ -284,6 +297,7 @@ pub struct MusicApp {
     pub(crate) queue_drawer_open: bool,
     pub(crate) queue_drawer_motion: theme::SampledMotion,
     pub(crate) queue_drawer_epoch: u64,
+    queue_drawer_focus: Option<(gpui::FocusHandle, Option<gpui::FocusHandle>)>,
     /// Hovered artwork index; only cover enter/leave changes it (no per-frame polling).
     pub(crate) queue_drawer_hovered_cover: Option<usize>,
     /// Dedicated persistent scroll positions for each queue source. The drawer
@@ -303,6 +317,8 @@ pub struct MusicApp {
     /// Pointer offset inside the scrollbar thumb captured on press, so
     /// grabbing the thumb does not snap it under the pointer center.
     sidebar_scroll_grab: Option<f32>,
+    sidebar_collapsed: bool,
+    sidebar_motion: theme::SampledMotion,
     pub(crate) home_scroll: gpui::ScrollHandle,
     pub(crate) track_info_scroll: gpui::ScrollHandle,
     pub(crate) stage_settings_tab: super::stage_settings_panel::StageSettingsTab,
@@ -373,10 +389,12 @@ pub struct MusicApp {
     pub(crate) home_carousel_index: usize,
     pub(crate) home_carousel_previous_index: usize,
     pub(crate) home_carousel_hovered: bool,
+    pub(crate) home_playlist_hovered: bool,
     pub(crate) home_feature_hovered: Option<usize>,
+    pub(crate) home_feature_motion: [theme::SampledMotion; home::FEATURE_CARD_COUNT],
+    pub(crate) home_carousel_preview: bool,
     pub(crate) home_playlist_index: usize,
     pub(crate) home_playlist_previous_index: usize,
-    pub(crate) home_playlist_hovered: bool,
     home_feature_previews: HashMap<usize, Vec<crate::plugin::abi::RemoteTrack>>,
     home_feature_preview_loading: HashSet<usize>,
     pub(crate) online_search_results: Vec<(
@@ -451,20 +469,38 @@ pub struct MusicApp {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct HomePageRenderKey {
     active: bool,
+    sidebar_collapsed: bool,
+    floating_transport: bool,
     content_revision: u64,
     scan_in_progress: bool,
     has_online_plugins: bool,
     online_authenticated: bool,
+    carousel: [(usize, usize); 2],
+    feature_hovered: Option<usize>,
+    carousel_hover: [bool; 2],
+    hovered_preview_len: Option<usize>,
     current_track: Option<TrackId>,
 }
 
 fn home_page_render_key(app: &MusicApp) -> HomePageRenderKey {
     HomePageRenderKey {
         active: app.page == AppPage::Home,
+        sidebar_collapsed: app.sidebar_collapsed,
+        floating_transport: app.config.player_chrome.floating_transport,
         content_revision: app.ui_content_revision,
         scan_in_progress: app.scan_in_progress,
         has_online_plugins: app.has_online_plugins,
         online_authenticated: app.online_authenticated,
+        carousel: [
+            (app.home_carousel_index, app.home_carousel_previous_index),
+            (app.home_playlist_index, app.home_playlist_previous_index),
+        ],
+        feature_hovered: app.home_feature_hovered,
+        carousel_hover: [app.home_carousel_hovered, app.home_playlist_hovered],
+        hovered_preview_len: app
+            .home_feature_hovered
+            .and_then(|index| app.feature_preview(index))
+            .map(<[_]>::len),
         current_track: app.snapshot.current_track.as_ref().map(|track| track.id),
     }
 }
@@ -608,6 +644,8 @@ fn stage_ease_in_out_cubic(progress: f32) -> f32 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LibraryPageRenderKey {
     active: bool,
+    sidebar_collapsed: bool,
+    floating_transport: bool,
     content_revision: u64,
     status_fingerprint: u64,
     search_fingerprint: u64,
@@ -620,6 +658,8 @@ struct LibraryPageRenderKey {
 fn library_page_render_key(app: &MusicApp) -> LibraryPageRenderKey {
     LibraryPageRenderKey {
         active: app.page == AppPage::Library,
+        sidebar_collapsed: app.sidebar_collapsed,
+        floating_transport: app.config.player_chrome.floating_transport,
         content_revision: app.ui_content_revision,
         status_fingerprint: text_fingerprint(&app.status),
         search_fingerprint: text_fingerprint(&app.search),
@@ -637,6 +677,8 @@ struct HomePage {
     /// Rebuild catalog aggregates only after a library content revision.
     /// GPUI layout invalidation of other widgets must not rescan all tracks.
     catalog_cache: Option<((u64, usize), home::HomeLibrarySummary)>,
+    last_viewport_width: Option<gpui::Pixels>,
+    bounds_subscription: Option<Subscription>,
     _subscription: Subscription,
     _ui_subscription: Subscription,
 }
@@ -679,14 +721,63 @@ impl HomePage {
             last_key: initial_key,
             refresh_pending: false,
             catalog_cache: None,
+            last_viewport_width: None,
+            bounds_subscription: None,
             _subscription: subscription,
             _ui_subscription: ui_subscription,
         }
     }
 }
 
+const SIDEBAR_MAX_WIDTH: f32 = 236.0;
+const HEADER_BRAND_MIN_WIDTH: f32 = 104.0;
+
+fn sidebar_full_width(viewport_width: f32) -> f32 {
+    (viewport_width * 0.215).round().clamp(192.0, SIDEBAR_MAX_WIDTH)
+}
+
+fn sidebar_visible_width(app: &MusicApp, viewport_width: f32, now: std::time::Instant) -> f32 {
+    (sidebar_full_width(viewport_width) * app.sidebar_motion.sample(now)).round()
+}
+
+fn header_brand_icon() -> std::sync::Arc<[u8]> {
+    static ICON: std::sync::OnceLock<std::sync::Arc<[u8]>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| std::sync::Arc::from(&include_bytes!("../../assets/brand/app-icon.png")[..]))
+        .clone()
+}
+
+fn header_brand_width(sidebar_width: f32) -> f32 {
+    sidebar_width.max(HEADER_BRAND_MIN_WIDTH)
+}
+pub(super) const APP_HEADER_HEIGHT: f32 = 56.0;
+// Share one visual axis without growing the title bar or shrinking its drag region.
+const APP_HEADER_TOP_PADDING: f32 = 8.0;
+const APP_HEADER_CAPTION_SIZE: f32 = 30.0;
+const APP_HEADER_SEARCH_INSET: f32 = 24.0;
+const APP_HEADER_BACK_WIDTH: f32 = 32.0;
+const APP_HEADER_CONTROL_GAP: f32 = 8.0;
+const APP_HEADER_SEARCH_MAX: f32 = 216.0;
+
+fn header_search_width(viewport_width: f32, brand_width: f32) -> f32 {
+    let preferred = (viewport_width * 0.175).clamp(144.0, APP_HEADER_SEARCH_MAX);
+    let available = viewport_width - brand_width - APP_HEADER_SEARCH_INSET
+        - APP_HEADER_BACK_WIDTH - APP_HEADER_CONTROL_GAP - 252.0;
+    preferred.min(available.max(112.0)).round()
+}
+
 impl Render for HomePage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_viewport_width = Some(window.viewport_size().width);
+        if self.bounds_subscription.is_none() {
+            self.bounds_subscription =
+                Some(cx.observe_window_bounds(window, |this, window, cx| {
+                    if this.last_key.active
+                        && this.last_viewport_width != Some(window.viewport_size().width)
+                    {
+                        cx.notify();
+                    }
+                }));
+        }
         let Some(parent) = self.parent.upgrade() else {
             return div().into_any_element();
         };
@@ -707,6 +798,18 @@ impl Render for HomePage {
             .as_ref()
             .expect("HomePage catalog cache must be populated")
             .1;
+        let now = std::time::Instant::now();
+        if self.last_key.active && app.sidebar_motion.deadline().is_some_and(|end| now < end) {
+            window.request_invalidation_for(cx.entity_id(), now + Duration::from_millis(16), cx);
+        }
+        if self.last_key.active
+            && app
+                .home_feature_motion
+                .iter()
+                .any(|motion| motion.deadline().is_some_and(|deadline| now < deadline))
+        {
+            window.request_invalidation_for(cx.entity_id(), now + Duration::from_millis(16), cx);
+        }
         home::render(app, &self.parent, cx, catalog)
     }
 }
@@ -715,6 +818,8 @@ struct LibraryPage {
     parent: WeakEntity<MusicApp>,
     last_key: LibraryPageRenderKey,
     refresh_pending: bool,
+    last_viewport_width: Option<gpui::Pixels>,
+    bounds_subscription: Option<Subscription>,
     _subscription: Subscription,
 }
 
@@ -747,6 +852,8 @@ impl LibraryPage {
             parent: parent.downgrade(),
             last_key: initial_key,
             refresh_pending: false,
+            last_viewport_width: None,
+            bounds_subscription: None,
             _subscription: subscription,
         }
     }
@@ -754,18 +861,46 @@ impl LibraryPage {
 
 impl Render for LibraryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_viewport_width = Some(window.viewport_size().width);
+        if self.bounds_subscription.is_none() {
+            self.bounds_subscription = Some(cx.observe_window_bounds(window, |this, window, cx| {
+                if this.last_key.active && this.last_viewport_width != Some(window.viewport_size().width) {
+                    cx.notify();
+                }
+            }));
+        }
         let Some(parent) = self.parent.upgrade() else {
             return div().into_any_element();
         };
         let viewport_width = f32::from(window.viewport_size().width);
         let app = parent.read(cx);
-        library_page::render(app, &self.parent, cx, viewport_width)
+        let content_width = if matches!(app.library_tab, LibraryTab::Albums | LibraryTab::Artists) {
+            let now = std::time::Instant::now();
+            let animating = app.sidebar_motion.deadline().is_some_and(|deadline| {
+                if deadline <= now {
+                    return false;
+                }
+                window.request_invalidation_for(cx.entity_id(), deadline, cx);
+                true
+            });
+            // Keep virtual grid rows stable while the sidebar moves. Change
+            // the number of columns once, not on every intermediate frame.
+            viewport_width - if !app.sidebar_collapsed || animating {
+                sidebar_full_width(viewport_width)
+            } else {
+                0.0
+            }
+        } else {
+            viewport_width
+        };
+        library_page::render(app, &self.parent, cx, content_width)
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct OnlinePlaylistRenderKey {
     active: bool,
+    floating_transport: bool,
     playlist_title: Option<String>,
     tracks_count: usize,
     loading: bool,
@@ -778,6 +913,7 @@ struct OnlinePlaylistRenderKey {
 fn online_playlist_render_key(app: &MusicApp) -> OnlinePlaylistRenderKey {
     OnlinePlaylistRenderKey {
         active: app.page == AppPage::OnlinePlaylist,
+        floating_transport: app.config.player_chrome.floating_transport,
         playlist_title: app.active_online_playlist.as_ref().map(|p| p.title.clone()),
         tracks_count: app
             .active_online_playlist
@@ -860,6 +996,10 @@ impl MusicApp {
     pub fn new(async_ready: bool) -> Self {
         let config_store = ConfigStore::discover()
             .unwrap_or_else(|_| ConfigStore::from_path(PathBuf::from("config.toml")));
+        Self::from_config_store(async_ready, config_store)
+    }
+
+    pub(crate) fn from_config_store(async_ready: bool, config_store: ConfigStore) -> Self {
         let config = config_store.load().unwrap_or_default();
         let online_cache = if cfg!(test) {
             crate::online_cache::OnlineCache::disabled()
@@ -1082,7 +1222,11 @@ impl MusicApp {
                 }
             }
         }
+        let onboarding = (config.onboarding == crate::settings::OnboardingStatus::Pending)
+            .then(super::onboarding::Session::default);
         let mut app = Self {
+            onboarding,
+            appearance_subscription: None,
             config_store,
             config,
             online_cache,
@@ -1093,6 +1237,7 @@ impl MusicApp {
             track_index_by_id,
             output_devices,
             page: AppPage::Home,
+            navigation_history: route::BackStack::default(),
             library_tab: LibraryTab::Songs,
             search: String::new(),
             search_active: false,
@@ -1156,6 +1301,7 @@ impl MusicApp {
                 false,
             ),
             queue_drawer_epoch: 0,
+            queue_drawer_focus: None,
             queue_drawer_hovered_cover: None,
             queue_drawer_online_scroll: gpui::UniformListScrollHandle::new(),
             queue_drawer_local_scroll: gpui::UniformListScrollHandle::new(),
@@ -1164,6 +1310,10 @@ impl MusicApp {
             online_playlist_list_identity: None,
             online_playlist_scroll_grab: None,
             sidebar_scroll: gpui::ScrollHandle::new(),
+            sidebar_collapsed: false,
+            sidebar_motion: theme::SampledMotion::new(
+                Duration::from_millis(220), theme::ease_out_cubic, true,
+            ),
             sidebar_scroll_grab: None,
             home_scroll: gpui::ScrollHandle::new(),
             track_info_scroll: gpui::ScrollHandle::new(),
@@ -1220,10 +1370,14 @@ impl MusicApp {
             home_carousel_index: 0,
             home_carousel_previous_index: 0,
             home_carousel_hovered: false,
+            home_playlist_hovered: false,
             home_feature_hovered: None,
+            home_feature_motion: std::array::from_fn(|_| {
+                theme::SampledMotion::new(theme::DURATION_FACE, theme::ease_out_cubic, false)
+            }),
+            home_carousel_preview: false,
             home_playlist_index: 0,
             home_playlist_previous_index: 0,
-            home_playlist_hovered: false,
             home_feature_previews: HashMap::new(),
             home_feature_preview_loading: HashSet::new(),
             online_search_results: Vec::new(),
@@ -1381,6 +1535,11 @@ impl MusicApp {
         }
         self.active_modal = Some(modal);
         cx.notify();
+    }
+
+    pub(crate) fn open_stage_background_settings(&mut self, cx: &mut Context<Self>) {
+        self.stage_settings_tab = super::stage_settings_panel::StageSettingsTab::Background;
+        self.open_modal(super::components::modal::GlobalModal::StageSettings, cx);
     }
 
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
@@ -1557,12 +1716,13 @@ impl MusicApp {
         self.stage_transition_start_armed = false;
 
         let distance = (target - current).abs();
-        if distance <= 0.001 {
+        if distance <= 0.001 || theme::prefers_reduced_motion() {
             self.stage_progress = target;
             self.stage_animating = false;
             if !open {
                 self.finalize_stage_close_route(cx);
             }
+            cx.notify();
             return;
         }
         self.stage_transition_duration = Duration::from_secs_f32(
@@ -1660,10 +1820,16 @@ impl MusicApp {
         }
         self.queue_drawer_open = open;
         self.queue_drawer_hovered_cover = None;
+        if self.stage_open {
+            self.stage_last_user_activity = std::time::Instant::now();
+        }
         if open {
             self.focus_queue_drawer_on_current();
         }
-        if self.queue_drawer_motion.set_target(open) {
+        if theme::prefers_reduced_motion() {
+            self.queue_drawer_motion.jump_to(open);
+            self.queue_drawer_epoch = self.queue_drawer_epoch.wrapping_add(1);
+        } else if self.queue_drawer_motion.set_target(open) {
             self.queue_drawer_epoch = self.queue_drawer_epoch.wrapping_add(1);
         }
         cx.notify();
@@ -1759,7 +1925,7 @@ impl MusicApp {
         if let Some(playlist) = self.active_online_playlist.as_mut()
             && same_online_route(&playlist.route, route)
         {
-            if playlist.title == "我喜欢的音乐" {
+            if playlist.title == crate::i18n::text("ui-liked-songs-ce676b","我喜欢的音乐") {
                 playlist.tracks = tracks;
                 playlist.subtitle = format!("平台当前收藏 {} 首歌曲", playlist.tracks.len());
                 playlist.loading = false;
@@ -1918,7 +2084,7 @@ impl MusicApp {
         let epoch = self.online_engagement_generation;
         let task = Tokio::spawn_result(cx, async move {
             let frontend = crate::plugin::frontend::global()
-                .ok_or_else(|| anyhow::anyhow!("插件前端尚未初始化"))?;
+                .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
             frontend.track_engagement_for_route(&route, &source).await
         });
         cx.spawn(async move |this, cx| {
@@ -1993,11 +2159,11 @@ impl MusicApp {
         if liked {
             self.config.local_liked_paths.remove(&path);
             self.config.local_liked_tracks.remove(&track_id);
-            self.status = "已从本地收藏移除".into();
+            self.status = crate::i18n::text("ui-removed-from-local-favorites-d35574","已从本地收藏移除").into();
         } else {
             self.config.local_liked_paths.insert(path);
             self.config.local_liked_tracks.remove(&track_id);
-            self.status = "已加入本地收藏".into();
+            self.status = crate::i18n::text("ui-added-to-local-favorites-62550c","已加入本地收藏").into();
         }
         self.bump_ui_content_revision();
         self.save_config();
@@ -2085,13 +2251,13 @@ impl MusicApp {
         let rollback_source_id = source.source_id.clone();
         let epoch = self.online_like_session_generation;
         self.status = if wanted {
-            "已标记喜欢，正在向原音乐平台同步…".into()
+            crate::i18n::text("ui-favorited-syncing-with-the-music-service-2d4f1d", "已标记喜欢，正在向原音乐平台同步…").into()
         } else {
-            "已取消喜欢，正在向原音乐平台同步…".into()
+            crate::i18n::text("ui-favorite-removed-syncing-with-the-music-serv-47de70", "已取消喜欢，正在向原音乐平台同步…").into()
         };
         let task = Tokio::spawn_result(cx, async move {
             let frontend =
-                crate::plugin::frontend::global().ok_or_else(|| anyhow!("插件前端未初始化"))?;
+                crate::plugin::frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-60badd", "插件前端未初始化")))?;
             let accepted = frontend
                 .set_liked_for_route(&route, &source, wanted)
                 .await?;
@@ -2120,9 +2286,9 @@ impl MusicApp {
                         app.clear_online_like_optimistic(&rollback_route, &rollback_source_id);
                         app.accept_verified_online_likes(&route, tracks, cx);
                         app.status = if wanted {
-                            "已在原音乐平台收藏，并通过账号读取复查".into()
+                            crate::i18n::text("ui-favorited-and-verified-with-the-music-servic-5358d7", "已在原音乐平台收藏，并通过账号读取复查").into()
                         } else {
-                            "已取消原音乐平台收藏，并通过账号读取复查".into()
+                            crate::i18n::text("ui-favorite-removed-and-verified-with-the-music-2cfd4d", "已取消原音乐平台收藏，并通过账号读取复查").into()
                         };
                     }
                     Ok((route, _, false, Some(tracks))) => {
@@ -2133,12 +2299,12 @@ impl MusicApp {
                         app.accept_verified_online_likes(&route, tracks, cx);
                         app.show_toast(
                             ToastKind::Info,
-                            "红心状态未确认",
-                            "已按账号读取结果同步",
+                            crate::i18n::text("ui-favorite-status-is-unconfirmed-35f783", "红心状态未确认"),
+                            crate::i18n::text("ui-synced-with-the-account-290f78", "已按账号读取结果同步"),
                             cx,
                         );
                         app.status =
-                            "平台写入已接受，但再次读取的红心状态不一致；已按读取结果同步".into();
+                            crate::i18n::text("ui-the-service-accepted-the-change-but-returned-ed187a", "平台写入已接受，但再次读取的红心状态不一致；已按读取结果同步").into();
                     }
                     Ok((_, _, false, None)) => {
                         app.clear_online_like_optimistic(&rollback_route, &rollback_source_id);
@@ -2146,7 +2312,7 @@ impl MusicApp {
                         let retry_route = rollback_route.clone();
                         let retry_remote = retry_remote.clone();
                         let action = ToastAction {
-                            label: "重试".into(),
+                            label: crate::i18n::text("ui-retry-b8784c","重试").into(),
                             handler: std::rc::Rc::new(move |_, cx| {
                                 let _ = parent.update(cx, |app, cx| {
                                     app.toggle_online_track_liked(
@@ -2159,8 +2325,8 @@ impl MusicApp {
                         };
                         app.show_toast_with_action(
                             ToastKind::Error,
-                            "平台未接受红心写入",
-                            "已恢复原状态",
+                            crate::i18n::text("ui-the-music-service-rejected-the-favorite-chan-ce3d84", "平台未接受红心写入"),
+                            crate::i18n::text("ui-previous-state-restored-85c9e1","已恢复原状态"),
                             Some(action),
                             cx,
                         );
@@ -2175,7 +2341,7 @@ impl MusicApp {
                         let retry_route = rollback_route.clone();
                         let retry_remote = retry_remote.clone();
                         let action = ToastAction {
-                            label: "重试".into(),
+                            label: crate::i18n::text("ui-retry-b8784c","重试").into(),
                             handler: std::rc::Rc::new(move |_, cx| {
                                 let _ = parent.update(cx, |app, cx| {
                                     app.toggle_online_track_liked(
@@ -2188,8 +2354,8 @@ impl MusicApp {
                         };
                         app.show_toast_with_action(
                             ToastKind::Error,
-                            "红心写入失败",
-                            "已恢复原状态",
+                            crate::i18n::text("ui-could-not-update-favorite-f990c3", "红心写入失败"),
+                            crate::i18n::text("ui-previous-state-restored-85c9e1","已恢复原状态"),
                             Some(action),
                             cx,
                         );
@@ -2315,25 +2481,101 @@ impl MusicApp {
         self.begin_queue_drawer_transition(open, cx);
     }
 
+    fn base_page(&self) -> AppPage {
+        if self.page == AppPage::Player {
+            self.previous_page
+        } else {
+            self.page
+        }
+    }
+
+    fn remember_navigation(&mut self) {
+        let page = self.base_page();
+        self.navigation_history.push(NavigationSnapshot {
+            page,
+            tab: self.library_tab,
+            query: self.search.clone(),
+            workspace: settings_page::workspace(),
+            home_offset: self.home_scroll.offset(),
+            playlist: (page == AppPage::OnlinePlaylist)
+                .then(|| self.active_online_playlist.clone())
+                .flatten(),
+            playlist_request: self.online_playlist_request_generation,
+        });
+    }
+
+    fn display_base_page(&mut self, page: AppPage, cx: &mut Context<Self>) {
+        self.previous_page = page;
+        self.page = page;
+        if self.stage_open || self.stage_animating {
+            self.close_stage(cx);
+        }
+        route::navigate_to(cx, page);
+        cx.notify();
+    }
+
     pub(crate) fn show_page(&mut self, page: AppPage, cx: &mut Context<Self>) {
         if page == AppPage::Player {
             self.open_stage(cx);
             return;
         }
-        if self.stage_open || self.stage_animating {
-            self.previous_page = page;
+        if self.base_page() != page {
+            self.remember_navigation();
+        }
+        self.display_base_page(page, cx);
+    }
+
+    pub(crate) fn show_settings_workspace(
+        &mut self,
+        workspace: settings_page::SettingsWorkspace,
+        cx: &mut Context<Self>,
+    ) {
+        if self.base_page() != AppPage::Settings || settings_page::workspace() != workspace {
+            self.remember_navigation();
+        }
+        settings_page::set_workspace(workspace);
+        self.display_base_page(AppPage::Settings, cx);
+    }
+
+    fn navigate_back(&mut self, cx: &mut Context<Self>) {
+        if self.stage_open {
             self.close_stage(cx);
-            // One click navigates: closing the stage must not swallow the destination, so the
-            // target page switches in the same interaction instead of requiring a second click.
-            self.page = page;
-            route::navigate_to(cx, page);
-            cx.notify();
             return;
         }
-        self.previous_page = page;
-        self.page = page;
-        route::navigate_to(cx, page);
-        cx.notify();
+        let Some(previous) = self.navigation_history.pop() else {
+            return;
+        };
+        self.library_tab = previous.tab;
+        settings_page::set_workspace(previous.workspace);
+        if previous.page == AppPage::Home {
+            self.home_scroll.set_offset(previous.home_offset);
+        }
+        let query_changed = self.search != previous.query;
+        self.search = previous.query;
+        if let Some(input) = &self.search_input {
+            input.update(cx, |input, cx| input.set_value(self.search.clone(), cx));
+        }
+        if previous.page == AppPage::OnlinePlaylist {
+            // If the same request continued behind another page, retain its live result.
+            if self.online_playlist_request_generation != previous.playlist_request {
+                self.active_online_playlist = previous.playlist;
+                if let Some(data) = self.active_online_playlist.as_mut() {
+                    data.loading = false;
+                }
+                // Invalidate future writes for the playlist we're leaving.
+                self.online_playlist_request_generation =
+                    self.online_playlist_request_generation.wrapping_add(1);
+            }
+            self.online_playlist_list_identity = None;
+            self.online_playlist_list.reset(0);
+            self.online_playlist_scroll_grab = None;
+            self.online_playlist_view_revision = self.online_playlist_view_revision.wrapping_add(1);
+        }
+        self.display_base_page(previous.page, cx);
+        if query_changed {
+            self.trigger_online_search(self.search.clone(), cx);
+        }
+        self.notify_library_surface(cx);
     }
 
     pub(crate) fn open_stage(&mut self, cx: &mut Context<Self>) {
@@ -2356,6 +2598,7 @@ impl MusicApp {
     }
 
     pub(crate) fn close_stage(&mut self, cx: &mut Context<Self>) {
+        self.begin_queue_drawer_transition(false, cx);
         // Closing the stage during a pressed scrub cancels its preview rather
         // than leaving seeking=true across the next stage/session.
         if self.seeking {
@@ -2389,6 +2632,15 @@ impl MusicApp {
         self.update_stage_settings(cx);
     }
 
+    pub(crate) fn toggle_stage_translation(&mut self, cx: &mut Context<Self>) {
+        self.config.stage.lyrics.show_translation = !self.config.stage.lyrics.show_translation;
+        // The capsule is rendered by StagePlayerView. Let the parent render
+        // synchronize it after this child's input dispatch has unwound.
+        self.stage_last_user_activity = std::time::Instant::now();
+        self.save_config();
+        cx.notify();
+    }
+
     pub(crate) fn set_stage_alignment(
         &mut self,
         alignment: crate::settings::StageLyricAlignment,
@@ -2405,6 +2657,70 @@ impl MusicApp {
     ) {
         self.config.stage.lyrics.motion = motion;
         self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn toggle_floating_transport(&mut self, cx: &mut Context<Self>) {
+        self.config.player_chrome.floating_transport =
+            !self.config.player_chrome.floating_transport;
+        self.refresh_player_materials(cx);
+    }
+
+    pub(crate) fn toggle_player_liquid_glass(&mut self, cx: &mut Context<Self>) {
+        self.config.player_chrome.liquid_glass = !self.config.player_chrome.liquid_glass;
+        self.refresh_player_materials(cx);
+    }
+
+    pub(crate) fn update_floating_corner(
+        &mut self,
+        ratio: f32,
+        commit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let radius = crate::settings::PlayerChromeSettings::floating_radius_from_slider(ratio);
+        if self.config.player_chrome.floating_corner_radius != radius {
+            self.config.player_chrome.floating_corner_radius = radius;
+            // The mini player render key already includes these settings; no stage invalidation.
+            cx.notify();
+        }
+        if commit {
+            self.save_config();
+        }
+    }
+
+    pub(crate) fn adjust_floating_width(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let old = self.config.player_chrome.floating_width_percent();
+        let new = old.saturating_add_signed(delta).clamp(60, 100);
+        if old != new {
+            self.config.player_chrome.floating_width_percent = new;
+            self.refresh_player_materials(cx);
+        }
+    }
+
+    pub(crate) fn adjust_player_glass_blur(
+        &mut self,
+        liquid: bool,
+        delta: i8,
+        cx: &mut Context<Self>,
+    ) {
+        let chrome = &mut self.config.player_chrome;
+        let old = chrome.blur(liquid);
+        let new = old
+            .saturating_add_signed(delta)
+            .min(crate::settings::PlayerChromeSettings::MAX_BLUR);
+        if new == old {
+            return;
+        }
+        if liquid {
+            chrome.liquid_blur = new;
+        } else {
+            chrome.frosted_blur = new;
+        }
+        self.refresh_player_materials(cx);
+    }
+
+    pub(crate) fn refresh_player_materials(&mut self, cx: &mut Context<Self>) {
+        self.save_config();
+        cx.notify();
     }
 
     pub(crate) fn set_stage_cover_breath(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -2440,10 +2756,21 @@ impl MusicApp {
         self.update_stage_settings(cx);
     }
 
-    pub(crate) fn adjust_stage_effect_intensity(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.config.stage.effect_intensity =
-            (self.config.stage.effect_intensity + delta).clamp(0.0, 1.5);
-        self.update_stage_settings(cx);
+    pub(crate) fn adjust_stage_effect_strength(
+        &mut self,
+        effect: crate::settings::StageEffect,
+        delta: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let stage = &mut self.config.stage;
+        let previous = stage.effect_strength(effect);
+        let next = crate::settings::normalize_stage_effect_strength(
+            ((previous + delta) * 100.0).round() / 100.0,
+        );
+        if next != previous {
+            stage.set_effect_strength(effect, next);
+            self.update_stage_settings(cx);
+        }
     }
 
     pub(crate) fn adjust_stage_spectrum_height(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -2623,10 +2950,11 @@ impl MusicApp {
     }
 
     pub(crate) fn show_library_tab(&mut self, tab: LibraryTab, cx: &mut Context<Self>) {
-        self.page = AppPage::Library;
+        if self.base_page() != AppPage::Library || self.library_tab != tab {
+            self.remember_navigation();
+        }
         self.library_tab = tab;
-        route::navigate_to(cx, AppPage::Library);
-        cx.notify();
+        self.display_base_page(AppPage::Library, cx);
     }
 
     pub(crate) fn ensure_queue(&mut self) {
@@ -2965,7 +3293,7 @@ impl MusicApp {
                 cx,
                 app_ui_events::AppUiEvent::PlaybackStateChanged(previous_state),
             );
-            self.status = "音频输出不可用，请检查默认音频设备".into();
+            self.status = crate::i18n::text("ui-audio-output-unavailable-check-your-default-98d5f2","音频输出不可用，请检查默认音频设备").into();
             cx.notify();
         }
     }
@@ -2994,7 +3322,7 @@ impl MusicApp {
         if self.send(PlayerCommand::Stop) {
             self.save_config();
         } else {
-            self.status = "音频输出不可用，请检查默认音频设备".into();
+            self.status = crate::i18n::text("ui-audio-output-unavailable-check-your-default-98d5f2","音频输出不可用，请检查默认音频设备").into();
             self.notify_current_content_surface(cx);
         }
     }
@@ -3312,7 +3640,7 @@ impl MusicApp {
         self.online_playlist_queue = None;
         self.config.online_playlist_queue = None;
         let Some(engine) = self.engine.clone() else {
-            self.status = "音频输出不可用，请检查默认音频设备".into();
+            self.status = crate::i18n::text("ui-audio-output-unavailable-check-your-default-98d5f2","音频输出不可用，请检查默认音频设备").into();
             cx.notify();
             return;
         };
@@ -3331,7 +3659,7 @@ impl MusicApp {
         if !self.queue_matches_tracks {
             let queue = self.library_track_ids.clone();
             if !engine.try_send(PlayerCommand::SetQueue(queue.clone())) {
-                self.status = "音频命令队列繁忙，请稍后重试".into();
+                self.status = crate::i18n::text("ui-the-audio-engine-is-busy-try-again-shortly-da5b26","音频命令队列繁忙，请稍后重试").into();
                 cx.notify();
                 return;
             }
@@ -3372,12 +3700,12 @@ impl MusicApp {
                 self.recent_plays.truncate(100);
             }
             self.bump_ui_content_revision();
-            self.status = "正在准备播放".into();
+            self.status = crate::i18n::text("ui-preparing-playback-3023d4","正在准备播放").into();
             self.save_config();
             self.track_root_notify_pending = true;
             self.sync_track_visual_surfaces(cx);
         } else {
-            self.status = "音频命令队列繁忙，请稍后重试".into();
+            self.status = crate::i18n::text("ui-the-audio-engine-is-busy-try-again-shortly-da5b26","音频命令队列繁忙，请稍后重试").into();
             self.notify_current_content_surface(cx);
         }
     }
@@ -3389,7 +3717,7 @@ impl MusicApp {
             self.queue_matches_tracks = false;
             self.send(PlayerCommand::SetQueue(self.config.queue.clone()));
             self.save_config();
-            self.status = "已加入播放队列".into();
+            self.status = crate::i18n::text("ui-added-to-the-queue-51a4e2","已加入播放队列").into();
         }
         self.notify_current_content_surface(cx);
     }
@@ -3527,12 +3855,12 @@ impl MusicApp {
             )),
             title: remote.title.clone(),
             artist: if remote.artists.is_empty() {
-                "未知艺术家".into()
+                crate::i18n::text("ui-unknown-artist-6755a3","未知艺术家").into()
             } else {
                 remote.artists.join("/")
             },
             album: if remote.album.is_empty() {
-                "未知专辑".into()
+                crate::i18n::text("ui-unknown-album-a3ef1e","未知专辑").into()
             } else {
                 remote.album.clone()
             },
@@ -3585,7 +3913,7 @@ impl MusicApp {
         self.queue_matches_tracks = self.tracks.is_empty();
         self.send(PlayerCommand::SetQueue(self.config.queue.clone()));
         self.save_config();
-        self.status = "播放队列已清空".into();
+        self.status = crate::i18n::text("ui-queue-cleared-c7117f","播放队列已清空").into();
         self.notify_current_content_surface(cx);
     }
 
@@ -3724,7 +4052,7 @@ impl MusicApp {
         let dynamic = self.config.dynamic_blur;
         let blur_radius = self.config.blur_radius;
         let fluid_color = self.config.stage.fluid_color;
-        let audio_intensity = self.config.stage.effect_intensity;
+        let audio_intensity = self.config.stage.effect_strength(crate::settings::StageEffect::FluidPulse);
         fluid.update(cx, |view, cx| {
             view.sync(
                 track_id,
@@ -3831,7 +4159,7 @@ impl MusicApp {
             return;
         }
         let Some(library) = self.library.clone() else {
-            self.status = "歌库数据库不可用".into();
+            self.status = crate::i18n::text("ui-the-library-database-is-unavailable-fd974d", "歌库数据库不可用").into();
             return;
         };
         let signal = self.library_update_tx.clone();
@@ -3856,10 +4184,24 @@ impl MusicApp {
             Ok(Some(scan_result))
         });
         self.scan_in_progress = true;
-        self.status = "等待选择音乐目录…".into();
+        self.last_scan = None;
+        self.status = crate::i18n::text("ui-waiting-for-a-music-folder-98aca6","等待选择音乐目录…").into();
         cx.spawn(async move |this, cx| -> Result<()> {
-            let scan_result = task.await?;
+            let scan_result = task.await;
             this.update(cx, |this, cx| {
+                let scan_result = match scan_result {
+                    Ok(result) => result,
+                    Err(error) => {
+                        this.scan_in_progress = false;
+                        this.status = if crate::i18n::locale_tag() == "en" {
+                            format!("Could not import this folder: {error:#}")
+                        } else {
+                            format!("无法导入目录：{error:#}")
+                        };
+                        cx.notify();
+                        return;
+                    }
+                };
                 if let Some((report, watcher)) = scan_result {
                     if !this.config.music_dirs.contains(&report.root) {
                         this.config.music_dirs.push(report.root.clone());
@@ -3871,13 +4213,58 @@ impl MusicApp {
                     this.save_config();
                 } else {
                     this.scan_in_progress = false;
-                    this.status = "已取消添加目录".into();
+                    this.status = crate::i18n::text("ui-folder-selection-canceled-29ac1d","已取消添加目录").into();
                 }
                 cx.notify();
             })?;
             Ok(())
         })
         .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn choose_audio_files(&mut self, cx: &mut Context<Self>) {
+        if self.scan_in_progress {
+            return;
+        }
+        let Some(library) = self.library.clone() else {
+            self.status = crate::i18n::text("ui-the-library-database-is-unavailable-fd974d", "歌库数据库不可用").into();
+            cx.notify();
+            return;
+        };
+        let english = crate::i18n::locale_tag() == "en";
+        self.scan_in_progress = true;
+        self.last_scan = None;
+        self.status = if english { "Choose audio files…" } else { "等待选择音频文件…" }.into();
+        let task = Tokio::spawn_result(cx, super::local_import::pick_audio_files(library));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let english = crate::i18n::locale_tag() == "en";
+                this.scan_in_progress = false;
+                match result {
+                    Ok(Some(report)) => {
+                        let unchanged = report.discovered.saturating_sub(report.imported + report.failed);
+                        let mut status = if english {
+                            format!("Imported {} · Already in library {} · Failed {}", report.imported, unchanged, report.failed)
+                        } else {
+                            format!("导入 {} 首 · 已收录 {} 首 · 失败 {} 首", report.imported, unchanged, report.failed)
+                        };
+                        if let Some(error) = report.errors.first() {
+                            status.push_str(" · ");
+                            status.push_str(error);
+                        }
+                        this.apply_scan(report, cx);
+                        this.status = status;
+                    }
+                    Ok(None) => this.status = if english { "File selection canceled" } else { "已取消选择文件" }.into(),
+                    Err(error) => {
+                        this.status = if english { format!("Import failed: {error:#}") } else { format!("导入失败：{error:#}") };
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
         cx.notify();
     }
 
@@ -3890,7 +4277,7 @@ impl MusicApp {
         };
         let roots = self.config.music_dirs.clone();
         self.scan_in_progress = true;
-        self.status = "正在扫描音乐目录…".into();
+        self.status = crate::i18n::text("ui-scanning-music-folders-b5c4cd","正在扫描音乐目录…").into();
         let task = Tokio::spawn_result(cx, async move {
             tokio::task::spawn_blocking(move || library.scan_all(&roots))
                 .await
@@ -3903,7 +4290,7 @@ impl MusicApp {
                     this.apply_scan(report, cx);
                 }
                 this.scan_in_progress = false;
-                this.status = "扫描完成".into();
+                this.status = crate::i18n::text("ui-scan-complete-cb460f","扫描完成").into();
                 cx.notify();
             })?;
             Ok(())
@@ -4064,7 +4451,7 @@ impl MusicApp {
     }
 
     fn ensure_plugin_sessions_restored(&mut self, cx: &mut Context<Self>) {
-        if self.sessions_restored {
+        if self.sessions_restored || self.home_carousel_preview {
             return;
         }
         self.sessions_restored = true;
@@ -4083,6 +4470,9 @@ impl MusicApp {
         cx.spawn(async move |this, cx| {
             let _ = task.await;
             let _ = this.update(cx, |app, cx| {
+                if app.home_carousel_preview {
+                    return;
+                }
                 app.sync_online_service_state(cx);
                 if app.online_authenticated {
                     app.refresh_online_recommendations(cx);
@@ -4130,7 +4520,7 @@ impl MusicApp {
             .as_ref()
             .is_some_and(|engine| engine.try_play_transient_track(track.clone()));
         if !accepted {
-            self.status = "音频命令队列繁忙，请稍后重试".into();
+            self.status = crate::i18n::text("ui-the-audio-engine-is-busy-try-again-shortly-da5b26","音频命令队列繁忙，请稍后重试").into();
             self.notify_current_content_surface(cx);
             return false;
         }
@@ -4164,7 +4554,7 @@ impl MusicApp {
         self.config.current_track = Some(track_id);
         self.record_recent_play(&track);
         self.bump_ui_content_revision();
-        self.status = "正在准备播放".into();
+        self.status = crate::i18n::text("ui-preparing-playback-3023d4","正在准备播放").into();
         self.save_config();
         self.track_root_notify_pending = true;
         self.sync_track_visual_surfaces(cx);
@@ -4646,12 +5036,12 @@ impl MusicApp {
         playlist_title: String,
         cx: &mut Context<Self>,
     ) {
-        self.status = "正在加载歌单歌曲...".into();
+        self.status = crate::i18n::text("ui-loading-playlist-tracks-fe60ab","正在加载歌单歌曲...").into();
         cx.notify();
 
         let task = Tokio::spawn_result(cx, async move {
             let frontend =
-                crate::plugin::frontend::global().ok_or_else(|| anyhow!("插件前端尚未初始化"))?;
+                crate::plugin::frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
             let tracks = frontend
                 .collection_tracks(&route, &collection, 0, 50)
                 .await?;
@@ -4738,6 +5128,13 @@ impl MusicApp {
         data: OnlinePlaylistViewData,
         cx: &mut Context<Self>,
     ) {
+        let same_playlist = self.base_page() == AppPage::OnlinePlaylist
+            && self.active_online_playlist.as_ref().is_some_and(|current| {
+                current.title == data.title && same_online_route(&current.route, &data.route)
+            });
+        if !same_playlist {
+            self.remember_navigation();
+        }
         Self::prefetch_online_playlist_images(&data, cx);
         let identity = (
             data.route.plugin_id.clone(),
@@ -4751,7 +5148,7 @@ impl MusicApp {
             self.online_playlist_scroll_grab = None;
         }
         let liked_route = data.route.clone();
-        let is_liked_placeholder = data.title == "我喜欢的音乐" && data.loading;
+        let is_liked_placeholder = data.title == crate::i18n::text("ui-liked-songs-ce676b","我喜欢的音乐") && data.loading;
         self.active_online_playlist = Some(data);
         if !is_liked_placeholder {
             self.refresh_online_likes_for_route(liked_route, false, cx);
@@ -4759,8 +5156,7 @@ impl MusicApp {
         self.online_playlist_request_generation =
             self.online_playlist_request_generation.wrapping_add(1);
         self.online_playlist_view_revision = self.online_playlist_view_revision.wrapping_add(1);
-        self.page = AppPage::OnlinePlaylist;
-        cx.notify();
+        self.display_base_page(AppPage::OnlinePlaylist, cx);
     }
 
     pub(crate) fn toggle_online_playlist_sort(
@@ -4820,7 +5216,7 @@ impl MusicApp {
         let c_cover = cover_url.clone();
         let task = Tokio::spawn_result(cx, async move {
             let frontend =
-                crate::plugin::frontend::global().ok_or_else(|| anyhow!("插件前端尚未初始化"))?;
+                crate::plugin::frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
             let tracks = frontend
                 .collection_tracks(&route, &collection, 0, 100)
                 .await?;
@@ -4840,6 +5236,11 @@ impl MusicApp {
                     };
                     Self::prefetch_online_playlist_images(&view_data, cx);
                     app.cache_online_playlist_view(c_key, view_data.clone());
+                    for entry in app.navigation_history.iter_mut() {
+                        if entry.page == AppPage::OnlinePlaylist && entry.playlist_request == request_generation {
+                            entry.playlist = Some(view_data.clone());
+                        }
+                    }
                     if app.online_playlist_request_generation == request_generation
                         && app.active_online_playlist.as_ref().is_some_and(|active| {
                             active.title == view_data.title
@@ -4881,8 +5282,8 @@ impl MusicApp {
             self.online_recommendations_loading || (tracks.is_empty() && self.online_authenticated);
         self.show_online_playlist_detail(
             OnlinePlaylistViewData {
-                title: "每日歌曲推荐".into(),
-                subtitle: "根据你的音乐口味生成，每日 6:00 更新".into(),
+                title: crate::i18n::text("ui-daily-mix-b6e237","每日歌曲推荐").into(),
+                subtitle: crate::i18n::text("ui-made-for-your-taste-and-updated-daily-at-6-0-b718d3","根据你的音乐口味生成，每日 6:00 更新").into(),
                 cover_url,
                 tracks: tracks.to_vec(),
                 loading,
@@ -4897,7 +5298,7 @@ impl MusicApp {
 
     pub(crate) fn load_and_show_user_favorite_playlist(&mut self, cx: &mut Context<Self>) {
         if !self.online_authenticated {
-            self.status = "请先登录相应音乐平台以查看该账号的喜欢歌曲".into();
+            self.status = crate::i18n::text("ui-sign-in-to-the-music-service-to-see-the-acco-0ba84f", "请先登录相应音乐平台以查看该账号的喜欢歌曲").into();
             self.open_modal(super::components::modal::GlobalModal::ServiceAuth, cx);
             return;
         }
@@ -4915,7 +5316,7 @@ impl MusicApp {
             .collect::<Vec<_>>();
         self.show_online_playlist_detail(
             OnlinePlaylistViewData {
-                title: "我喜欢的音乐".into(),
+                title: crate::i18n::text("ui-liked-songs-ce676b","我喜欢的音乐").into(),
                 subtitle: format!("{} 平台账号收藏", route.provider_id),
                 cover_url: cached_tracks
                     .first()
@@ -4948,7 +5349,7 @@ impl MusicApp {
                     Ok((route, tracks)) => {
                         app.accept_verified_online_likes(&route, tracks, cx);
                         if let Some(view) = app.active_online_playlist.as_ref().filter(|view| {
-                            same_online_route(&view.route, &route) && view.title == "我喜欢的音乐"
+                            same_online_route(&view.route, &route) && view.title == crate::i18n::text("ui-liked-songs-ce676b","我喜欢的音乐")
                         }) {
                             app.focus_online_playlist_on_current(view);
                         }
@@ -4957,7 +5358,7 @@ impl MusicApp {
                     Err(error) => {
                         if let Some(view) = app.active_online_playlist.as_mut()
                             && same_online_route(&view.route, &failed_route)
-                            && view.title == "我喜欢的音乐"
+                            && view.title == crate::i18n::text("ui-liked-songs-ce676b","我喜欢的音乐")
                         {
                             view.loading = false;
                         }
@@ -4972,7 +5373,7 @@ impl MusicApp {
 
     pub(crate) fn load_and_show_cloud_library(&mut self, cx: &mut Context<Self>) {
         if !self.online_authenticated {
-            self.status = "请先登录网易云音乐以查看云盘".into();
+            self.status = crate::i18n::text("ui-sign-in-to-netease-to-view-your-cloud-librar-b4c751", "请先登录网易云音乐以查看云盘").into();
             self.open_modal(super::components::modal::GlobalModal::ServiceAuth, cx);
             return;
         }
@@ -4990,8 +5391,8 @@ impl MusicApp {
 
         self.show_online_playlist_detail(
             OnlinePlaylistViewData {
-                title: "我的音乐网盘".into(),
-                subtitle: "网易云音乐云盘曲目".into(),
+                title: crate::i18n::text("ui-my-music-cloud-6abf4a","我的音乐网盘").into(),
+                subtitle: crate::i18n::text("ui-netease-cloud-music-cloud-tracks-e1683b","网易云音乐云盘曲目").into(),
                 cover_url: None,
                 tracks: Vec::new(),
                 loading: true,
@@ -5002,7 +5403,7 @@ impl MusicApp {
 
         let task = Tokio::spawn_result(cx, async move {
             let frontend =
-                crate::plugin::frontend::global().ok_or_else(|| anyhow!("插件前端尚未初始化"))?;
+                crate::plugin::frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
             let fanout = frontend
                 .cloud_library(0, 100, &crate::plugin::abi::RoutingPolicy::default())
                 .await?;
@@ -5019,7 +5420,7 @@ impl MusicApp {
             Ok((route, tracks)) => {
                 let _ = this.update(cx, |app, cx| {
                     let view_data = OnlinePlaylistViewData {
-                        title: "我的音乐网盘".into(),
+                        title: crate::i18n::text("ui-my-music-cloud-6abf4a","我的音乐网盘").into(),
                         subtitle: format!("共收录 {} 首云盘曲目", tracks.len()),
                         cover_url: None,
                         tracks,
@@ -5032,7 +5433,7 @@ impl MusicApp {
                         view_data.clone(),
                     );
                     if let Some(data) = &mut app.active_online_playlist {
-                        if data.title == "我的音乐网盘" {
+                        if data.title == crate::i18n::text("ui-my-music-cloud-6abf4a","我的音乐网盘") {
                             *data = view_data;
                         }
                     }
@@ -5075,7 +5476,7 @@ impl MusicApp {
     ) {
         if let Some(tracks) = online_search_queue_tracks(&self.online_search_results, &route) {
             let index = index.min(tracks.len().saturating_sub(1));
-            self.play_online_playlist_track_shared(route, "在线搜索".into(), tracks, index, cx);
+            self.play_online_playlist_track_shared(route, crate::i18n::text("ui-online-search-87a211","在线搜索").into(), tracks, index, cx);
         } else {
             self.play_online_remote_track(route, track, cx);
         }
@@ -5138,27 +5539,27 @@ impl MusicApp {
             ContextMenuTarget::DailyRecommendations | ContextMenuTarget::OnlinePlaylist { .. } => {
                 vec![
                     ContextMenuItem {
-                        label: "查看列表".into(),
+                        label: crate::i18n::text("ui-view-list-92d68e","查看列表").into(),
                         icon: icon!(eye),
                         action: ContextMenuAction::ViewList,
                     },
                     ContextMenuItem {
-                        label: "播放".into(),
+                        label: crate::i18n::text("ui-play-c33961","播放").into(),
                         icon: icon!(play),
                         action: ContextMenuAction::Play,
                     },
                     ContextMenuItem {
-                        label: "下一首播放".into(),
+                        label: crate::i18n::text("ui-play-next-94ca0a","下一首播放").into(),
                         icon: icon!(list_plus),
                         action: ContextMenuAction::PlayNext,
                     },
                     ContextMenuItem {
-                        label: "添加到播放清单".into(),
+                        label: crate::i18n::text("ui-add-to-queue-d5094c","添加到播放清单").into(),
                         icon: icon!(list_music),
                         action: ContextMenuAction::AddToQueue,
                     },
                     ContextMenuItem {
-                        label: "下载全部".into(),
+                        label: crate::i18n::text("ui-download-all-7891f1","下载全部").into(),
                         icon: icon!(download),
                         action: ContextMenuAction::DownloadAll,
                     },
@@ -5166,22 +5567,22 @@ impl MusicApp {
             }
             ContextMenuTarget::OnlineTrack { .. } => vec![
                 ContextMenuItem {
-                    label: "播放".into(),
+                    label: crate::i18n::text("ui-play-c33961","播放").into(),
                     icon: icon!(play),
                     action: ContextMenuAction::Play,
                 },
                 ContextMenuItem {
-                    label: "下一首播放".into(),
+                    label: crate::i18n::text("ui-play-next-94ca0a","下一首播放").into(),
                     icon: icon!(list_plus),
                     action: ContextMenuAction::PlayNext,
                 },
                 ContextMenuItem {
-                    label: "添加到播放清单".into(),
+                    label: crate::i18n::text("ui-add-to-queue-d5094c","添加到播放清单").into(),
                     icon: icon!(list_music),
                     action: ContextMenuAction::AddToQueue,
                 },
                 ContextMenuItem {
-                    label: "下载".into(),
+                    label: crate::i18n::text("ui-download-4673a2","下载").into(),
                     icon: icon!(download),
                     action: ContextMenuAction::DownloadAll,
                 },
@@ -5237,7 +5638,7 @@ impl MusicApp {
                         .unwrap_or_else(|| crate::ui::home::fallback_online_route(self));
                     self.play_online_playlist_track_shared(
                         route,
-                        "每日歌曲推荐".into(),
+                        crate::i18n::text("ui-daily-mix-b6e237","每日歌曲推荐").into(),
                         Arc::clone(&self.online_daily_tracks),
                         0,
                         cx,
@@ -5309,7 +5710,7 @@ impl MusicApp {
                 let c_col = collection.clone();
                 let task = Tokio::spawn_result(cx, async move {
                     let frontend = crate::plugin::frontend::global()
-                        .ok_or_else(|| anyhow!("插件前端尚未初始化"))?;
+                        .ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
                     let tracks = frontend.collection_tracks(&c_route, &c_col, 0, 100).await?;
                     Ok((c_route, tracks))
                 });
@@ -5345,7 +5746,7 @@ impl MusicApp {
                 let c_col = collection.clone();
                 let task = Tokio::spawn_result(cx, async move {
                     let frontend = crate::plugin::frontend::global()
-                        .ok_or_else(|| anyhow!("插件前端尚未初始化"))?;
+                        .ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
                     let tracks = frontend.collection_tracks(&c_route, &c_col, 0, 100).await?;
                     Ok((c_route, tracks))
                 });
@@ -5414,12 +5815,16 @@ impl MusicApp {
                 if let Some(parent) = parent.upgrade() {
                     parent.update(cx, |this, cx| {
                         let input_changed = this.search != val;
-                        this.search = val.clone();
-                        this.trigger_online_search(val, cx);
-                        if !this.search.trim().is_empty() && this.page != AppPage::Library {
-                            this.page = AppPage::Library;
-                            cx.notify();
+                        let open_search = !val.trim().is_empty() && this.base_page() != AppPage::Library;
+                        if open_search {
+                            this.remember_navigation();
+                            this.library_tab = LibraryTab::Songs;
                         }
+                        this.search = val.clone();
+                        if open_search {
+                            this.display_base_page(AppPage::Library, cx);
+                        }
+                        this.trigger_online_search(val, cx);
                         // The O(n) library filter runs on the LibraryPage render; debounce it so
                         // fast typists do not rebuild the whole filtered list per keystroke.
                         if input_changed {
@@ -5433,11 +5838,12 @@ impl MusicApp {
             crate::ui::components::input::HostTextInput::new(
                 cx,
                 initial_val,
-                "搜索音乐、艺术家、专辑...",
+                crate::i18n::text("ui-search-music-09cb1b","搜索音乐"),
                 false,
                 commit,
             )
             .with_on_change(on_change)
+            .with_toolbar_search()
         });
         self.search_input = Some(input.clone());
         input
@@ -5457,15 +5863,19 @@ impl MusicApp {
     }
 
     pub(crate) fn apply_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        let open_search = self.base_page() != AppPage::Library;
+        if open_search {
+            self.remember_navigation();
+            self.library_tab = LibraryTab::Songs;
+        }
         self.search = query.clone();
         if let Some(input) = &self.search_input {
             input.update(cx, |input, cx| input.set_value(query.clone(), cx));
         }
         self.remember_search(&query);
         self.trigger_online_search(query, cx);
-        if self.page != AppPage::Library {
-            self.page = AppPage::Library;
-            cx.notify();
+        if open_search {
+            self.display_base_page(AppPage::Library, cx);
         } else {
             self.notify_library_surface(cx);
         }
@@ -5525,8 +5935,7 @@ impl MusicApp {
         self.home_carousel_previous_index = 0;
         self.home_playlist_index = 0;
         self.home_playlist_previous_index = 0;
-        self.home_playlist_hovered = false;
-        self.home_feature_hovered = None;
+        self.set_home_feature_hover(None);
         self.home_feature_previews.clear();
         self.home_feature_preview_loading.clear();
         self.online_recommendations_loading = false;
@@ -5535,6 +5944,23 @@ impl MusicApp {
         }
         self.refresh_online_recommendations(cx);
         cx.notify();
+    }
+
+    pub(crate) fn set_home_feature_hover(&mut self, next: Option<usize>) -> bool {
+        if self.home_feature_hovered == next {
+            return false;
+        }
+        self.home_feature_hovered = next;
+        let reduced = theme::prefers_reduced_motion();
+        for (index, motion) in self.home_feature_motion.iter_mut().enumerate() {
+            let visible = next == Some(index);
+            if reduced {
+                motion.jump_to(visible);
+            } else {
+                motion.set_target(visible);
+            }
+        }
+        true
     }
 
     pub(crate) fn ensure_feature_preview(
@@ -5551,7 +5977,7 @@ impl MusicApp {
         }
         let task = Tokio::spawn_result(cx, async move {
             let frontend = crate::plugin::frontend::global()
-                .ok_or_else(|| anyhow::anyhow!("插件前端尚未初始化"))?;
+                .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
             let tracks = frontend
                 .collection_tracks(&route, &collection, 0, 3)
                 .await?;
@@ -5596,7 +6022,6 @@ impl MusicApp {
         self.home_carousel_previous_index = 0;
         self.home_playlist_index = 0;
         self.home_playlist_previous_index = 0;
-        self.home_playlist_hovered = false;
         self.home_feature_previews.clear();
         self.home_feature_preview_loading.clear();
         let preferred_route = self.online_route.clone();
@@ -5768,7 +6193,7 @@ impl MusicApp {
                     app.online_user_playlists = user_playlists;
                     app.online_recommendations_loading = false;
                     if let Some(active_pl) = &mut app.active_online_playlist {
-                        if active_pl.title == "每日歌曲推荐" {
+                        if active_pl.title == crate::i18n::text("ui-daily-mix-b6e237","每日歌曲推荐") {
                             active_pl.tracks = app.online_daily_tracks.to_vec();
                             active_pl.cover_url =
                                 active_pl.tracks.first().and_then(|t| t.cover_url.clone());
@@ -5943,13 +6368,14 @@ impl MusicApp {
                         watchers.push(watcher);
                     }
                 }
-                Ok((roots, watchers))
+                let has_selected_files = library.has_imported_files()?;
+                Ok((roots, watchers, has_selected_files))
             })
             .await?
         });
 
         cx.spawn(async move |this, cx| -> Result<()> {
-            let (roots, watchers) = setup_task.await?;
+            let (roots, watchers, has_selected_files) = setup_task.await?;
             let scan_roots = roots.clone();
             this.update(cx, |this, cx| {
                 for root in roots {
@@ -5958,14 +6384,14 @@ impl MusicApp {
                     }
                 }
                 this.watchers.extend(watchers);
-                if !scan_roots.is_empty() {
+                if !scan_roots.is_empty() || has_selected_files {
                     this.scan_in_progress = true;
                     this.status = "增量检查音乐库中…".into();
                     cx.notify();
                 }
             })?;
 
-            if scan_roots.is_empty() {
+            if scan_roots.is_empty() && !has_selected_files {
                 return Ok(());
             }
 
@@ -6060,6 +6486,7 @@ impl MusicApp {
         if self.stage_prepared || self.stage_open || self.stage_animating {
             let _ = stage_controls::view(self, cx);
         }
+        crate::desktop::refresh_taskbar(self, cx);
     }
 
     fn sync_immersive_after_visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -6100,7 +6527,7 @@ impl MusicApp {
                 self.config.dynamic_blur,
                 self.config.blur_radius,
                 self.config.stage.fluid_color,
-                self.config.stage.effect_intensity,
+                self.config.stage.effect_strength(crate::settings::StageEffect::FluidPulse),
                 stage_visible,
                 cx,
             );
@@ -6137,7 +6564,7 @@ impl MusicApp {
                     self.config.dynamic_blur,
                     self.config.blur_radius,
                     self.config.stage.fluid_color,
-                    self.config.stage.effect_intensity,
+                    self.config.stage.effect_strength(crate::settings::StageEffect::FluidPulse),
                     stage_visible,
                     cx,
                 );
@@ -6509,7 +6936,7 @@ impl MusicApp {
                             && this.artwork_online_fallback_requested.insert(track_id)
                         {
                             this.enrichment_done.remove(&track_id);
-                            this.status = "本地封面不可用，正在尝试联网封面…".into();
+                            this.status = crate::i18n::text("ui-local-artwork-is-unavailable-looking-online-b24721", "本地封面不可用，正在尝试联网封面…").into();
                             this.request_current_enrichment(cx);
                         }
                     }
@@ -6915,71 +7342,149 @@ impl MusicApp {
         }
     }
 
-    fn custom_titlebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = self.snapshot.current_track.as_ref().map_or_else(
-            || "音栖岛 · 让声音有归处".to_string(),
-            |t| format!("{} · {}", t.title, t.artist),
-        );
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        let visible = !self.sidebar_collapsed;
+        self.sidebar_scroll_grab = None;
+        if theme::prefers_reduced_motion() {
+            self.sidebar_motion.jump_to(visible);
+        } else {
+            self.sidebar_motion.set_target(visible);
+        }
+        cx.notify();
+    }
 
+    fn app_header(
+        &self,
+        search_input: Entity<super::components::input::HostTextInput>,
+        window: &Window,
+        sidebar_width: f32,
+        search_width: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let brand_width = header_brand_width(sidebar_width);
+        // As the sidebar folds, bring its toggle alongside the logo without
+        // shifting the reserved Back and Search positions or their hit areas.
+        let brand_open = ((brand_width - HEADER_BRAND_MIN_WIDTH) / 60.0).clamp(0.0, 1.0);
+        let toggle_right = 8.0 + (1.0 - brand_open) * 19.0;
+        let maximized = window.is_maximized();
         div()
-            .id("custom-titlebar")
+            .id("app-header")
             .w_full()
-            .h(px(38.0))
+            .h(px(APP_HEADER_HEIGHT))
             .flex_none()
-            .bg(theme::BG_CANVAS)
-            .border_b_1()
-            .border_color(theme::BORDER_HAIRLINE)
             .flex()
             .items_center()
-            .justify_between()
-            .px_4()
+            .bg(theme::bg_canvas())
             .child(
                 div()
-                    .occlude()
-                    .window_control_area(gpui::WindowControlArea::Client)
+                    .id("app-header-brand")
+                    .relative()
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .w(px(brand_width))
+                    .h_full()
+                    .pt(px(APP_HEADER_TOP_PADDING))
+                    .flex_none()
                     .flex()
                     .items_center()
+                    .pl_4()
+                    .pr(px(38.0))
                     .gap_2()
-                    .child(traffic_light_button(
-                        "window-close",
-                        theme::TRAFFIC_LIGHT_RED,
-                        cx.listener(|_, _, _, cx| cx.quit()),
-                    ))
-                    .child(traffic_light_button(
-                        "window-minimize",
-                        theme::TRAFFIC_LIGHT_AMBER,
-                        cx.listener(|_, _, window, _| window.minimize_window()),
-                    ))
-                    .child(traffic_light_button(
-                        "window-maximize",
-                        theme::TRAFFIC_LIGHT_GREEN,
-                        cx.listener(|_, _, window, _| {
-                            if window.is_maximized() {
-                                window.restore_window();
-                            } else {
-                                window.maximize_window();
-                            }
-                        }),
-                    )),
+                    .when(sidebar_width > 0.0, |brand| {
+                        brand.bg(theme::bg_sidebar()).border_r_1().border_color(theme::border_hairline())
+                    })
+                    .child(
+                        gpui::img(super::image_cache::encoded_png(header_brand_icon()))
+                            .size(px(32.0))
+                            .flex_none()
+                            .object_fit(gpui::ObjectFit::Contain),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(0.0)).overflow_hidden()
+                            .opacity(brand_open)
+                            .text_base()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .whitespace_nowrap()
+                            .child(crate::i18n::text("ui-yinqidao-16a72c", "音栖岛")),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px((APP_HEADER_HEIGHT + APP_HEADER_TOP_PADDING - APP_HEADER_CAPTION_SIZE) * 0.5))
+                            .right(px(toggle_right))
+                            .child(caption_button(
+                                "app-header-sidebar-toggle",
+                                if self.sidebar_collapsed { icon!(panel_left_open) } else { icon!(panel_left_close) },
+                                if self.sidebar_collapsed { crate::i18n::text("ui-expand-sidebar-eea954", "展开侧边栏") } else { crate::i18n::text("ui-collapse-sidebar-a37ec8", "折叠侧边栏") },
+                                false,
+                                cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
+                            )),
+                    ),
             )
             .child(
                 div()
-                    .id("titlebar-drag-region")
+                    .id("app-header-back-slot")
+                    .mt(px(APP_HEADER_TOP_PADDING))
+                    .ml(px(APP_HEADER_SEARCH_INSET))
+                    .w(px(APP_HEADER_BACK_WIDTH))
+                    .flex_none()
+                    .child(if self.navigation_history.has_previous() {
+                        caption_button(
+                            "app-header-back", icon!(chevron_left), "返回 (Alt+←)", false,
+                            cx.listener(|this, _, _, cx| this.navigate_back(cx)),
+                        ).into_any_element()
+                    } else {
+                        div().id("app-header-back-disabled").size(px(30.0)).flex()
+                            .items_center().justify_center().opacity(0.30)
+                            .window_control_area(gpui::WindowControlArea::Client)
+                            .child(theme::themed_icon(icon!(chevron_left), 15.0, theme::text_secondary().into()))
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .id("app-header-search")
+                    .mt(px(APP_HEADER_TOP_PADDING))
+                    .ml(px(APP_HEADER_CONTROL_GAP))
+                    .w(px(search_width))
+                    .flex_none()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .window_control_area(gpui::WindowControlArea::Client)
+                    .child(div().flex_1().min_w(px(0.0)).child(search_input))
+                    .children((!self.search.is_empty()).then(|| {
+                        div()
+                            .id("app-header-search-clear")
+                            .absolute()
+                            .right(px(5.0))
+                            .top(px(5.0))
+                            .size(px(24.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .window_control_area(gpui::WindowControlArea::Client)
+                            .hover(|style| style.bg(theme::bg_hover()))
+                            .child(theme::themed_icon(icon!(x), 12.0, theme::text_secondary().into()))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.clear_search(cx);
+                                }),
+                            )
+                    })),
+            )
+            .child(
+                div()
+                    .id("app-header-drag")
                     .window_control_area(gpui::WindowControlArea::Drag)
                     .flex_1()
                     .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme::TEXT_SECONDARY)
-                            .truncate()
-                            .child(title),
-                    )
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(|_, event: &gpui::MouseDownEvent, window, _| {
@@ -6989,32 +7494,61 @@ impl MusicApp {
                         }),
                     ),
             )
+            .children(self.scan_in_progress.then(|| {
+                div()
+                    .mt(px(APP_HEADER_TOP_PADDING))
+                    .mr_2()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme::text_tertiary())
+                    .child(crate::i18n::text("ui-scanning-2e7eeb", "正在扫描"))
+            }))
             .child(
                 div()
-                    .occlude()
-                    .window_control_area(gpui::WindowControlArea::Client)
+                    .mt(px(APP_HEADER_TOP_PADDING))
+                    .pr_3()
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .size(px(7.0))
-                            .rounded_full()
-                            .bg(if self.scan_in_progress {
-                                theme::ACCENT_RED
+                    .gap_1()
+                    .child(caption_button(
+                        "app-header-settings", icon!(settings), "设置", false,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_settings_workspace(settings_page::SettingsWorkspace::Preferences, cx);
+                        }),
+                    ))
+                    .child(caption_button(
+                        "app-header-compact", icon!(picture_in_picture_2), "小窗口模式", false,
+                        cx.listener(|this, _, window, cx| {
+                            if let Err(error) = super::compact_player_window::open(window, this.engine.clone(), cx) {
+                                this.status = format!("打开小窗口失败: {error:#}");
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    .child(div().w(px(6.0)).flex_none())
+                    .child(caption_button(
+                        "window-minimize", icon!(minus), "最小化", false,
+                        cx.listener(|_, _, window, _| window.minimize_window()),
+                    ))
+                    .child(caption_button(
+                        "window-maximize", icon!(square),
+                        if maximized { crate::i18n::text("ui-restore-ddde08", "还原") } else { crate::i18n::text("ui-maximize-82c4aa", "最大化") }, false,
+                        cx.listener(|_, _, window, _| {
+                            if window.is_maximized() {
+                                window.restore_window();
                             } else {
-                                theme::SUCCESS_GREEN
-                            }),
-                    )
-                    .child(div().text_xs().text_color(theme::TEXT_TERTIARY).child(
-                        if self.scan_in_progress {
-                            "正在扫描"
-                        } else {
-                            "已就绪"
-                        },
+                                window.maximize_window();
+                            }
+                        }),
+                    ))
+                    .child(caption_button(
+                        "window-close", icon!(x), "关闭", true,
+                        cx.listener(|_, _, window, cx| crate::desktop::close(window, cx)),
                     )),
             )
     }
+
 }
 
 impl Drop for MusicApp {
@@ -7023,6 +7557,44 @@ impl Drop for MusicApp {
             self.flush_config_save();
         }
         self.send(PlayerCommand::Stop);
+    }
+}
+
+impl MusicApp {
+    pub(super) fn show_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.onboarding = Some(super::onboarding::Session::default());
+        cx.notify();
+    }
+
+    pub(super) fn finish_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.onboarding = None;
+        self.config.onboarding = crate::settings::OnboardingStatus::Finished;
+        self.flush_config_save();
+        cx.notify();
+    }
+
+    pub(super) fn set_appearance(
+        &mut self,
+        preference: crate::settings::AppearancePreference,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.appearance = preference;
+        self.save_config();
+        self.sync_appearance(window, cx);
+        cx.notify();
+    }
+
+    fn sync_appearance(&mut self, window: &Window, cx: &mut Context<Self>) {
+        use crate::settings::AppearancePreference::*;
+        let dark = match self.config.appearance {
+            System => matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark),
+            Light => false,
+            Dark => true,
+        };
+        if super::theme::set_dark(dark) {
+            cx.refresh_windows();
+        }
     }
 }
 
@@ -7053,8 +7625,20 @@ impl Render for MusicApp {
         self.start_background_work(cx);
         self.start_runtime_events(cx);
         self.ensure_plugin_sessions_restored(cx);
+        if self.appearance_subscription.is_none() {
+            self.sync_appearance(window, cx);
+            self.appearance_subscription = Some(cx.observe_window_appearance(window, |this, window, cx| {
+                this.sync_appearance(window, cx);
+            }));
+        }
+        if self.onboarding.is_some() {
+            return super::onboarding::render(self, window, cx);
+        }
 
         let now = std::time::Instant::now();
+        if self.sidebar_motion.deadline().is_some_and(|end| now < end) {
+            window.request_invalidation_for(cx.entity_id(), now + Duration::from_millis(16), cx);
+        }
         self.finish_stage_transition_if_due(now, cx);
         self.schedule_stage_transition_deadline(window, cx);
         // Compositor owns intermediate frames; one logical wakeup tears down a closed drawer.
@@ -7107,7 +7691,7 @@ impl Render for MusicApp {
             let dynamic_blur = self.config.dynamic_blur;
             let blur_radius = self.config.blur_radius;
             let fluid_color = self.config.stage.fluid_color;
-            let audio_intensity = self.config.stage.effect_intensity;
+            let audio_intensity = self.config.stage.effect_strength(crate::settings::StageEffect::FluidPulse);
             fluid_background.update(cx, |view, cx| {
                 view.sync(
                     track_id,
@@ -7167,7 +7751,7 @@ impl Render for MusicApp {
                     fluid_dynamic,
                     self.config.blur_radius,
                     self.config.stage.fluid_color,
-                    self.config.stage.effect_intensity,
+                    self.config.stage.effect_strength(crate::settings::StageEffect::FluidPulse),
                     fluid_active,
                     cx,
                 );
@@ -7184,7 +7768,9 @@ impl Render for MusicApp {
         // hidden application shell. This removes sidebar/online-playlist/mini-player work from
         // transport and drag frames.
         let base_shell = if stage_fully_covering {
-            div().size_full().bg(theme::BG_CANVAS).into_any_element()
+            // The stage can miss its first composited frame on resize or a swapchain
+            // redraw. Never expose the light Home canvas under a fully open stage.
+            div().size_full().bg(theme::STAGE_BG).into_any_element()
         } else {
             let (playback_progress, playback_time) = self.ensure_playback_progress(cx);
             let main_page = match self.page {
@@ -7202,6 +7788,13 @@ impl Render for MusicApp {
             let library_page = self.ensure_library_page(cx);
             let online_playlist_page = self.ensure_online_playlist_page(cx);
             let search_input = self.ensure_search_input(cx);
+            let show_search_history = search_input.read(cx).focus_handle(cx).is_focused(window)
+                && self.search.trim().is_empty()
+                && !self.config.search_history.is_empty();
+            let viewport_width = f32::from(window.viewport_size().width);
+            let sidebar_width = sidebar_visible_width(self, viewport_width, now);
+            let brand_width = header_brand_width(sidebar_width);
+            let search_width = header_search_width(viewport_width, brand_width);
             let content = match main_page {
                 AppPage::Home => home_page.clone().into_any_element(),
                 AppPage::Library => library_page.into_any_element(),
@@ -7216,8 +7809,8 @@ impl Render for MusicApp {
                 .relative()
                 .flex()
                 .flex_col()
-                .bg(theme::BG_CANVAS)
-                .text_color(theme::TEXT_PRIMARY)
+                .bg(theme::bg_canvas())
+                .text_color(theme::text_primary())
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
                     let modifiers = event.keystroke.modifiers;
@@ -7226,6 +7819,9 @@ impl Render for MusicApp {
                         this.begin_queue_drawer_transition(false, cx);
                     } else if this.acoustid_key_active {
                         this.update_acoustid_key(key, cx);
+                    } else if modifiers.alt && key == "left" {
+                        cx.stop_propagation();
+                        this.navigate_back(cx);
                     } else if modifiers.control && key.eq_ignore_ascii_case("f") {
                         this.search_active = true;
                         if let Some(input) = &this.search_input {
@@ -7244,13 +7840,23 @@ impl Render for MusicApp {
                         this.seek_relative(10_000, cx);
                     }
                 }))
-                .child(self.custom_titlebar(window, cx))
+                .child(self.app_header(search_input, window, sidebar_width, search_width, cx))
                 .child(
                     div()
                         .flex()
                         .flex_1()
                         .min_h(px(0.0))
-                        .child(sidebar(self, search_input, window, cx))
+                        .children((sidebar_width > 0.0).then(|| {
+                            div()
+                                .w(px(sidebar_width))
+                                .h_full()
+                                .flex_none()
+                                .overflow_hidden()
+                                .bg(theme::bg_sidebar())
+                                .border_r_1()
+                                .border_color(theme::border_hairline())
+                                .child(sidebar(self, sidebar_full_width(viewport_width), cx))
+                        }))
                         .child(
                             div()
                                 .flex_1()
@@ -7263,14 +7869,21 @@ impl Render for MusicApp {
                 .child(player::mini_player(
                     self,
                     cx,
+                    f32::from(window.viewport_size().width),
                     playback_progress,
                     playback_time,
                 ))
-                // A floating side sheet leaves navigation and the bottom transport in place.
-                .children(
-                    (self.queue_drawer_open || self.queue_drawer_motion.deadline().is_some())
-                        .then(|| queue_drawer::render(self, cx, window)),
-                )
+                .children(show_search_history.then(|| {
+                    div()
+                        .absolute()
+                        .top(px(APP_HEADER_HEIGHT - 4.0))
+                         .left(px(
+                            brand_width + APP_HEADER_SEARCH_INSET + APP_HEADER_BACK_WIDTH + APP_HEADER_CONTROL_GAP,
+                        ))
+                        .w(px(search_width.max(232.0)))
+                        .occlude()
+                        .child(search_history_dropdown(self, cx))
+                }))
                 .into_any_element()
         };
 
@@ -7316,8 +7929,11 @@ impl Render for MusicApp {
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
                     if key == "escape" {
+                        cx.stop_propagation();
                         if this.active_modal.is_some() {
                             this.close_modal(cx);
+                        } else if this.queue_drawer_open {
+                            this.begin_queue_drawer_transition(false, cx);
                         } else {
                             this.close_stage(cx);
                         }
@@ -7412,6 +8028,33 @@ impl Render for MusicApp {
             None
         };
 
+        // Scope keyboard input to the same queue sheet on either surface.
+        // Bind once per opening and restore the previous focus on close.
+        if self.queue_drawer_open && self.queue_drawer_focus.is_none() {
+            let previous = window.focused(cx);
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            self.queue_drawer_focus = Some((focus, previous));
+        } else if !self.queue_drawer_open
+            && let Some((focus, previous)) = self.queue_drawer_focus.take()
+            && focus.is_focused(window)
+        {
+            if let Some(previous) = previous {
+                window.focus(&previous, cx);
+            } else {
+                window.blur(cx);
+            }
+        }
+        // One shared queue above the active surface and below dialogs.
+        let queue_drawer = (self.queue_drawer_open || self.queue_drawer_motion.deadline().is_some())
+            .then(|| {
+                queue_drawer::render(
+                    self,
+                    self.queue_drawer_focus.as_ref().map(|(focus, _)| focus),
+                    cx,
+                    window,
+                )
+            });
         let global_modal = super::components::modal::render(self, cx);
 
         div()
@@ -7429,6 +8072,7 @@ impl Render for MusicApp {
             )
             .child(base_shell)
             .children(stage_drawer)
+            .children(queue_drawer)
             .children(global_modal)
             .children(self.toast_stack.as_ref().map(|stack| {
                 div()
@@ -7438,15 +8082,17 @@ impl Render for MusicApp {
                     .child(AnyView::from(stack.clone()))
                     .into_any_element()
             }))
+            .into_any_element()
     }
 }
 
 const SIDEBAR_HOVER_GROUP: &str = "music-app-sidebar-hover";
 const SIDEBAR_SCROLLBAR_TRACK_INSET: f32 = 6.0;
 const SIDEBAR_SCROLLBAR_TRACK_WIDTH: f32 = 10.0;
-const SIDEBAR_SCROLLBAR_THUMB_WIDTH: f32 = 6.0;
-const SIDEBAR_SCROLLBAR_RIGHT_INSET: f32 = 3.0;
+const SIDEBAR_SCROLLBAR_THUMB_WIDTH: f32 = 3.0;
+const SIDEBAR_SCROLLBAR_RIGHT_INSET: f32 = 0.0;
 const SIDEBAR_SCROLLBAR_MIN_THUMB: f32 = 36.0;
+const SIDEBAR_SCROLLBAR_MAX_THUMB: f32 = 88.0;
 
 /// Drag payload for the custom sidebar rail. The unit struct only exists so
 /// `on_drag_move` can filter to this rail; geometry comes from the shared
@@ -7462,12 +8108,13 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
     let viewport_height = f32::from(viewport.size.height);
     let max_offset = f32::from(app.sidebar_scroll.max_offset().height);
     let offset = f32::from(app.sidebar_scroll.offset().y);
-    let Some(geometry) = scrollbar_geometry(
+    let Some(geometry) = scrollbar_geometry_with_thumb_limit(
         viewport_height,
         max_offset,
         offset,
         SIDEBAR_SCROLLBAR_TRACK_INSET,
         SIDEBAR_SCROLLBAR_MIN_THUMB,
+        SIDEBAR_SCROLLBAR_MAX_THUMB,
     ) else {
         return div().into_any_element();
     };
@@ -7481,8 +8128,9 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
         .w(px(SIDEBAR_SCROLLBAR_THUMB_WIDTH))
         .h(px(geometry.thumb_height))
         .rounded_full()
-        .bg(theme::TEXT_TERTIARY)
-        .hover(|s| s.bg(theme::TEXT_SECONDARY));
+        .opacity(0.56)
+        .bg(theme::text_tertiary())
+        .hover(|s| s.bg(theme::text_secondary()));
 
     let dragging = app.sidebar_scroll_grab.is_some();
     let mut rail = div()
@@ -7506,12 +8154,13 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
                 let viewport_height = f32::from(viewport.size.height);
                 let max_offset = f32::from(this.sidebar_scroll.max_offset().height);
                 let offset = f32::from(this.sidebar_scroll.offset().y);
-                let Some(geometry) = scrollbar_geometry(
+                let Some(geometry) = scrollbar_geometry_with_thumb_limit(
                     viewport_height,
                     max_offset,
                     offset,
                     SIDEBAR_SCROLLBAR_TRACK_INSET,
                     SIDEBAR_SCROLLBAR_MIN_THUMB,
+                    SIDEBAR_SCROLLBAR_MAX_THUMB,
                 ) else {
                     return;
                 };
@@ -7565,12 +8214,13 @@ fn sidebar_scrollbar(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
                 let viewport_height = f32::from(this.sidebar_scroll.bounds().size.height);
                 let max_offset = f32::from(this.sidebar_scroll.max_offset().height);
                 let offset = f32::from(this.sidebar_scroll.offset().y);
-                let Some(geometry) = scrollbar_geometry(
+                let Some(geometry) = scrollbar_geometry_with_thumb_limit(
                     viewport_height,
                     max_offset,
                     offset,
                     SIDEBAR_SCROLLBAR_TRACK_INSET,
                     SIDEBAR_SCROLLBAR_MIN_THUMB,
+                    SIDEBAR_SCROLLBAR_MAX_THUMB,
                 ) else {
                     return;
                 };
@@ -7604,9 +8254,9 @@ fn search_history_dropdown(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::
         .w_full()
         .p_3()
         .rounded_xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::BORDER_CARD)
+        .border_color(theme::border_card())
         .shadow_sm()
         .flex()
         .flex_col()
@@ -7620,8 +8270,8 @@ fn search_history_dropdown(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme::TEXT_TERTIARY)
-                        .child("搜索历史记录"),
+                        .text_color(theme::text_tertiary())
+                        .child(crate::i18n::text("ui-search-history-82fe5c", "搜索历史记录")),
                 )
                 .child(
                     div()
@@ -7631,10 +8281,10 @@ fn search_history_dropdown(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::
                         .rounded_md()
                         .cursor_pointer()
                         .text_xs()
-                        .text_color(theme::TEXT_SECONDARY)
-                        .hover(|style| style.text_color(theme::TEXT_PRIMARY))
+                        .text_color(theme::text_secondary())
+                        .hover(|style| style.text_color(theme::text_primary()))
                         .transition(theme::press_transition())
-                        .child("清理")
+                        .child(crate::i18n::text("ui-clear-9d2998", "清理"))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -7659,7 +8309,7 @@ fn search_history_dropdown(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::
                         .rounded_full()
                         .bg(theme::bg_hover())
                         .text_xs()
-                        .text_color(theme::TEXT_PRIMARY)
+                        .text_color(theme::text_primary())
                         .cursor_pointer()
                         .hover(|style| style.bg(theme::accent_red_muted()))
                         .transition(theme::press_transition())
@@ -7738,8 +8388,8 @@ fn sidebar_my_header(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
             div()
                 .text_xs()
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(theme::TEXT_TERTIARY)
-                .child("我的"),
+                .text_color(theme::text_tertiary())
+                .child(crate::i18n::text("ui-my-music-7f1d9d", "我的")),
         )
         .child(
             div()
@@ -7754,7 +8404,7 @@ fn sidebar_my_header(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
                 .child(theme::themed_icon(
                     icon!(pencil_line),
                     13.0,
-                    theme::TEXT_TERTIARY.into(),
+                    theme::text_tertiary().into(),
                 ))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
@@ -7783,13 +8433,13 @@ fn sidebar_my_expand_toggle(expanded: bool, cx: &mut Context<MusicApp>) -> gpui:
                 icon!(chevron_down)
             },
             13.0,
-            theme::TEXT_TERTIARY.into(),
+            theme::text_tertiary().into(),
         ))
         .child(
             div()
                 .text_xs()
-                .text_color(theme::TEXT_TERTIARY)
-                .child(if expanded { "收起" } else { "更多" }),
+                .text_color(theme::text_tertiary())
+                .child(if expanded { crate::i18n::text("ui-collapse-afd4b7", "收起") } else { crate::i18n::text("ui-more-38844b", "更多") }),
         )
         .on_mouse_down(
             gpui::MouseButton::Left,
@@ -7813,7 +8463,7 @@ fn sidebar_my_module_item(
                 && app
                     .active_online_playlist
                     .as_ref()
-                    .is_some_and(|playlist| playlist.title == "我喜欢的音乐")
+                    .is_some_and(|playlist| playlist.title == crate::i18n::text("ui-liked-songs-ce676b","我喜欢的音乐"))
         }
         SidebarMyModule::PlayerFavorites => {
             app.page == AppPage::Library && app.library_tab == LibraryTab::Favorites
@@ -7829,7 +8479,7 @@ fn sidebar_my_module_item(
                 && app
                     .active_online_playlist
                     .as_ref()
-                    .is_some_and(|playlist| playlist.title == "我的音乐网盘")
+                    .is_some_and(|playlist| playlist.title == crate::i18n::text("ui-my-music-cloud-6abf4a","我的音乐网盘"))
         }
         SidebarMyModule::Unknown => false,
     };
@@ -7883,16 +8533,8 @@ fn sidebar_my_module_item(
     }
 }
 
-fn sidebar(
-    app: &MusicApp,
-    search_input: Entity<crate::ui::components::input::HostTextInput>,
-    window: &Window,
-    cx: &mut Context<MusicApp>,
-) -> impl IntoElement {
+fn sidebar(app: &MusicApp, width: f32, cx: &mut Context<MusicApp>) -> impl IntoElement {
     let track_count = app.tracks.len();
-    let search_focused = search_input.read(cx).focus_handle(cx).is_focused(window);
-    let show_search_history =
-        search_focused && app.search.trim().is_empty() && !app.config.search_history.is_empty();
 
     let (my_section, created_section, collected_section, music_library_section) = if app
         .has_online_plugins
@@ -7926,7 +8568,7 @@ fn sidebar(
                 .flex_col()
                 .gap_1()
                 .child(render_playlist_group_header(
-                    "创建的歌单",
+                    crate::i18n::text("ui-created-playlists-082691","创建的歌单"),
                     count,
                     collapsed,
                     cx.listener(|this, _, _, cx| {
@@ -7965,7 +8607,7 @@ fn sidebar(
                 .flex_col()
                 .gap_1()
                 .child(render_playlist_group_header(
-                    "收藏的歌单",
+                    crate::i18n::text("ui-saved-playlists-006d22","收藏的歌单"),
                     count,
                     collapsed,
                     cx.listener(|this, _, _, cx| {
@@ -8022,21 +8664,21 @@ fn sidebar(
             .flex()
             .flex_col()
             .gap_1()
-            .child(sidebar_section_header("音乐库"))
+            .child(sidebar_section_header(crate::i18n::text("ui-library-ab183d","音乐库")))
             .child(sidebar_item(
-                "专辑",
+                crate::i18n::text("ui-album-9e0707","专辑"),
                 icon!(disc_3),
                 app.page == AppPage::Library && app.library_tab == LibraryTab::Albums,
                 cx.listener(|this, _, _, cx| this.show_library_tab(LibraryTab::Albums, cx)),
             ))
             .child(sidebar_item(
-                "艺术家",
+                crate::i18n::text("ui-artist-810452","艺术家"),
                 icon!(users_round),
                 app.page == AppPage::Library && app.library_tab == LibraryTab::Artists,
                 cx.listener(|this, _, _, cx| this.show_library_tab(LibraryTab::Artists, cx)),
             ))
             .child(sidebar_item(
-                "播放队列",
+                crate::i18n::text("ui-play-queue-f01b68","播放队列"),
                 icon!(list_music),
                 app.page == AppPage::Library && app.library_tab == LibraryTab::Playlists,
                 cx.listener(|this, _, _, cx| {
@@ -8056,9 +8698,9 @@ fn sidebar(
             .flex()
             .flex_col()
             .gap_1()
-            .child(sidebar_section_header("音乐库"))
+            .child(sidebar_section_header(crate::i18n::text("ui-library-ab183d","音乐库")))
             .child(sidebar_item(
-                "本地音乐",
+                crate::i18n::text("ui-local-music-a9531e","本地音乐"),
                 icon!(music),
                 app.page == AppPage::Library && app.library_tab == LibraryTab::Songs,
                 cx.listener(|this, _, _, cx| {
@@ -8066,7 +8708,7 @@ fn sidebar(
                 }),
             ))
             .child(sidebar_item(
-                "播放器收藏",
+                crate::i18n::text("ui-player-favorites-c55605","播放器收藏"),
                 icon!(heart_handshake),
                 app.page == AppPage::Library && app.library_tab == LibraryTab::Favorites,
                 cx.listener(|this, _, _, cx| {
@@ -8074,7 +8716,7 @@ fn sidebar(
                 }),
             ))
             .child(sidebar_item(
-                "最近播放",
+                crate::i18n::text("ui-recently-played-c35040","最近播放"),
                 icon!(history),
                 app.page == AppPage::Library && app.library_tab == LibraryTab::Recent,
                 cx.listener(|this, _, _, cx| {
@@ -8082,19 +8724,19 @@ fn sidebar(
                 }),
             ))
             .child(sidebar_item(
-                "专辑",
+                crate::i18n::text("ui-album-9e0707","专辑"),
                 icon!(disc_3),
                 app.page == AppPage::Library && app.library_tab == LibraryTab::Albums,
                 cx.listener(|this, _, _, cx| this.show_library_tab(LibraryTab::Albums, cx)),
             ))
             .child(sidebar_item(
-                "艺术家",
+                crate::i18n::text("ui-artist-810452","艺术家"),
                 icon!(users_round),
                 app.page == AppPage::Library && app.library_tab == LibraryTab::Artists,
                 cx.listener(|this, _, _, cx| this.show_library_tab(LibraryTab::Artists, cx)),
             ))
             .child(sidebar_item(
-                "播放队列",
+                crate::i18n::text("ui-play-queue-f01b68","播放队列"),
                 icon!(list_music),
                 app.page == AppPage::Library && app.library_tab == LibraryTab::Playlists,
                 cx.listener(|this, _, _, cx| {
@@ -8108,103 +8750,12 @@ fn sidebar(
     div()
         .id("music-app-sidebar")
         .group(SIDEBAR_HOVER_GROUP)
-        .w(px(236.0))
+        .w(px(width))
         .h_full()
         .flex_none()
         .flex()
         .flex_col()
-        .bg(theme::BG_SIDEBAR)
-        .border_r_1()
-        .border_color(theme::BORDER_HAIRLINE)
-        .child(
-            div()
-                .flex_none()
-                .px_4()
-                .pt_5()
-                .pb_3()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_2()
-                        .py_1()
-                        .child(
-                            div()
-                                .size(px(32.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_lg()
-                                .bg(theme::ACCENT_RED)
-                                .child(theme::themed_icon(
-                                    icon!(audio_waveform),
-                                    18.0,
-                                    theme::dark::white(1.0),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::TEXT_PRIMARY)
-                                        .child("音栖岛"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::TEXT_TERTIARY)
-                                        .child("让声音有归处"),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("sidebar-search-container")
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(div().flex_1().min_w(px(0.0)).child(search_input))
-                        .children(if !app.search.is_empty() {
-                            Some(
-                                div()
-                                    .id("sidebar-search-clear-btn")
-                                    .size(px(24.0))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::bg_hover()))
-                                    .transition(theme::press_transition())
-                                    .child(theme::themed_icon(
-                                        icon!(x),
-                                        12.0,
-                                        theme::TEXT_SECONDARY.into(),
-                                    ))
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.clear_search(cx);
-                                        }),
-                                    ),
-                            )
-                        } else {
-                            None
-                        }),
-                )
-                .children(show_search_history.then(|| search_history_dropdown(app, cx))),
-        )
+        .bg(theme::bg_sidebar())
         .child(
             div()
                 .relative()
@@ -8226,9 +8777,9 @@ fn sidebar(
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(sidebar_section_header("探索"))
+                                .child(sidebar_section_header(crate::i18n::text("ui-explore-98ceb5","探索")))
                                 .child(sidebar_item(
-                                    "发现",
+                                    crate::i18n::text("ui-discover-10493d","发现"),
                                     icon!(compass),
                                     app.page == AppPage::Home,
                                     cx.listener(|this, _, _, cx| this.show_page(AppPage::Home, cx)),
@@ -8243,24 +8794,23 @@ fn sidebar(
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(sidebar_section_header("服务与系统"))
+                                .child(sidebar_section_header(crate::i18n::text("ui-services-and-system-46b9ed","服务与系统")))
                                 .child(sidebar_item(
-                                    "插件中心",
+                                    crate::i18n::text("ui-plugins-b1e126","插件中心"),
                                     icon!(plug),
                                     app.page == AppPage::Settings
                                         && settings_page::workspace()
                                             == settings_page::SettingsWorkspace::Plugins,
                                     cx.listener(|this, _, _, cx| {
-                                        settings_page::select_workspace(
+                                        this.show_settings_workspace(
                                             settings_page::SettingsWorkspace::Plugins,
                                             cx,
                                         );
-                                        this.show_page(AppPage::Settings, cx);
                                     }),
                                 ))
                                 .children(app.has_online_plugins.then(|| {
                                     sidebar_item(
-                                        "音乐服务",
+                                        crate::i18n::text("ui-music-services-08702c","音乐服务"),
                                         icon!(cloud),
                                         app.page == AppPage::Settings
                                             && (settings_page::workspace()
@@ -8268,26 +8818,24 @@ fn sidebar(
                                                 || settings_page::workspace()
                                                     == settings_page::SettingsWorkspace::Services),
                                         cx.listener(|this, _, _, cx| {
-                                            settings_page::select_workspace(
+                                            this.show_settings_workspace(
                                                 settings_page::SettingsWorkspace::Authentication,
                                                 cx,
                                             );
-                                            this.show_page(AppPage::Settings, cx);
                                         }),
                                     )
                                 }))
                                 .child(sidebar_item(
-                                    "偏好设置",
+                                    crate::i18n::text("ui-preferences-57907a","偏好设置"),
                                     icon!(settings),
                                     app.page == AppPage::Settings
                                         && settings_page::workspace()
                                             == settings_page::SettingsWorkspace::Preferences,
                                     cx.listener(|this, _, _, cx| {
-                                        settings_page::select_workspace(
+                                        this.show_settings_workspace(
                                             settings_page::SettingsWorkspace::Preferences,
                                             cx,
                                         );
-                                        this.show_page(AppPage::Settings, cx);
                                     }),
                                 )),
                         )
@@ -8308,13 +8856,19 @@ fn sidebar(
                                         theme::SUCCESS_GREEN
                                     },
                                 ))
-                                .child(div().text_xs().text_color(theme::TEXT_TERTIARY).child(
+                                .child(div().text_xs().text_color(theme::text_tertiary()).child(
                                     if app.scan_in_progress {
-                                        "正在扫描同步...".to_string()
+                                        crate::i18n::text("ui-scanning-for-changes-cebd0d", "正在扫描同步...").to_string()
                                     } else {
-                                        format!("已收录 {track_count} 首音乐")
+                                        crate::i18n::count("local-track-count", track_count, || format!("已收录 {track_count} 首音乐"))
                                     },
                                 )),
+                        )
+                        .children(
+                            app.config
+                                .player_chrome
+                                .floating_transport
+                                .then(super::control_glass::scroll_tail),
                         ),
                 )
                 .child(sidebar_scrollbar(app, cx)),
@@ -8350,14 +8904,14 @@ where
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::TEXT_SECONDARY)
+                        .text_color(theme::text_secondary())
                         .child(title.to_string()),
                 )
                 .child(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(theme::TEXT_TERTIARY)
+                        .text_color(theme::text_tertiary())
                         .child(format!("{count}")),
                 ),
         )
@@ -8368,7 +8922,7 @@ where
                 icon!(chevron_up)
             },
             13.0,
-            theme::TEXT_TERTIARY.into(),
+            theme::text_tertiary().into(),
         ))
         .into_any_element()
 }
@@ -8421,7 +8975,7 @@ fn render_playlist_sidebar_item(
                 .rounded(px(theme::RADIUS_SM))
                 .overflow_hidden()
                 .border_1()
-                .border_color(theme::BORDER_CARD)
+                .border_color(theme::border_card())
                 .child(crate::ui::image_cache::render_remote_cover(
                     pl_cover.as_deref(),
                     32.0,
@@ -8450,7 +9004,7 @@ fn render_playlist_sidebar_item(
                         .text_color(if active {
                             theme::ACCENT_RED
                         } else {
-                            theme::TEXT_PRIMARY
+                            theme::text_primary()
                         })
                         .whitespace_normal()
                         .line_clamp(2)
@@ -8471,7 +9025,7 @@ fn render_playlist_sidebar_item(
                         source_id: click_source_id.clone(),
                     },
                     click_name.clone(),
-                    format!("共 {pl_track_count} 首歌曲"),
+                    crate::i18n::count("tracks-count", pl_track_count as usize, || format!("共 {pl_track_count} 首歌曲")),
                     click_cover.clone(),
                     cx,
                 );
@@ -8493,7 +9047,7 @@ where
     let text_color = if active {
         theme::ACCENT_RED
     } else {
-        theme::TEXT_SECONDARY
+        theme::text_secondary()
     };
     let bg_color = if active {
         theme::accent_red_muted()
@@ -8536,7 +9090,7 @@ where
                         .bg(if active {
                             theme::ACCENT_RED
                         } else {
-                            theme::TEXT_TERTIARY
+                            theme::text_tertiary()
                         }),
                 )
                 .child(
@@ -8555,7 +9109,7 @@ where
         .children(subtitle.map(|sub| {
             div()
                 .text_xs()
-                .text_color(theme::TEXT_TERTIARY)
+                .text_color(theme::text_tertiary())
                 .flex_none()
                 .child(sub.to_string())
         }))
@@ -8570,7 +9124,7 @@ fn sidebar_section_header(title: &str) -> impl IntoElement {
         .pb_1()
         .text_xs()
         .font_weight(gpui::FontWeight::BOLD)
-        .text_color(theme::TEXT_TERTIARY)
+        .text_color(theme::text_tertiary())
         .child(title.to_uppercase())
 }
 
@@ -8586,12 +9140,12 @@ where
     let text_color = if active {
         theme::ACCENT_RED
     } else {
-        theme::TEXT_PRIMARY
+        theme::text_primary()
     };
     let icon_color = if active {
         theme::ACCENT_RED.into()
     } else {
-        theme::TEXT_TERTIARY.into()
+        theme::text_tertiary().into()
     };
     let bg_color = if active {
         theme::accent_red_muted()
@@ -8644,23 +9198,30 @@ where
         .on_mouse_down(gpui::MouseButton::Left, on_press)
 }
 
-fn traffic_light_button<F>(id: &'static str, color: gpui::Rgba, on_press: F) -> impl IntoElement
-where
-    F: Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
-{
+fn caption_button(
+    id: &'static str,
+    icon_path: &'static str,
+    label: &'static str,
+    close: bool,
+    on_press: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    use super::components::tooltip::tooltip;
     div()
-        .id(SharedString::from(id))
-        .size(px(12.0))
-        .rounded_full()
-        .bg(color)
-        .border_1()
-        .border_color(theme::dark::scrim(0.15))
+        .id(id)
+        .size(px(APP_HEADER_CAPTION_SIZE))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
         .cursor_pointer()
         .occlude()
         .window_control_area(gpui::WindowControlArea::Client)
-        .hover(|s| s.opacity(0.80))
+        .hover(move |s| s.bg(if close { theme::accent_red_muted() } else { theme::bg_hover() }))
         .transition(theme::press_transition())
-        .active(|s| s.scale(theme::PRESS_STRONG))
+        .active(|s| s.scale(theme::PRESS_STANDARD))
+        .tooltip(tooltip(label))
+        .child(theme::themed_icon(icon_path, 15.0, theme::text_secondary().into()))
         .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
             cx.stop_propagation();
             on_press(event, window, cx);

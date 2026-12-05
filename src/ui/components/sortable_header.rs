@@ -1,7 +1,7 @@
 use gpui::{App, MouseDownEvent, Stateful, Window, div, prelude::*, px};
 use lucide_gpui::icon;
 
-use crate::ui::theme::{self, ACCENT_RED, TEXT_TERTIARY};
+use crate::ui::theme::{self, ACCENT_RED, text_tertiary};
 
 /// Sort direction for a clickable table header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +68,7 @@ pub(crate) fn sortable_header_cell<K: Copy + PartialEq + 'static>(
     let arrow_color = if active.is_some() {
         ACCENT_RED.into()
     } else {
-        TEXT_TERTIARY.into()
+        text_tertiary().into()
     };
     div()
         .id(id)
@@ -76,7 +76,7 @@ pub(crate) fn sortable_header_cell<K: Copy + PartialEq + 'static>(
         .items_center()
         .gap_1()
         .cursor_pointer()
-        .hover(|style| style.text_color(theme::TEXT_SECONDARY))
+        .hover(|style| style.text_color(theme::text_secondary()))
         .child(div().child(label))
         .child(
             theme::themed_icon(arrow, 11.0, arrow_color).opacity(if active.is_some() {

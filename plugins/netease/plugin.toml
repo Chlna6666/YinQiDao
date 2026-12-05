@@ -52,3 +52,21 @@ quality_profiles = [
   { id = "dolby", label = "杜比全景声" },
   { id = "vivid", label = "臻音全景声" },
 ]
+
+[localizations.en]
+name = "NetEase Music"
+description = "NetEase Music provider: sign-in, search, lyrics, artwork, streaming, playlists, cloud library, favorites, daily and personalized recommendations, and playback syncing."
+
+[localizations.en.providers.netease]
+display_name = "NetEase Music"
+
+[localizations.en.providers.netease.quality_labels]
+standard = "Standard · 128 kbps"
+higher = "Higher · 192 kbps"
+exhigh = "Excellent · 320 kbps"
+lossless = "Lossless · FLAC"
+jyeffect = "HD Studio Sound"
+jymaster = "Master Recording"
+sky = "Immersive Surround"
+dolby = "Dolby Atmos"
+vivid = "Audio Vivid"

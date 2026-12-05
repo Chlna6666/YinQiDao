@@ -3,6 +3,41 @@
 #[cfg(windows)]
 use std::ffi::c_void;
 
+/// Read the Windows animation preference once per application launch.
+pub(crate) fn prefers_reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        static REDUCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *REDUCED.get_or_init(|| {
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SystemParametersInfoW(
+                    action: u32,
+                    param: u32,
+                    value: *mut c_void,
+                    flags: u32,
+                ) -> i32;
+            }
+            const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+            let mut enabled = 1_i32;
+            // This GET action writes one Win32 BOOL to the supplied address.
+            let read = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    (&mut enabled as *mut i32).cast(),
+                    0,
+                )
+            };
+            read != 0 && enabled == 0
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(windows)]
 fn native_hwnd(window: &gpui::Window) -> Option<*mut c_void> {
     use raw_window_handle::RawWindowHandle;
@@ -24,11 +59,9 @@ pub(crate) fn window_hwnd(window: &gpui::Window) -> Option<isize> {
 #[cfg(windows)]
 fn remove_overlay_non_client_chrome(hwnd: *mut c_void) {
     const DWMWA_NCRENDERING_POLICY: u32 = 2;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
 
     const DWMNCRP_DISABLED: u32 = 1;
-    const DWMWCP_DONOTROUND: u32 = 1;
     const DWMWA_COLOR_NONE: u32 = 0xffff_fffe;
 
     #[link(name = "dwmapi")]
@@ -54,10 +87,8 @@ fn remove_overlay_non_client_chrome(hwnd: *mut c_void) {
         }
     }
 
-    // A desktop lyric surface is fully client-drawn and alpha-composited. Native non-client
-    // rendering only adds a border/rounded frame/drop shadow around otherwise transparent pixels.
+    // Keep the lyrics HWND frameless in both optical modes.
     apply(hwnd, DWMWA_NCRENDERING_POLICY, &DWMNCRP_DISABLED);
-    apply(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
     apply(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
 }
 
@@ -136,6 +167,164 @@ fn apply_topmost(hwnd: *mut c_void, enabled: bool) -> bool {
     // SAFETY: `hwnd` comes from the live GPUI window. SetWindowPos does not retain either handle;
     // NOMOVE/NOSIZE/NOACTIVATE keep this operation limited to z-order and frame recomputation.
     unsafe { SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags) != 0 }
+}
+
+/// Apply the native Windows accent blur to the existing transparent GPUI HWND.
+#[cfg(windows)]
+pub(crate) fn sync_desktop_lyrics_backdrop(window: &gpui::Window, enabled: bool) -> bool {
+    let Some(hwnd) = native_hwnd(window) else {
+        return false;
+    };
+    let requested = enabled && windows_transparency_enabled();
+    if !requested {
+        // Remove the material first, so switching off never shows a square
+        // blur for a frame before the shader-only mask takes over.
+        set_windows_accent_blur(hwnd, false);
+        set_windows_lyric_corners(hwnd, false);
+        return false;
+    }
+    // A window region only crops the app surface, not the Accent backdrop.
+    // DWM owns the shape of its backdrop; don't leave a square blur underneath
+    // the rounded GPUI shader on systems without a corner policy.
+    let rounded = set_windows_lyric_corners(hwnd, requested);
+    let enabled = requested && rounded;
+    let applied = set_windows_accent_blur(hwnd, enabled);
+    if requested && !applied {
+        set_windows_lyric_corners(hwnd, false);
+    }
+    tracing::debug!(enabled, applied, "desktop lyrics Windows rounded backdrop");
+    enabled && applied
+}
+
+/// Use the compositor protocol, not an application-side background capture.
+#[cfg(not(windows))]
+pub(crate) fn sync_desktop_lyrics_backdrop(window: &gpui::Window, enabled: bool) -> bool {
+    use gpui::WindowBackgroundAppearance::{Blurred, Transparent};
+    // Keep the request even if Wayland advertises the blur manager later.
+    let requested = if enabled { Blurred } else { Transparent };
+    if window.background_appearance() != requested {
+        window.set_background_appearance(requested);
+    }
+    enabled && window.effective_background_appearance() == Blurred
+}
+
+#[cfg(windows)]
+fn set_windows_lyric_corners(hwnd: *mut c_void, rounded: bool) -> bool {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            attribute: u32,
+            value: *const c_void,
+            value_size: u32,
+        ) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWCP_ROUND: u32 = 2;
+    let preference = if rounded {
+        DWMWCP_ROUND
+    } else {
+        DWMWCP_DONOTROUND
+    };
+    // SAFETY: the widget owns the live HWND; DWM copies the stack value.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&raw const preference).cast(),
+            size_of::<u32>() as u32,
+        ) >= 0
+    }
+}
+
+#[cfg(windows)]
+fn windows_transparency_enabled() -> bool {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            key: *mut c_void,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut c_void,
+            len: *mut u32,
+        ) -> i32;
+    }
+    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let name: Vec<u16> = "EnableTransparency".encode_utf16().chain([0]).collect();
+    let mut enabled = 1u32;
+    let mut len = size_of::<u32>() as u32;
+    // SAFETY: predefined HKCU handle, terminated strings and a four-byte DWORD output.
+    let result = unsafe {
+        RegGetValueW(
+            -2_147_483_647_isize as *mut c_void,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            0x10,
+            std::ptr::null_mut(),
+            (&raw mut enabled).cast(),
+            &mut len,
+        )
+    };
+    result != 0 || enabled != 0
+}
+
+#[cfg(windows)]
+fn set_windows_accent_blur(hwnd: *mut c_void, enabled: bool) -> bool {
+    #[repr(C)]
+    struct AccentPolicy {
+        state: i32,
+        flags: u32,
+        color: u32,
+        animation: u32,
+    }
+    #[repr(C)]
+    struct CompositionAttribute {
+        kind: i32,
+        data: *mut c_void,
+        size: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *const c_void;
+    }
+
+    // DWM's documented transient-window Acrylic becomes solid on this
+    // NOACTIVATE popup. Accent blur behind works without activation, without a
+    // second swapchain, and without pixel capture. This compatibility API is
+    // dynamically resolved: a missing/rejected entry point keeps plain alpha.
+    let mut policy = AccentPolicy {
+        state: if enabled { 3 } else { 0 }, // ACCENT_ENABLE_BLURBEHIND / DISABLED
+        flags: 0,
+        color: 0,
+        animation: 0,
+    };
+    let mut request = CompositionAttribute {
+        kind: 19, // WCA_ACCENT_POLICY
+        data: (&raw mut policy).cast(),
+        size: size_of::<AccentPolicy>(),
+    };
+    // SAFETY: hwnd belongs to the live lyric widget, User32 is already in use,
+    // and this known system export consumes a synchronous C-layout payload.
+    unsafe {
+        let module = GetModuleHandleA(c"user32.dll".as_ptr().cast());
+        if module.is_null() {
+            return false;
+        }
+        let function = GetProcAddress(module, c"SetWindowCompositionAttribute".as_ptr().cast());
+        if function.is_null() {
+            return false;
+        }
+        let function: unsafe extern "system" fn(*mut c_void, *mut CompositionAttribute) -> i32 =
+            std::mem::transmute(function);
+        function(hwnd, &mut request) != 0
+    }
 }
 
 #[cfg(windows)]

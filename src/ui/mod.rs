@@ -5,6 +5,9 @@ pub(crate) mod audio_debug_analysis;
 pub(crate) mod audio_debug_window;
 pub(crate) mod audio_spatial_debug_3d;
 pub mod components;
+mod control_glass;
+#[cfg(nova_liquid_backdrop)]
+mod dock_lens;
 mod enrichment;
 mod favorite_sync;
 mod home;
@@ -16,11 +19,14 @@ mod mini_player_lyrics;
 mod mini_player_view;
 mod online_audio_cache;
 mod online_playlist;
+mod onboarding;
+pub(crate) mod local_import;
 mod player_facade;
 #[allow(dead_code)]
 mod player_legacy;
 mod queue_cover;
 mod queue_drawer;
+pub(crate) mod compact_player_window;
 mod quick_audio_window;
 #[rustfmt::skip]
 mod player_stage;

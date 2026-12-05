@@ -52,7 +52,7 @@ fn complete_refresh(result: Result<Vec<PluginSummary>>) {
         Ok(plugins) => {
             state.plugins = Arc::new(plugins);
             if state.status.is_empty() {
-                state.status = "插件列表已同步".into();
+                state.status = crate::i18n::text("ui-plugin-list-is-up-to-date-60e381", "插件列表已同步").into();
             }
         }
         Err(error) => state.status = format!("读取插件列表失败：{error:#}"),
@@ -114,7 +114,7 @@ fn import_plugin(cx: &mut Context<MusicApp>) {
     }
     let task = Tokio::spawn_result(cx, async move {
         let picked = rfd::AsyncFileDialog::new()
-            .set_title("选择插件文件")
+            .set_title(crate::i18n::text("ui-choose-a-plugin-package-cf61fe", "选择插件文件"))
             .add_filter("插件文件 (*.zip, *.wasm, *.toml)", &["zip", "wasm", "toml"])
             .pick_file()
             .await
@@ -162,7 +162,7 @@ pub(crate) fn confirm_import(
 ) {
     let plugin_id = candidate.plugin_id.clone();
     let action_verb = match &candidate.install_status {
-        management::PluginInstallStatus::NewInstall => "导入",
+        management::PluginInstallStatus::NewInstall => crate::i18n::text("ui-import-576d81", "导入"),
         management::PluginInstallStatus::Upgrade { .. } => "升级",
         management::PluginInstallStatus::SameVersion { .. } => "覆盖",
         management::PluginInstallStatus::Downgrade { .. } => "降级导入",
@@ -177,11 +177,11 @@ pub(crate) fn confirm_import(
                 .map_err(|_| anyhow!("插件导入任务异常退出"))??;
         let plugins = tokio::task::spawn_blocking(management::list_installed)
             .await
-            .map_err(|_| anyhow!("插件列表刷新任务异常退出"))??;
+            .map_err(|_| anyhow!(crate::i18n::text("ui-the-plugin-refresh-task-failed-277dd3", "插件列表刷新任务异常退出")))??;
         let action = if imported.updated_existing {
-            "更新"
+            crate::i18n::text("ui-update-3055a0", "更新")
         } else {
-            "导入"
+            crate::i18n::text("ui-import-576d81", "导入")
         };
         let runtime_note = if imported.provider_runtime_refresh_pending {
             "；Provider/UI runtime 热替换未完成，旧运行时已安全停用，请重启应用恢复"
@@ -209,9 +209,9 @@ pub(crate) fn confirm_import(
 
 fn set_plugin_enabled(plugin_id: String, enabled: bool, cx: &mut Context<MusicApp>) {
     if !begin_operation(if enabled {
-        "正在启用插件…"
+        crate::i18n::text("ui-enabling-plugin-fffae8", "正在启用插件…")
     } else {
-        "正在禁用插件…"
+        crate::i18n::text("ui-disabling-plugin-c21d64", "正在禁用插件…")
     }) {
         return;
     }
@@ -231,8 +231,8 @@ fn set_plugin_enabled(plugin_id: String, enabled: bool, cx: &mut Context<MusicAp
 
         let plugins = tokio::task::spawn_blocking(management::list_installed)
             .await
-            .map_err(|_| anyhow!("插件列表刷新任务异常退出"))??;
-        let action = if enabled { "启用" } else { "禁用" };
+            .map_err(|_| anyhow!(crate::i18n::text("ui-the-plugin-refresh-task-failed-277dd3", "插件列表刷新任务异常退出")))??;
+        let action = if enabled { crate::i18n::text("ui-enable-f4f0ea", "启用") } else { crate::i18n::text("ui-disable-7df5c4", "禁用") };
         let status = if changed {
             format!("插件 {plugin_id} 已{action}")
         } else {
@@ -292,7 +292,7 @@ fn request_uninstall(plugin_id: String, cx: &mut Context<MusicApp>) {
             .map_err(|_| anyhow!("插件卸载任务异常退出"))??;
         let plugins = tokio::task::spawn_blocking(management::list_installed)
             .await
-            .map_err(|_| anyhow!("插件列表刷新任务异常退出"))??;
+            .map_err(|_| anyhow!(crate::i18n::text("ui-the-plugin-refresh-task-failed-277dd3", "插件列表刷新任务异常退出")))??;
         Ok::<_, anyhow::Error>((
             if removed {
                 format!("插件 {plugin_id} 已卸载，Host 资源已进入自动回收链")
@@ -326,15 +326,15 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
             div()
                 .p_5()
                 .rounded_xl()
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .border_1()
-                .border_color(theme::BORDER_CARD)
+                .border_color(theme::border_card())
                 .text_sm()
-                .text_color(theme::TEXT_SECONDARY)
+                .text_color(theme::text_secondary())
                 .child(if current.loading {
-                    "正在读取插件…"
+                    crate::i18n::text("ui-loading-plugins-9e23e4", "正在读取插件…")
                 } else {
-                    "尚未安装插件。点击右上角“导入插件”选择 .wasm 插件或 plugin.toml 清单包进行导入。"
+                    crate::i18n::text("ui-no-plugins-installed-select-import-plugin-an-acead9", "尚未安装插件。点击右上角“导入插件”选择 .wasm 插件或 plugin.toml 清单包进行导入。")
                 }),
         );
     } else {
@@ -347,7 +347,7 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
         .id("plugin-settings-scroll")
         .size_full()
         .overflow_y_scroll()
-        .bg(theme::BG_CANVAS)
+        .bg(theme::bg_canvas())
         .px_8()
         .py_6()
         .child(
@@ -371,14 +371,14 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
                                     div()
                                         .text_2xl()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(theme::TEXT_PRIMARY)
-                                        .child("插件管理"),
+                                        .text_color(theme::text_primary())
+                                        .child(crate::i18n::text("ui-plugin-management-35fcbd", "插件管理")),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(theme::TEXT_SECONDARY)
-                                        .child("管理已安装的音乐服务插件，支持导入、启用、禁用、卸载与账号认证。"),
+                                        .text_color(theme::text_secondary())
+                                        .child(crate::i18n::text("ui-import-enable-disable-or-remove-music-servic-57120b", "管理已安装的音乐服务插件，支持导入、启用、禁用、卸载与账号认证。")),
                                 ),
                         )
                         .child(
@@ -387,14 +387,14 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
                                 .gap_2()
                                 .child(action_button(
                                     "plugin-import",
-                                    "导入插件",
+                                    crate::i18n::text("ui-import-plugin-7a1b0c", "导入插件"),
                                     false,
                                     current.operation_in_flight,
                                     cx.listener(|_, _, _, cx| import_plugin(cx)),
                                 ))
                                 .child(action_button(
                                     "plugin-refresh-list",
-                                    "刷新",
+                                    crate::i18n::text("ui-refresh-aee887", "刷新"),
                                     false,
                                     current.operation_in_flight || current.loading,
                                     cx.listener(|_, _, _, cx| refresh_plugins(cx)),
@@ -411,10 +411,10 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
                         {
                             theme::ACCENT_RED
                         } else {
-                            theme::TEXT_TERTIARY
+                            theme::text_tertiary()
                         })
                         .child(if current.status.is_empty() {
-                            "支持导入 .wasm 插件文件或 plugin.toml 清单包；插件在沙盒环境中安全隔离运行。".to_string()
+                            crate::i18n::text("ui-import-a-wasm-file-or-plugin-toml-package-pl-5c19e6", "支持导入 .wasm 插件文件或 plugin.toml 清单包；插件在沙盒环境中安全隔离运行。").to_string()
                         } else {
                             current.status.clone()
                         }),
@@ -437,9 +437,9 @@ fn plugin_card(
     div()
         .p_4()
         .rounded_xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::BORDER_CARD)
+        .border_color(theme::border_card())
         .flex()
         .items_center()
         .justify_between()
@@ -459,8 +459,8 @@ fn plugin_card(
                             div()
                                 .text_base()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::TEXT_PRIMARY)
-                                .child(plugin.name.clone()),
+                                .text_color(theme::text_primary())
+                                .child(management::localized_plugin_name(&plugin.plugin_id, &plugin.name)),
                         )
                         .child(
                             div()
@@ -476,25 +476,25 @@ fn plugin_card(
                                 .text_color(if plugin.enabled {
                                     theme::success_fg()
                                 } else {
-                                    theme::TEXT_TERTIARY.into()
+                                    theme::text_tertiary().into()
                                 })
                                 .child(if plugin.enabled {
-                                    "已启用"
+                                    crate::i18n::text("ui-enabled-dfb802","已启用")
                                 } else {
-                                    "已禁用"
+                                    crate::i18n::text("ui-disabled-bc5a87","已禁用")
                                 }),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::TEXT_SECONDARY)
+                        .text_color(theme::text_secondary())
                         .child(format!("{} · v{}", plugin.plugin_id, plugin.version)),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::TEXT_TERTIARY)
+                        .text_color(theme::text_tertiary())
                         .child(format!(
                             "Provider {} · 网络域 {}",
                             plugin.provider_count, plugin.network_domain_count
@@ -509,11 +509,11 @@ fn plugin_card(
                 .children((plugin.enabled && plugin.provider_count > 0).then(|| {
                     action_button(
                         SharedString::from(format!("plugin-auth-{}", plugin.plugin_id)),
-                        "账号认证",
+                        crate::i18n::text("ui-account-sign-in-edd855","账号认证"),
                         false,
                         false,
-                        cx.listener(|_, _, _, cx| {
-                            super::settings::select_workspace(
+                        cx.listener(|this, _, _, cx| {
+                            this.show_settings_workspace(
                                 super::settings::SettingsWorkspace::Authentication,
                                 cx,
                             );
@@ -522,7 +522,7 @@ fn plugin_card(
                 }))
                 .child(action_button(
                     SharedString::from(format!("plugin-toggle-{}", plugin.plugin_id)),
-                    if plugin.enabled { "禁用" } else { "启用" },
+                    if plugin.enabled { crate::i18n::text("ui-disable-7df5c4", "禁用") } else { crate::i18n::text("ui-enable-f4f0ea", "启用") },
                     false,
                     state.operation_in_flight,
                     cx.listener(move |_, _, _, cx| {
@@ -532,9 +532,9 @@ fn plugin_card(
                 .child(action_button(
                     SharedString::from(format!("plugin-uninstall-{}", plugin.plugin_id)),
                     if uninstall_armed {
-                        "确认卸载"
+                        crate::i18n::text("ui-confirm-uninstall-4fec20", "确认卸载")
                     } else {
-                        "卸载"
+                        crate::i18n::text("ui-uninstall-06bc14", "卸载")
                     },
                     true,
                     state.operation_in_flight,
@@ -560,7 +560,7 @@ where
     let text = if danger {
         theme::ACCENT_RED
     } else {
-        theme::TEXT_PRIMARY
+        theme::text_primary()
     };
     let button = div()
         .id(id)
@@ -568,11 +568,11 @@ where
         .py_2()
         .rounded_lg()
         .border_1()
-        .border_color(theme::BORDER_CARD)
+        .border_color(theme::border_card())
         .bg(if danger {
             theme::accent_red_muted()
         } else {
-            theme::BG_CANVAS.into()
+            theme::bg_canvas().into()
         })
         .text_sm()
         .text_color(text)

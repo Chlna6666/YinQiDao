@@ -13,7 +13,7 @@ use super::{
     image_cache, library, queue_cover,
     shell::{MusicApp, OnlinePlaylistQueue, app_listener},
     theme::{
-        self, ACCENT_RED, BORDER_CARD, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, format_time,
+        self, ACCENT_RED, border_card, text_primary, text_secondary, text_tertiary, format_time,
         themed_icon,
     },
 };
@@ -69,6 +69,7 @@ pub(super) fn focus_source_index<'a>(
 /// the compositor translates the panel and fades its scrim with one epoch.
 pub(super) fn render(
     app: &MusicApp,
+    focus: Option<&gpui::FocusHandle>,
     cx: &mut Context<MusicApp>,
     window: &mut Window,
 ) -> gpui::AnyElement {
@@ -128,6 +129,13 @@ pub(super) fn render(
 
     let sheet = div()
         .id("queue-drawer-sheet")
+        .when_some(focus, |sheet, focus| sheet.track_focus(focus))
+        .on_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, _, cx| {
+            if event.keystroke.key == "escape" && app.queue_drawer_open {
+                cx.stop_propagation();
+                app.begin_queue_drawer_transition(false, cx);
+            }
+        }))
         .absolute()
         .right(px(0.0))
         .top(px(TITLEBAR_HEIGHT))
@@ -137,9 +145,9 @@ pub(super) fn render(
         .flex_col()
         .occlude()
         .rounded(px(16.0))
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(BORDER_CARD)
+        .border_color(border_card())
         .shadow_lg()
         .overflow_hidden()
         .child(
@@ -149,7 +157,7 @@ pub(super) fn render(
                 .pt_5()
                 .pb_4()
                 .border_b_1()
-                .border_color(BORDER_CARD)
+                .border_color(border_card())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -194,11 +202,11 @@ pub(super) fn render(
                             div()
                                 .text_lg()
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(TEXT_PRIMARY)
+                                .text_color(text_primary())
                                 .truncate()
                                 .child(title),
                         )
-                        .child(div().text_xs().text_color(TEXT_SECONDARY).child(format!(
+                        .child(div().text_xs().text_color(text_secondary()).child(format!(
                             "共 {count} 首 · {}",
                             provider.as_deref().unwrap_or("本地曲库")
                         ))),
@@ -212,9 +220,9 @@ pub(super) fn render(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(theme::BG_CANVAS)
+                        .bg(theme::bg_canvas())
                         .hover(|s| s.bg(theme::bg_hover()))
-                        .child(themed_icon(icon!(x), 16.0, TEXT_SECONDARY.into()))
+                        .child(themed_icon(icon!(x), 16.0, text_secondary().into()))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|app, _, _, cx| {
@@ -236,7 +244,7 @@ pub(super) fn render(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(TEXT_SECONDARY)
+                        .text_color(text_secondary())
                         .child(if online_queue.is_some() {
                             "当前在线歌单"
                         } else {
@@ -248,7 +256,7 @@ pub(super) fn render(
                         .id("queue-drawer-clear")
                         .cursor_pointer()
                         .text_xs()
-                        .text_color(TEXT_SECONDARY)
+                        .text_color(text_secondary())
                         .hover(|s| s.text_color(ACCENT_RED))
                         .child("清空")
                         .on_mouse_down(
@@ -436,7 +444,7 @@ fn online_queue_items(
                                             .text_color(if active {
                                                 ACCENT_RED
                                             } else {
-                                                TEXT_PRIMARY
+                                                text_primary()
                                             })
                                             .truncate()
                                             .child(title),
@@ -444,7 +452,7 @@ fn online_queue_items(
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(TEXT_SECONDARY)
+                                            .text_color(text_secondary())
                                             .truncate()
                                             .child(format!("{artist} · {provider}")),
                                     ),
@@ -453,7 +461,7 @@ fn online_queue_items(
                                 div()
                                     .flex_none()
                                     .text_xs()
-                                    .text_color(TEXT_TERTIARY)
+                                    .text_color(text_tertiary())
                                     .child(duration),
                             )
                             .on_mouse_down(

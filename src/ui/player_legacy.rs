@@ -17,7 +17,7 @@ use super::{
     app_ui_events::{self, AppUiEvent, AppUiEventBridge},
     components::{SliderStyle, slider::InteractiveSliderState},
     shell::MusicApp,
-    theme::{self, TEXT_SECONDARY, TEXT_WHITE, dark, elegant_gradient_for, themed_icon},
+    theme::{self, TEXT_WHITE, dark, elegant_gradient_for, text_secondary, themed_icon},
 };
 
 const MINI_PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
@@ -52,6 +52,8 @@ pub(super) struct PlaybackProgress {
     transport_generation: u64,
     playback_state: PlaybackState,
     visible: bool,
+    floating: bool,
+    compact: bool,
     drag_ratio_bits: Option<u32>,
     local_drag_ratio: Option<f32>,
     slider: Option<InteractiveSliderState>,
@@ -97,6 +99,8 @@ impl PlaybackProgress {
             transport_generation,
             playback_state,
             visible: true,
+            floating: false,
+            compact: false,
             drag_ratio_bits: None,
             local_drag_ratio: None,
             slider: None,
@@ -187,11 +191,17 @@ impl PlaybackProgress {
         }
     }
 
+    pub(super) fn for_compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
     pub(super) fn sync(
         &mut self,
         engine: Option<Arc<AudioEngine>>,
         playback_state: PlaybackState,
         visible: bool,
+        floating: bool,
         cx: &mut Context<Self>,
     ) {
         let engine_changed = match (&self.engine, &engine) {
@@ -210,12 +220,14 @@ impl PlaybackProgress {
         let changed = engine_changed
             || self.transport_generation != transport_generation
             || self.playback_state != playback_state
-            || self.visible != visible;
+            || self.visible != visible
+            || self.floating != floating;
 
         if changed {
             self.transport_generation = transport_generation;
             self.playback_state = playback_state;
             self.visible = visible;
+            self.floating = floating;
             cx.notify();
         }
     }
@@ -271,7 +283,14 @@ impl Render for PlaybackProgress {
                     cx.notify();
                 }
             }))
-            .child(slider.render(ratio, SliderStyle::mini_progress()))
+            .child(slider.render(
+                ratio,
+                if self.floating || self.compact {
+                    SliderStyle::floating_progress()
+                } else {
+                    SliderStyle::mini_progress()
+                },
+            ))
             .into_any_element()
     }
 }
@@ -355,7 +374,7 @@ impl Render for PlaybackTime {
             .gap_1()
             .whitespace_nowrap()
             .text_xs()
-            .text_color(TEXT_SECONDARY)
+            .text_color(text_secondary())
             .child(theme::format_time(display_position))
             .child("/")
             .child(theme::format_time(duration_ms))

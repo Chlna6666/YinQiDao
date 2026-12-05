@@ -47,3 +47,15 @@ quality_profiles = [
   { id = "exhigh", label = "高品质 · 320 kbps" },
   { id = "lossless", label = "无损 · FLAC" },
 ]
+
+[localizations.en]
+name = "QQ Music"
+description = "QQ Music provider: QR and cookie sign-in, search, lyrics, artwork, streaming, playlists, albums, and recommendations."
+
+[localizations.en.providers.qqmusic]
+display_name = "QQ Music"
+
+[localizations.en.providers.qqmusic.quality_labels]
+standard = "Standard · 128 kbps"
+exhigh = "High quality · 320 kbps"
+lossless = "Lossless · FLAC"

@@ -1,11 +1,15 @@
 mod apple_fluid;
+mod glass_preblur;
 mod liquid_glass;
+pub(crate) mod liquid_glass_lab;
 mod shader_effect;
 mod stage_audio;
 
 pub(crate) use apple_fluid::AppleFluidView;
 pub(crate) use liquid_glass::{
-    LiquidGlassShape, LiquidGlassStyle, desktop_window_backdrop, liquid_glass_view,
+    LiquidGlassBackdrop, LiquidGlassShape, LiquidGlassStyle, desktop_glass_style,
+    desktop_window_backdrop, desktop_window_glass_style,
+    liquid_glass_view,
 };
 pub(crate) use shader_effect::{
     SHADER_EXTRA_COLUMNS, ShaderBackdrop, ShaderKind, ShaderParams16, next_shader_effect_id,

@@ -311,14 +311,14 @@ impl MusicApp {
                         }
 
                         if let Some(metadata) = outcome.result.metadata.as_ref() {
-                            let source = metadata.source.as_deref().unwrap_or("在线服务");
+                            let source = metadata.source.as_deref().unwrap_or(crate::i18n::text("ui-online-services-1760b9", "在线服务"));
                             this.status = format!("已从{source}更新歌曲信息");
                         } else if outcome.artwork_key.is_some() {
-                            this.status = "在线封面已更新".into();
+                            this.status = crate::i18n::text("ui-online-artwork-updated-df5578", "在线封面已更新").into();
                         } else if this.lyrics.contains_key(&track_id) {
-                            this.status = "歌词已就绪".into();
+                            this.status = crate::i18n::text("ui-lyrics-ready-3070ff","歌词已就绪").into();
                         } else {
-                            this.status = "未找到可靠的联网匹配或歌词".into();
+                            this.status = crate::i18n::text("ui-no-reliable-online-match-or-lyrics-found-d0cd02", "未找到可靠的联网匹配或歌词").into();
                         }
                     }
                     Err(error) => this.status = format!("联网识别失败：{error:#}"),
@@ -352,7 +352,7 @@ impl MusicApp {
         if let Some(track) = &self.snapshot.current_track {
             self.enrichment_done.remove(&track.id);
         }
-        self.status = "正在重新识别当前歌曲…".into();
+        self.status = crate::i18n::text("ui-identifying-current-track-a66fa4","正在重新识别当前歌曲…").into();
         self.request_current_enrichment(cx);
         cx.notify();
     }
@@ -372,7 +372,7 @@ impl MusicApp {
     pub(crate) fn edit_acoustid_key(&mut self, cx: &mut Context<Self>) {
         self.acoustid_key_active = true;
         self.config.acoustid_api_key.get_or_insert_default();
-        self.status = "请输入 AcoustID 应用 API key，按 Enter 保存，Esc 取消编辑".into();
+        self.status = crate::i18n::text("ui-enter-the-acoustid-api-key-press-enter-to-sa-977ab5", "请输入 AcoustID 应用 API key，按 Enter 保存，Esc 取消编辑").into();
         cx.notify();
     }
 
@@ -389,11 +389,11 @@ impl MusicApp {
                     self.config.acoustid_api_key = None;
                 }
                 self.save_config();
-                self.status = "AcoustID 配置已保存".into();
+                self.status = crate::i18n::text("ui-acoustid-settings-saved-d43bff", "AcoustID 配置已保存").into();
             }
             "escape" => {
                 self.acoustid_key_active = false;
-                self.status = "已结束 AcoustID 密钥编辑".into();
+                self.status = crate::i18n::text("ui-finished-editing-the-acoustid-key-25a4a6", "已结束 AcoustID 密钥编辑").into();
             }
             "backspace" => {
                 if let Some(value) = &mut self.config.acoustid_api_key {

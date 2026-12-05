@@ -96,12 +96,12 @@ pub(super) fn render(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
     } else if !client_ready {
         "Provider runtime 尚未就绪；当前没有可执行的 Component adapter".into()
     } else if snapshot.is_none() {
-        "点击同步读取当前已认证、支持 Playlists 的 Provider".into()
+        crate::i18n::text("ui-select-sync-to-load-playlists-from-signed-in-c297e6", "点击同步读取当前已认证、支持 Playlists 的 Provider").into()
     } else if row_count == 0 {
         if route_count == 0 {
             "当前没有通过会话与健康检查的 Playlists Provider route".into()
         } else {
-            "当前认证 Provider 没有返回播放列表".into()
+            crate::i18n::text("ui-the-signed-in-provider-returned-no-playlists-6e07d1", "当前认证 Provider 没有返回播放列表").into()
         }
     } else if failure_count > 0 {
         format!("{route_count} 个 route · {failure_count} 个调用失败；其余结果已保留")
@@ -117,14 +117,14 @@ pub(super) fn render(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
         .rounded_full()
         .cursor_pointer()
         .opacity(if loading { 0.55 } else { 1.0 })
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::BORDER_CARD)
+        .border_color(theme::border_card())
         .text_xs()
         .text_color(if loading {
-            theme::TEXT_TERTIARY
+            theme::text_tertiary()
         } else {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         })
         .hover(move |style| {
             if loading {
@@ -133,7 +133,7 @@ pub(super) fn render(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
                 style.text_color(theme::ACCENT_RED)
             }
         })
-        .child(if loading { "同步中…" } else { "同步" })
+        .child(if loading { crate::i18n::text("ui-syncing-4e2238", "同步中…") } else { crate::i18n::text("ui-sync-dcfe51", "同步") })
         .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
             if loading {
@@ -152,9 +152,9 @@ pub(super) fn render(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
             .gap_4()
             .px_4()
             .rounded_xl()
-            .bg(theme::BG_CARD)
+            .bg(theme::bg_card())
             .border_1()
-            .border_color(theme::BORDER_CARD)
+            .border_color(theme::border_card())
             .child(
                 div()
                     .flex()
@@ -185,13 +185,13 @@ pub(super) fn render(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme::TEXT_PRIMARY)
-                                    .child("Provider 播放列表"),
+                                    .text_color(theme::text_primary())
+                                    .child(crate::i18n::text("ui-provider-playlists-710a99", "Provider 播放列表")),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(theme::TEXT_TERTIARY)
+                                    .text_color(theme::text_tertiary())
                                     .truncate()
                                     .child(summary),
                             ),
@@ -227,13 +227,13 @@ pub(super) fn render(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::TEXT_PRIMARY)
+                                .text_color(theme::text_primary())
                                 .child(format!("Provider 播放列表 · {row_count} 个")),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_TERTIARY)
+                                .text_color(theme::text_tertiary())
                                 .truncate()
                                 .child(summary),
                         ),
@@ -269,9 +269,9 @@ fn provider_playlist_row(index: usize, row: &ProviderPlaylistRow) -> gpui::AnyEl
     let plugin_id = row.route.plugin_id.clone();
     let count = playlist
         .track_count
-        .map(|count| format!("{count} 首"))
-        .unwrap_or_else(|| "曲目数未知".into());
-    let editability = if playlist.editable { "可编辑" } else { "只读" };
+        .map(|count| crate::i18n::count("tracks-count", count as usize, || format!("{count} 首")))
+        .unwrap_or_else(|| crate::i18n::text("ui-unknown-track-count-867d75", "曲目数未知").into());
+    let editability = if playlist.editable { crate::i18n::text("ui-editable-f55846","可编辑") } else { crate::i18n::text("ui-read-only-3b5ec3","只读") };
 
     div()
         .id(SharedString::from(format!("provider-playlist-row-{index}")))
@@ -282,9 +282,9 @@ fn provider_playlist_row(index: usize, row: &ProviderPlaylistRow) -> gpui::AnyEl
         .gap_3()
         .px_4()
         .rounded_xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::BORDER_CARD)
+        .border_color(theme::border_card())
         .hover(|style| style.bg(theme::bg_hover()))
         .child(
             div()
@@ -315,14 +315,14 @@ fn provider_playlist_row(index: usize, row: &ProviderPlaylistRow) -> gpui::AnyEl
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::TEXT_PRIMARY)
+                                .text_color(theme::text_primary())
                                 .truncate()
                                 .child(playlist.name.clone()),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_TERTIARY)
+                                .text_color(theme::text_tertiary())
                                 .truncate()
                                 .child(format!(
                                     "{} · {} · {count} · {editability}",
@@ -357,7 +357,7 @@ fn request_sync(app: &mut MusicApp, cx: &mut Context<MusicApp>) {
             if state.request_id == request_id {
                 state.loading = false;
                 state.loading_generation = None;
-                state.error = Some("插件 Provider frontend 尚未初始化".into());
+                state.error = Some(crate::i18n::text("ui-plugin-provider-frontend-is-not-initialized-563282","插件 Provider frontend 尚未初始化").into());
             }
         });
         app.status = "同步 Provider 播放列表失败：插件 Provider frontend 尚未初始化".into();
@@ -365,7 +365,7 @@ fn request_sync(app: &mut MusicApp, cx: &mut Context<MusicApp>) {
         return;
     };
 
-    app.status = "正在同步 Provider 播放列表…".into();
+    app.status = crate::i18n::text("ui-syncing-provider-playlists-30c6fc", "正在同步 Provider 播放列表…").into();
     cx.notify();
 
     let task = Tokio::spawn_result(cx, async move {

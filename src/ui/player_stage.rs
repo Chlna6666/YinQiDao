@@ -29,8 +29,15 @@ const STAGE_LYRICS_GOLDEN_SHARE: f32 = 0.618_034;
 const STAGE_STACKED_BREAKPOINT_PX: f32 = 800.0;
 const STAGE_CONTROLS_SLOT_HEIGHT_PX: f32 = 158.0;
 const STAGE_METADATA_SLOT_HEIGHT_PX: f32 = 52.0;
-const STAGE_CONTENT_VISIBLE_TOP_PX: f32 = 54.0;
+const STAGE_CONTENT_VISIBLE_TOP_PX: f32 = 46.0;
 const STAGE_CONTENT_VISIBLE_BOTTOM_PX: f32 = 32.0;
+// Only the lyrics stop above the capsule. Reserve the same space with chrome
+// hidden so revealing the controls cannot move the active cue.
+const STAGE_LYRIC_CAPSULE_GAP_PX: f32 = 12.0;
+const STAGE_LYRIC_EXTRA_BOTTOM_PX: f32 = stage_settings_panel::STAGE_CAPSULE_BOTTOM_PX
+    + stage_settings_panel::STAGE_CAPSULE_HEIGHT_PX
+    + STAGE_LYRIC_CAPSULE_GAP_PX
+    - STAGE_CONTENT_VISIBLE_BOTTOM_PX;
 /// The stage keeps fixed geometry during pure-immersion fade: no lyric reflow.
 type StageChromeLayoutMotion = SampledMotion;
 
@@ -175,8 +182,8 @@ impl Default for StageCoverRenderData {
     fn default() -> Self {
         Self {
             track_id: None,
-            title: SharedString::new_static("未在播放音乐"),
-            artist: SharedString::new_static("请选择音乐"),
+            title: SharedString::new_static(crate::i18n::text("ui-nothing-is-playing-bb1ae5","未在播放音乐")),
+            artist: SharedString::new_static(crate::i18n::text("ui-choose-some-music-931e68", "请选择音乐")),
             artwork: None,
         }
     }
@@ -432,21 +439,15 @@ impl Render for StagePlayerView {
         // No independent window-width estimates are used in the lyric column.
         // Current GPUI retains AnyView subtrees automatically; a sized
         // layout boundary replaces the removed AnyView::cached wrapper.
-        let lyrics = if layout.horizontal {
-            div()
-                .w(px(layout.lyrics_column_width))
-                .h_full()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .child(AnyView::from(self.lyrics.clone()))
-        } else {
-            div()
-                .w_full()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .child(AnyView::from(self.lyrics.clone()))
-        };
+        let lyrics = div()
+            .when(layout.horizontal, |column| column.w(px(layout.lyrics_column_width)).h_full())
+            .when(!layout.horizontal, |column| column.w_full().flex_1())
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .pb(px(STAGE_LYRIC_EXTRA_BOTTOM_PX))
+            .child(AnyView::from(self.lyrics.clone()));
         let controls = div()
             .w(px(layout.controls_width))
             .h(px(STAGE_CONTROLS_SLOT_HEIGHT_PX))
@@ -556,6 +557,7 @@ impl Render for StagePlayerView {
             .child(stage_settings_panel::render_trigger(
                 self.parent.clone(),
                 visible_progress,
+                self.stage_settings.lyrics.show_translation,
             ))
             .with_layout_animation_target(layout_animating)
     }
@@ -621,7 +623,7 @@ fn stage_metadata(
             .hover(|style| style.opacity(1.0).bg(dark::white(0.10)))
             .transition(super::theme::press_transition())
             .child(themed_icon(icon!(ellipsis), 18.0, dark::white(0.72)))
-            .tooltip(tooltip("音频详细信息"))
+            .tooltip(tooltip(crate::i18n::text("ui-audio-details-739afc","音频详细信息")))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 app_listener(&parent, |app, _, _, cx| {

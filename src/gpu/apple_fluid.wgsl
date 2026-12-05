@@ -93,6 +93,16 @@ fn vs_shader_effect(
     return out;
 }
 
+// Protect white lyrics on very bright covers without desaturating darker palettes.
+// The gain is continuous at the knee and identical for each RGB channel.
+fn stage_color(rgb: vec3<f32>) -> vec4<f32> {
+    let color = saturate(rgb);
+    let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let excess = max(luminance - 0.48, 0.0);
+    let luminance_compressed = luminance - excess + excess / (1.0 + excess * 4.5);
+    return vec4<f32>(color * (luminance_compressed / max(luminance, 0.0001)), 1.0);
+}
+
 @fragment
 fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
     let dominant = input.params0.xyz;
@@ -116,7 +126,7 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
     // The settings radius drives low-frequency diffusion: larger values enlarge
     // the FBM cells, reduce warp contrast and blend toward the broad palette axis.
     let softness = clamp(max(effect.fluid.x, 0.0) / 48.0, 0.0, 1.0);
-    let audio_gain = clamp(effect.audio.w, 0.0, 1.5);
+    let audio_gain = max(effect.audio.w, 0.0);
     let pulse = clamp(effect.audio.x, 0.0, 1.0) * audio_gain;
     let broad = mix(dominant, secondary, 0.5);
 
@@ -132,7 +142,7 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
         let vignette = smoothstep(0.27, 0.77, length(centered));
         let dark_mix = clamp(dim * 0.46 + vignette * 0.18, 0.08, 0.46);
         color = mix(color, dark, dark_mix);
-        return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+        return stage_color(color);
     }
 
     let aspect = input.bounds_size.x / max(input.bounds_size.y, 1.0);
@@ -161,7 +171,9 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
     // The third color weight does not need an independent four-corner noise lookup. Deriving it
     // from the two decorrelated fields plus the warp keeps three-color motion while cutting another
     // full value-noise sample from every pixel.
-    let n2 = fract(n0 * 0.61 + n1 * 0.39 + q.x * 0.17 - q.y * 0.13 + seed * 0.37);
+    // This lane is a blend weight, not a phase. Wrapping 0 to 1 injected sharp
+    // luminance edges that jumped between frames as the field crossed an integer.
+    let n2 = clamp(n0 * 0.61 + n1 * 0.39 + q.x * 0.17 - q.y * 0.13 + seed * 0.37, 0.0, 1.0);
 
     let w0 = 0.18 + smoothstep(0.17, 0.83, n0 + (flow - 0.5) * 0.44) * 0.98;
     let w1 = 0.18 + smoothstep(0.15, 0.85, n1 - (flow - 0.5) * 0.38) * 0.94;
@@ -181,5 +193,5 @@ fn fs_apple_fluid_opaque(input: ShaderEffectVarying) -> @location(0) vec4<f32> {
     let dark_mix = clamp(dim * 0.46 + vignette * 0.18, 0.08, 0.46);
     color = mix(color, dark, dark_mix);
 
-    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return stage_color(color);
 }

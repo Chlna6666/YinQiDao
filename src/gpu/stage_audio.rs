@@ -3,6 +3,7 @@ use gpui::{Bounds, Pixels, point, size};
 use crate::{
     artwork::ArtworkPalette,
     audio::visualizer::{VISUALIZER_BANDS, VisualizerFrame},
+    settings::normalize_stage_effect_strength,
 };
 
 use super::{SHADER_EXTRA_COLUMNS, ShaderParams16};
@@ -61,7 +62,7 @@ pub(crate) fn stage_audio_params(
         f32::from(cover.size.height) / height,
     );
     let mut extra = [[0.0; 4]; SHADER_EXTRA_COLUMNS];
-    extra[0] = [frame.low, frame.mid, frame.high, intensity.clamp(0.0, 1.5)];
+    extra[0] = [frame.low, frame.mid, frame.high, normalize_stage_effect_strength(intensity)];
     extra[1] = [center.x, center.y, size.width, size.height];
     extra[18] = [
         spectrum_layout[0].max(0.0),
@@ -108,13 +109,13 @@ mod tests {
             Bounds::new(point(px(100.0), px(50.0)), size(px(200.0), px(200.0))),
             Bounds::new(point(px(0.0), px(0.0)), size(px(1_000.0), px(500.0))),
             [0.96, 0.25, 0.36],
-            0.8,
+            2.7,
             [16.0, 40.0, 0.0, 48.0, 1.0],
         );
         assert!((params.extra()[1][0] - 0.2).abs() < 0.001);
         assert!((params.extra()[1][1] - 0.3).abs() < 0.001);
         assert!((params.extra()[1][2] - 0.2).abs() < 0.001);
-        assert_eq!(params.extra()[0][3], 0.8);
+        assert_eq!(params.extra()[0][3], 2.7);
         assert_eq!(params.extra()[18], [16.0, 40.0, 0.0, 48.0]);
         assert_eq!(params.extra()[19][0], 1.0);
         assert_eq!(params.extra()[2][0], 0.9);

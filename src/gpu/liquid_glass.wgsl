@@ -15,6 +15,7 @@
 //   1  texture        renderer-owned GPU crop; full screen-space refraction.
 //   2  host material  host compositor already sampled/blurred the scene behind
 //                     the element (for example GPUI's backdrop blur primitive).
+//   3  native blur   the OS draws the window backdrop; no GPUI blur pass or sampler.
 //
 // A transparent HWND cannot expose the DWM-composited desktop as a sampleable
 // GPU texture through the pinned Nova renderer-extension API. External desktop
@@ -31,6 +32,7 @@ struct EffectUniforms {
     finish: vec4<f32>,
     // (centre x/y relative to the element centre, radius px, height px)
     droplets: array<vec4<f32>, 8>,
+    interaction: vec4<f32>, // spring amount; the remaining lanes are reserved
 };
 @group(0) @binding(0) var<uniform> effect: EffectUniforms;
 @group(0) @binding(1) var backdrop_texture: texture_2d<f32>;
@@ -185,31 +187,20 @@ fn evaluate_surface(
             }
             let blend_width = max(droplet_blend, 0.001);
             let blend = clamp(0.5 + 0.5 * (drop_distance - distance) / blend_width, 0.0, 1.0);
-            // Exact derivative of the polynomial smooth-min. The blended
-            // gradient keeps its natural length; only the final normal is
-            // normalized. Unconditional per-step normalization flattened the
-            // fused field and removed the lens gradient.
-            let blend_derivative = 0.5 / blend_width;
-            let blend_residual = (drop_distance - distance) - droplet_blend * (1.0 - 2.0 * blend);
-            var derivative_term = 0.0;
-            if (blend > 0.0 && blend < 1.0) {
-                derivative_term = blend_residual * blend_derivative;
-            }
-            let drop_weight = blend + derivative_term;
-            let base_weight = 1.0 - blend - derivative_term;
+            // Inside the transition the derivative of the blend coefficient
+            // cancels algebraically; outside it the clamped coefficient is constant.
             let drop_gradient = safe_normalize(p - drop.xy);
-            gradient = drop_weight * drop_gradient + base_weight * gradient;
-            distance = mix(drop_distance, distance, blend) - droplet_blend * blend * (1.0 - blend);
+            gradient = mix(drop_gradient, gradient, blend);
+            distance = mix(drop_distance, distance, blend) - blend_width * blend * (1.0 - blend);
         }
     }
 
-    // Controlled edge slope: h = thickness * (2t - t^2). The derivative is
-    // 2 * (1 - t), finite at the rim (2 * thickness / bevel) and zero at the
-    // centre. This restores a real lens edge without the unbounded quarter
-    // circle or the overly flat smootherstep profile.
-    let inside = clamp(-distance / max(bevel, 0.5), 0.0, 1.0);
-    var height = thickness * inside * (2.0 - inside);
-    var height_gradient = -gradient * (thickness * 2.0 * (1.0 - inside) / max(bevel, 0.5));
+    // Quintic C2 height: first and second derivatives vanish at both ends.
+    let width = max(bevel, 0.5);
+    let t = clamp(-distance / width, 0.0, 1.0);
+    let u = 1.0 - t;
+    var height = thickness * t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    var height_gradient = -gradient * (30.0 * thickness / width * t * t * u * u);
 
     // Internal droplet domes use a quartic cap: zero slope at the centre and
     // at the rim, finite maximum slope. Heights add, so merged caps form one
@@ -290,17 +281,10 @@ fn sample_refracted(base: vec2<f32>, offset_px: vec2<f32>, blur_px: f32) -> vec3
     let raw = base + offset_px / size;
     let inset = min(min(raw.x, raw.y), min(1.0 - raw.x, 1.0 - raw.y));
     let border_px = inset * min(size.x, size.y);
-    let influence = max(2.0, length(offset_px) + blur_px + 1.0);
+    let influence = max(2.0, blur_px + 1.0);
     let feather = smoothstep(0.0, influence, border_px);
-    let base_sample = sample_backdrop(base, blur_px);
-    if (feather <= 0.001) {
-        return base_sample;
-    }
-    let refracted = sample_backdrop(clamp(raw, vec2<f32>(0.0), vec2<f32>(1.0)), blur_px);
-    if (feather >= 0.999) {
-        return refracted;
-    }
-    return mix(base_sample, refracted, feather);
+    let uv = clamp(mix(base, raw, feather), vec2<f32>(0.0), vec2<f32>(1.0));
+    return sample_backdrop(uv, blur_px);
 }
 
 @fragment
@@ -310,7 +294,9 @@ fn fs_liquid_glass(input: LiquidGlassVarying) -> @location(0) vec4<f32> {
     // col1 = (opacity, thickness, bevel width, IOR)
     // col2 = (backdrop origin x/y, backdrop crop size x/y)
     // col3 = (refraction strength, dispersion, Fresnel strength, specular strength)
-    let logical_size = effect.params[0].xy;
+    // Derive layout geometry from the real drawable on this frame, not the
+    // configured panel size, which can be stale during a DPI transition.
+    let logical_size = input.size_px / max(effect.finish.w, 0.5);
     let radius = effect.params[0].z;
     let shape_kind = effect.params[0].w;
     let opacity = clamp(effect.params[1].x, 0.0, 0.85);
@@ -332,7 +318,7 @@ fn fs_liquid_glass(input: LiquidGlassVarying) -> @location(0) vec4<f32> {
     let roughness = clamp(effect.finish.x, 0.0, 1.0);
     let f0_scale = clamp(effect.finish.y, 0.0, 2.0);
     let reflection_strength = clamp(effect.finish.z, 0.0, 2.0);
-    let device_scale = max(effect.finish.w, 1.0);
+    let device_scale = max(effect.finish.w, 0.5);
 
     if (opacity <= 0.0001 || any(input.size_px <= vec2<f32>(1.0))) {
         discard;
@@ -340,7 +326,10 @@ fn fs_liquid_glass(input: LiquidGlassVarying) -> @location(0) vec4<f32> {
 
     let logical_px = input.uv * logical_size;
     let centre = (input.uv - vec2<f32>(0.5)) * logical_size;
-    let half_size = logical_size * 0.5;
+    let motion = clamp(effect.interaction.x, -0.25, 1.25);
+    // Give half the derivative AA band room on all sides of the raster quad.
+    let inset = (1.15 - 0.72 * motion) / device_scale;
+    let half_size = max(logical_size * 0.5 - vec2<f32>(inset), vec2<f32>(1.0));
     let surface = evaluate_surface(
         centre,
         half_size,
@@ -362,49 +351,33 @@ fn fs_liquid_glass(input: LiquidGlassVarying) -> @location(0) vec4<f32> {
     // whole surface five times.
     let normal = normalize(vec3<f32>(-surface.height_gradient, 1.0));
 
-    // ---- Physically based reflection ---------------------------------------
-    let view_dir = vec3<f32>(0.0, 0.0, 1.0);
-    let light_dir = normalize(vec3<f32>(-0.42, -0.58, 0.70));
-    let half_dir = normalize(light_dir + view_dir);
-    let n_dot_v = clamp(dot(normal, view_dir), 0.0, 1.0);
+    // Vertical rim lighting is distance-based, not tied to the height slope:
+    // the quintic has zero slope at the silhouette and would hide that edge.
+    let depth = max(-surface.distance, 0.0);
+    let top = max(-surface.gradient.y, 0.0);
+    let bottom = max(surface.gradient.y, 0.0);
+    let vertical = top * top + 0.62 * bottom * bottom;
+    let line = exp2(-depth * (1.25 - 0.35 * roughness));
+    let inner = exp2(-depth * (0.27 - 0.08 * roughness)) - line;
     let f0 = pow((ior - 1.0) / (ior + 1.0), 2.0) * f0_scale;
-    let fresnel = f0 + (1.0 - f0) * pow(1.0 - n_dot_v, 5.0);
-    let specular_power = mix(256.0, 8.0, roughness);
-    let specular = pow(max(dot(normal, half_dir), 0.0), specular_power)
-        * ((specular_power + 8.0) / (8.0 * 3.14159265))
-        * f0
-        * specular_strength;
-    // Opacity scales the whole material contribution: at zero the shader
-    // leaves the source untouched in both backdrop and decoration modes.
-    let reflection = clamp(
-        (fresnel * fresnel_strength + specular) * reflection_strength * opacity,
-        0.0,
-        0.95,
-    );
+    let strength = sqrt(opacity / 0.85) * reflection_strength;
+    let reflection = clamp(strength * (f0 * 0.16 * fresnel_strength
+        + vertical * (0.60 * line + inner * (0.23 + 0.065 * motion))
+          * specular_strength), 0.0, 0.82);
 
     // ---- Optional backdrop refraction --------------------------------------
     let has_texture = backdrop_mode > 0.5
         && backdrop_mode < 1.5
         && backdrop_size.x > 1.0
         && backdrop_size.y > 1.0;
-    var reflected_color = mix(vec3<f32>(0.82, 0.89, 1.0), vec3<f32>(1.0), roughness);
+    let reflected_color = mix(vec3<f32>(0.82, 0.89, 1.0), vec3<f32>(1.0), roughness);
     var transmitted = vec3<f32>(1.0);
     // The local surface height lengthens the optical path through the glass;
     // droplets and the raised centre therefore refract more than the rim.
     let optical_thickness = thickness + max(surface.height, 0.0);
-    let refraction = refraction_strength * opacity;
+    let refraction = refraction_strength * sqrt(opacity / 0.85) * (1.0 + 0.14 * motion);
     if (has_texture) {
         let base_uv = (logical_px + backdrop_origin) / backdrop_size;
-        let reflected_dir = reflect(vec3<f32>(0.0, 0.0, -1.0), normal);
-        let reflected_offset = reflected_dir.xy
-            / max(reflected_dir.z, 0.20)
-            * optical_thickness
-            * 0.5;
-        reflected_color = mix(
-            reflected_color,
-            sample_refracted(base_uv, reflected_offset, blur_px),
-            0.65,
-        );
 
         let green_offset = refraction_offset(normal, ior, optical_thickness, refraction);
         if (dispersion > 0.001) {
@@ -434,8 +407,8 @@ fn fs_liquid_glass(input: LiquidGlassVarying) -> @location(0) vec4<f32> {
     // ---- Premultiplied composition ----------------------------------------
     // Every color term is weighted by the same surface coverage. With a
     // backdrop the sampled crop replaces the composited background (alpha 1).
-    // Without one, the material only adds light over the host's real desktop;
-    // it never multiplies the background by a dark tint.
+    // Without one, DWM still supplies the real desktop through the material.
+    // The shader provides a translucent substrate and optical highlights only.
     var rgb = vec3<f32>(0.0);
     var alpha = 0.0;
     if (has_texture) {
@@ -443,10 +416,17 @@ fn fs_liquid_glass(input: LiquidGlassVarying) -> @location(0) vec4<f32> {
         let body = mix(transmitted, tint_color, tint_amount);
         rgb = mix(body, reflected_color, reflection);
         alpha = 1.0;
+    } else if (backdrop_mode > 1.5 && backdrop_mode < 2.5) {
+        // The host already composited real scene color; add only light.
+        rgb = reflected_color * reflection;
+        alpha = reflection;
     } else {
-        let body_alpha = opacity * select(0.10, 0.035, backdrop_mode > 1.5);
+        // Use a weak smoky substrate instead of adding two percent white to
+        // everything. Premultiply before the window compositor sees the color.
+        let body_alpha = opacity * select(0.94, 0.54, backdrop_mode > 1.5);
         let reflection_alpha = reflection * (1.0 - body_alpha);
-        rgb = tint_color * body_alpha + reflected_color * reflection_alpha;
+        let substrate = mix(vec3<f32>(0.035, 0.05, 0.075), tint_color, 0.12);
+        rgb = substrate * body_alpha + reflected_color * reflection_alpha;
         alpha = body_alpha + reflection_alpha;
     }
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * coverage;

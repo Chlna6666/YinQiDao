@@ -22,11 +22,12 @@ use crate::{
 use super::{
     app_ui_events::{self, AppUiEvent},
     components::{SliderStyle, slider::InteractiveSliderState},
+    control_glass,
     player_stage::{PlaybackProgress, PlaybackTime},
     shell::MusicApp,
     theme::{
-        self, ACCENT_RED, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, dark, elegant_gradient_for,
-        press_transition, themed_icon,
+        self, ACCENT_RED, dark, elegant_gradient_for, press_transition, text_primary,
+        text_secondary, text_tertiary, themed_icon,
     },
 };
 
@@ -43,6 +44,8 @@ const MINI_PLAYBACK_TIME_HEIGHT: f32 = 18.0;
 // contains the entire expanded rail without overlapping transport controls.
 const MINI_PROGRESS_OUTWARD_REVEAL: f32 = 4.0;
 const MINI_PROGRESS_INTERACTION_HEIGHT: f32 = 3.0;
+const FLOAT_RAIL_BOTTOM: f32 = 0.0;
+const FLOAT_RAIL_MIN_INSET: f32 = 15.0;
 const VOLUME_COMMAND_INTERVAL: Duration = Duration::from_micros(16_667);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,6 +53,7 @@ struct MiniPlayerRenderKey {
     track_id: Option<TrackId>,
     artwork_ptr: usize,
     artwork_len: usize,
+    chrome: crate::settings::PlayerChromeSettings,
     playback_state: PlaybackState,
     shuffle: bool,
     repeat: RepeatMode,
@@ -129,11 +133,14 @@ pub(super) fn view(
                 playback_progress: initial_progress,
                 playback_time: initial_time,
                 volume_slider,
+                #[cfg(nova_liquid_backdrop)]
+                dock_lens: Default::default(),
                 track: MiniTrackRenderData::default(),
                 key: MiniPlayerRenderKey {
                     track_id: None,
                     artwork_ptr: 0,
                     artwork_len: 0,
+                    chrome: crate::settings::PlayerChromeSettings::default(),
                     playback_state: PlaybackState::Stopped,
                     shuffle: false,
                     repeat: RepeatMode::Off,
@@ -172,6 +179,7 @@ pub(super) fn view(
             app.engine.clone(),
             app.snapshot.state,
             mini_clock_visible,
+            app.config.player_chrome.floating_transport,
             cx,
         );
     });
@@ -189,6 +197,7 @@ pub(super) fn view(
         track_id,
         artwork_ptr: artwork.as_ref().map_or(0, |bytes| bytes.as_ptr() as usize),
         artwork_len: artwork.as_ref().map_or(0, |bytes| bytes.len()),
+        chrome: app.config.player_chrome,
         playback_state: app.snapshot.state,
         shuffle: app.snapshot.shuffle,
         repeat: app.snapshot.repeat,
@@ -272,6 +281,8 @@ pub(super) struct MiniPlayerView {
     playback_progress: Entity<PlaybackProgress>,
     playback_time: Entity<PlaybackTime>,
     volume_slider: InteractiveSliderState,
+    #[cfg(nova_liquid_backdrop)]
+    pub(super) dock_lens: super::dock_lens::DockLens,
     track: MiniTrackRenderData,
     key: MiniPlayerRenderKey,
     slider_volume: f32,
@@ -295,9 +306,42 @@ pub(super) struct MiniPlayerView {
     _progress_subscription: Subscription,
 }
 
+#[cfg(nova_liquid_backdrop)]
+impl MiniPlayerView {
+    pub(super) fn dock_lens_enabled(&self) -> bool {
+        self.key.chrome.floating_transport && self.key.chrome.liquid_glass
+    }
+}
+
 impl Render for MiniPlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_playing = self.key.playback_state == PlaybackState::Playing;
+        let floating = self.key.chrome.floating_transport;
+        let liquid = self.key.chrome.liquid_glass;
+        #[cfg(nova_liquid_backdrop)]
+        let lens = self.dock_lens_enabled().then(|| self.dock_lens.sample());
+        #[cfg(not(nova_liquid_backdrop))]
+        let lens = None;
+        let viewport_width = f32::from(window.viewport_size().width);
+        let dock_width = super::mini_player_lyrics::floating_width(viewport_width, self.key.chrome);
+        let dock_radius = f32::from(self.key.chrome.floating_corner_radius());
+        let rail_style = SliderStyle::floating_progress();
+        let rail_hit_height = f32::from(rail_style.interaction_height);
+        let thumb_radius = f32::from(rail_style.thumb_size) * rail_style.hover_thumb_scale * 0.5;
+        let rail_inset =
+            floating_rail_inset(dock_width, dock_radius, rail_hit_height, thumb_radius);
+        let compact = floating && dock_width < 780.0;
+        let left_width = if floating {
+            (dock_width * if compact { 0.27 } else { 0.30 }).clamp(154.0, 340.0)
+        } else {
+            340.0
+        };
+        let right_width = if floating {
+            (dock_width * 0.31).clamp(222.0, 280.0)
+        } else {
+            280.0
+        };
+        let scale = window.scale_factor();
         let parent = self.parent.clone();
         let show_time = (self.progress_hovered || self.preview_ratio.is_some())
             && self.track.track_id.is_some();
@@ -336,6 +380,13 @@ impl Render for MiniPlayerView {
                 profile.label.split('·').next().unwrap_or("音质").trim()
             })
             .to_owned();
+        let pill_x = if floating {
+            let x = rail_inset + progress_ratio * (dock_width - 2.0 * rail_inset).max(0.0);
+            let half = (MINI_PLAYBACK_TIME_WIDTH * 0.5 + 12.0).min(dock_width * 0.5);
+            relative(x.clamp(half, dock_width - half) / dock_width)
+        } else {
+            relative(progress_ratio)
+        };
         let show_quality = !self.quality_profiles.is_empty();
         let quality_menu_open = self.quality_menu_open;
         let quality_profiles = self.quality_profiles.clone();
@@ -366,7 +417,31 @@ impl Render for MiniPlayerView {
             .id("mini-player-container")
             .w_full()
             .relative()
-            .bg(theme::BG_CARD)
+            .when(!floating, |element| element.bg(theme::bg_card()))
+            .when(floating, |element| {
+                element.h(px(control_glass::BAR_HEIGHT)).occlude()
+            })
+            .children(floating.then(|| {
+                control_glass::backplate(
+                    dock_radius,
+                    scale,
+                    liquid,
+                    self.key.chrome.blur(liquid),
+                    lens,
+                )
+            }))
+            .children({
+                #[cfg(nova_liquid_backdrop)]
+                {
+                    lens.map(|_| {
+                        super::dock_lens::pointer_input(cx.weak_entity()).into_any_element()
+                    })
+                }
+                #[cfg(not(nova_liquid_backdrop))]
+                {
+                    None::<gpui::AnyElement>
+                }
+            })
             .flex()
             .flex_col()
             .child(
@@ -374,12 +449,16 @@ impl Render for MiniPlayerView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_6()
-                    .py_2()
-                    .h(px(72.0))
+                    .px(px(if compact { 16.0 } else { 24.0 }))
+                    .when(!floating, |element| element.py_2())
+                    .h(px(if floating {
+                        control_glass::BAR_HEIGHT - FLOAT_RAIL_BOTTOM - rail_hit_height
+                    } else {
+                        control_glass::BAR_HEIGHT
+                    }))
                     .child(
                         div()
-                            .w(px(340.0))
+                            .w(px(left_width))
                             .flex_none()
                             .flex()
                             .items_center()
@@ -395,7 +474,6 @@ impl Render for MiniPlayerView {
                                     .p_1()
                                     .rounded_xl()
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(theme::bg_hover()))
                                     .transition(press_transition())
                                     .active(|style| style.scale(0.98))
                                     .child(mini_cover_element(
@@ -413,14 +491,14 @@ impl Render for MiniPlayerView {
                                                 div()
                                                     .text_sm()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(TEXT_PRIMARY)
+                                                    .text_color(text_primary())
                                                     .truncate()
                                                     .child(self.track.title.clone()),
                                             )
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(TEXT_SECONDARY)
+                                                    .text_color(text_secondary())
                                                     .truncate()
                                                     .child(self.track.artist.clone()),
                                             ),
@@ -454,7 +532,7 @@ impl Render for MiniPlayerView {
                                                 if liked {
                                                     ACCENT_RED.into()
                                                 } else {
-                                                    theme::TEXT_TERTIARY.into()
+                                                    theme::text_tertiary().into()
                                                 },
                                             ))
                                             .child(
@@ -481,12 +559,12 @@ impl Render for MiniPlayerView {
                                         )
                                     }),
                             )
-                            .children(engagement_like.map(|count| {
+                            .children(engagement_like.filter(|_| !compact).map(|count| {
                                 div()
                                     .flex_none()
                                     .text_size(px(10.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(TEXT_TERTIARY)
+                                    .text_color(text_tertiary())
                                     .child(format_engagement_count(count))
                             })),
                     )
@@ -495,7 +573,7 @@ impl Render for MiniPlayerView {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_4()
+                                .gap(px(if compact { 8.0 } else { 16.0 }))
                                 .child(control_button(
                                     "mini-shuffle",
                                     icon!(shuffle),
@@ -543,7 +621,7 @@ impl Render for MiniPlayerView {
                                         // alone communicates play/pause; a red background made a
                                         // paused player look like an active loop state and could
                                         // retain a stale red layer during retained repaints.
-                                        .bg(theme::TEXT_PRIMARY)
+                                        .bg(theme::text_primary())
                                         .hover(|style| style.opacity(0.90))
                                         .transition(press_transition())
                                         .active(|style| style.scale(0.94))
@@ -593,7 +671,7 @@ impl Render for MiniPlayerView {
                     )
                     .child(
                         div()
-                            .w(px(280.0))
+                            .w(px(right_width))
                             .flex_none()
                             .flex()
                             .items_center()
@@ -615,7 +693,7 @@ impl Render for MiniPlayerView {
                                     .child(themed_icon(
                                         icon!(sliders_horizontal),
                                         16.0,
-                                        theme::TEXT_TERTIARY.into(),
+                                        theme::text_tertiary().into(),
                                     ))
                                     .on_mouse_down(gpui::MouseButton::Left, {
                                         let parent = parent.clone();
@@ -659,7 +737,7 @@ impl Render for MiniPlayerView {
                                         if quality_menu_open || quality_explicit {
                                             ACCENT_RED.into()
                                         } else {
-                                            theme::TEXT_TERTIARY.into()
+                                            theme::text_tertiary().into()
                                         },
                                     ))
                                     .on_mouse_down(
@@ -690,7 +768,7 @@ impl Render for MiniPlayerView {
                                         if self.key.desktop_lyrics_visible {
                                             ACCENT_RED.into()
                                         } else {
-                                            theme::TEXT_TERTIARY.into()
+                                            theme::text_tertiary().into()
                                         },
                                     ))
                                     .on_mouse_down(gpui::MouseButton::Left, {
@@ -722,7 +800,7 @@ impl Render for MiniPlayerView {
                                         if self.key.queue_active {
                                             ACCENT_RED.into()
                                         } else {
-                                            theme::TEXT_TERTIARY.into()
+                                            theme::text_tertiary().into()
                                         },
                                     ))
                                     .on_mouse_down(gpui::MouseButton::Left, {
@@ -753,7 +831,7 @@ impl Render for MiniPlayerView {
                                                     icon!(volume_2)
                                                 },
                                                 16.0,
-                                                theme::TEXT_TERTIARY.into(),
+                                                theme::text_tertiary().into(),
                                             ))
                                             .on_mouse_down(gpui::MouseButton::Left, {
                                                 let parent = parent.clone();
@@ -769,7 +847,7 @@ impl Render for MiniPlayerView {
                                     .child(
                                         self.volume_slider
                                             .render(slider_volume, SliderStyle::mini_volume())
-                                            .w(px(72.0))
+                                            .w(px(if compact { 52.0 } else { 72.0 }))
                                             .on_scroll_wheel({
                                                 let parent = parent.clone();
                                                 move |event: &gpui::ScrollWheelEvent, _window, cx| {
@@ -788,18 +866,29 @@ impl Render for MiniPlayerView {
                             ),
                     ),
             )
-            .child(cached_playback_progress(self.playback_progress.clone()))
+            .child(cached_playback_progress(
+                self.playback_progress.clone(),
+                floating.then_some((rail_inset, rail_hit_height)),
+            ))
             .child(
                 div()
                     .absolute()
-                    .left(px(MINI_PLAYBACK_TIME_WIDTH * 0.5))
-                    .right(px(MINI_PLAYBACK_TIME_WIDTH * 0.5))
+                    .left(px(if floating {
+                        0.0
+                    } else {
+                        MINI_PLAYBACK_TIME_WIDTH * 0.5
+                    }))
+                    .right(px(if floating {
+                        0.0
+                    } else {
+                        MINI_PLAYBACK_TIME_WIDTH * 0.5
+                    }))
                     .top(px(-30.0))
                     .h(px(MINI_PLAYBACK_TIME_HEIGHT))
                     .child(
                         div()
                             .absolute()
-                            .left(relative(progress_ratio))
+                            .left(pill_x)
                             .top(px(0.0))
                             .bottom(px(0.0))
                             .w(px(0.0))
@@ -814,9 +903,9 @@ impl Render for MiniPlayerView {
                                     .px_2()
                                     .py_0p5()
                                     .rounded_full()
-                                    .bg(theme::BG_CARD)
+                                    .bg(theme::bg_card())
                                     .border_1()
-                                    .border_color(theme::BORDER_CARD)
+                                    .border_color(theme::border_card())
                                     .shadow_md()
                                     .child(cached_playback_time(self.playback_time.clone())),
                             ),
@@ -857,7 +946,7 @@ impl Render for MiniPlayerView {
                             })
                             .hover(|style| style.bg(theme::bg_hover()))
                             .text_sm()
-                            .text_color(if selected { ACCENT_RED } else { TEXT_PRIMARY })
+                            .text_color(if selected { ACCENT_RED } else { text_primary() })
                             .child(label)
                             .children(
                                 selected
@@ -885,9 +974,9 @@ impl Render for MiniPlayerView {
                     .bottom(px(76.0))
                     .w(px(216.0))
                     .rounded_xl()
-                    .bg(theme::BG_CARD)
+                    .bg(theme::bg_card())
                     .border_1()
-                    .border_color(theme::BORDER_CARD)
+                    .border_color(theme::border_card())
                     .shadow_lg()
                     .p_2()
                     .flex()
@@ -899,7 +988,7 @@ impl Render for MiniPlayerView {
                             .py_1()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(TEXT_SECONDARY)
+                            .text_color(text_secondary())
                             .child(format!("音质 · {quality_label}")),
                     )
                     .child(list)
@@ -916,7 +1005,34 @@ fn cached_playback_time(view: Entity<PlaybackTime>) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn cached_playback_progress(view: Entity<PlaybackProgress>) -> gpui::AnyElement {
+/// Measure the curved edge at the lowest point the thumb can occupy, then
+/// give the whole thumb a little extra room. DIP coordinates are independent
+/// of display density and the track, drag area and tooltip use the same inset.
+fn floating_rail_inset(width: f32, radius: f32, hit_height: f32, thumb_radius: f32) -> f32 {
+    let r = radius.clamp(0.0, (width.min(control_glass::BAR_HEIGHT) * 0.5).max(0.0));
+    let bottom_clearance = (FLOAT_RAIL_BOTTOM + hit_height * 0.5 - thumb_radius).max(0.0);
+    let depth = (r - bottom_clearance).max(0.0);
+    let curved_inset = r - (r * r - depth * depth).max(0.0).sqrt();
+    (curved_inset + thumb_radius + 10.0)
+        .ceil()
+        .max(FLOAT_RAIL_MIN_INSET)
+        .min(width.max(0.0) * 0.25)
+}
+
+fn cached_playback_progress(
+    view: Entity<PlaybackProgress>,
+    floating_geometry: Option<(f32, f32)>,
+) -> gpui::AnyElement {
+    if let Some((inset, hit_height)) = floating_geometry {
+        return div()
+            .absolute()
+            .left(px(inset))
+            .right(px(inset))
+            .bottom(px(FLOAT_RAIL_BOTTOM))
+            .h(px(hit_height))
+            .child(AnyView::from(view))
+            .into_any_element();
+    }
     div()
         .absolute()
         .left(px(0.0))
@@ -1000,13 +1116,13 @@ fn control_button(
     action: impl Fn(&mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let icon_color = if !enabled {
-        theme::TEXT_TERTIARY.opacity(0.42).into()
+        theme::text_tertiary().opacity(0.42).into()
     } else if active {
         ACCENT_RED.into()
     } else if compact {
-        theme::TEXT_TERTIARY.into()
+        theme::text_tertiary().into()
     } else {
-        theme::TEXT_SECONDARY.into()
+        theme::text_secondary().into()
     };
     let mut button = div()
         .id(id)
@@ -1059,7 +1175,7 @@ fn repeat_button(
             if active {
                 ACCENT_RED.into()
             } else {
-                theme::TEXT_TERTIARY.into()
+                theme::text_tertiary().into()
             },
         ))
         .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
@@ -1117,5 +1233,34 @@ mod engagement_tests {
         assert_eq!(format_engagement_count(70_530), "7w+");
         assert_eq!(format_engagement_count(1_000_000), "100w+");
         assert_eq!(format_engagement_count(100_000_000), "1亿+");
+    }
+}
+
+#[cfg(test)]
+mod recovered_rail_geometry {
+    use super::*;
+    #[test]
+    fn tight_corners_get_shorter_rails_but_default_stays_long() {
+        assert_eq!(floating_rail_inset(620.0, 0.0, 14.0, 5.0), 15.0);
+        assert_eq!(floating_rail_inset(620.0, 22.0, 14.0, 5.0), 28.0);
+        assert_eq!(floating_rail_inset(620.0, 36.0, 14.0, 5.0), 40.0);
+        assert_eq!(floating_rail_inset(1080.0, 36.0, 14.0, 5.0), 40.0);
+    }
+    #[test]
+    fn thumb_bounds_fit_inside_the_lower_corner_for_every_setting() {
+        for r in 0..=36 {
+            let r = r as f32;
+            let side = floating_rail_inset(620.0, r, 14.0, 5.0);
+            let bottom = FLOAT_RAIL_BOTTOM + 7.0 - 5.0;
+            let outside_x = (r - (side - 5.0)).max(0.0);
+            let outside_y = (r - bottom).max(0.0);
+            assert!(outside_x * outside_x + outside_y * outside_y <= r * r);
+        }
+    }
+    #[test]
+    fn minimum_width_never_yields_a_negative_track_length() {
+        for width in [0.0, 1.0, 20.0, 620.0] {
+            assert!(width - 2.0 * floating_rail_inset(width, 36.0, 14.0, 5.0) >= 0.0);
+        }
     }
 }

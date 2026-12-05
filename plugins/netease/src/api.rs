@@ -81,7 +81,11 @@ pub fn auth_begin(provider_id: &str, method: types::AuthMethod) -> ApiResult<typ
         qr_payload: None,
         fields: vec![types::KeyValue {
             key: "cookie".into(),
-            value: "网易云音乐 Web Cookie".into(),
+            value: if host::interface_locale().split('-').next() == Some("en") {
+                "NetEase Music web cookie"
+            } else {
+                "网易云音乐 Web Cookie"
+            }.into(),
         }],
         expires_at_ms: None,
     })

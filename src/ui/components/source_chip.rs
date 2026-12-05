@@ -1,7 +1,7 @@
 //! 多来源来源标识（Source chip）。
 //!
 //! 当用户同时启用多个音乐插件（网易云 + QQ音乐 + …）时，列表/卡片需要标明内容来自哪个
-//! 来源。设计规范：`text_xs` 级小圆片、`bg_pill` 底、`TEXT_TERTIARY` 文字；仅在多来源
+//! 来源。设计规范：`text_xs` 级小圆片、`bg_pill` 底、`text_tertiary()` 文字；仅在多来源
 //! 混合视图下显示，单一来源时不加噪。
 
 use gpui::{AnyElement, div, prelude::*, px};
@@ -17,10 +17,10 @@ pub fn source_chip(label: &str) -> AnyElement {
         .rounded_full()
         .bg(theme::bg_pill())
         .border_1()
-        .border_color(theme::BORDER_HAIRLINE)
+        .border_color(theme::border_hairline())
         .text_xs()
         .text_size(px(theme::FONT_CAPTION_MIN))
-        .text_color(theme::TEXT_TERTIARY)
+        .text_color(theme::text_tertiary())
         .truncate()
         .max_w(px(72.0))
         .child(label.to_string())

@@ -14,8 +14,8 @@ impl SwitchStyle {
     pub fn light() -> Self {
         Self {
             track_on: theme::ACCENT_RED.into(),
-            track_off: theme::BORDER_HAIRLINE.into(),
-            knob: theme::BG_CARD.into(),
+            track_off: theme::border_hairline().into(),
+            knob: theme::bg_card().into(),
         }
     }
 

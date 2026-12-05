@@ -20,7 +20,7 @@ use super::{
     queue_cover,
     shell::{MusicApp, app_listener},
     theme::{
-        self, ACCENT_RED, BORDER_CARD, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, dark,
+        self, ACCENT_RED, border_card, text_primary, text_secondary, text_tertiary, dark,
         elegant_gradient_for, format_time, press_transition, themed_icon,
     },
 };
@@ -70,6 +70,7 @@ pub(super) fn render<V: 'static>(
             .flex()
             .flex_col()
             .p_8()
+            .when(app.config.player_chrome.floating_transport, |view| view.pb_0())
             .gap_4()
             .overflow_hidden()
             .child(header(app, view))
@@ -99,16 +100,16 @@ pub(super) fn render<V: 'static>(
 
 fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
     let tab_title = match app.library_tab {
-        LibraryTab::Songs => "本地音乐",
-        LibraryTab::Favorites => "本地收藏",
-        LibraryTab::Recent => "最近播放",
-        LibraryTab::Albums => "专辑资料库",
-        LibraryTab::Artists => "艺术家",
-        LibraryTab::Playlists => "播放列表",
+        LibraryTab::Songs => crate::i18n::text("ui-local-music-a9531e","本地音乐"),
+        LibraryTab::Favorites => crate::i18n::text("ui-local-favorites-66e28b","本地收藏"),
+        LibraryTab::Recent => crate::i18n::text("ui-recently-played-c35040","最近播放"),
+        LibraryTab::Albums => crate::i18n::text("ui-albums-79eb22","专辑资料库"),
+        LibraryTab::Artists => crate::i18n::text("ui-artist-810452","艺术家"),
+        LibraryTab::Playlists => crate::i18n::text("ui-playlists-2a0faa","播放列表"),
     };
 
     let subtitle = match app.library_tab {
-        LibraryTab::Recent => format!("收录最近播放的 {} 首曲目", app.recent_plays.len()),
+        LibraryTab::Recent => crate::i18n::count("recent-track-count", app.recent_plays.len(), || format!("收录最近播放的 {} 首曲目", app.recent_plays.len())),
         LibraryTab::Favorites => format!(
             "本地文件收藏 · 共 {} 首",
             app.tracks.iter().filter(|track| app.is_local_track_liked(track)).count(),
@@ -134,83 +135,16 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                             div()
                                 .text_2xl()
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(TEXT_PRIMARY)
+                                .text_color(text_primary())
                                 .child(tab_title),
                         )
-                        .child(div().text_sm().text_color(TEXT_SECONDARY).child(subtitle)),
+                        .child(div().text_sm().text_color(text_secondary()).child(subtitle)),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(
-                            div()
-                                .id("library-search-input")
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_3p5()
-                                .py_2()
-                                .w(px(260.0))
-                                .rounded_full()
-                                .bg(theme::BG_CARD)
-                                .border_1()
-                                .border_color(if app.search_active {
-                                    ACCENT_RED
-                                } else {
-                                    BORDER_CARD
-                                })
-                                .cursor_pointer()
-                                .child(themed_icon(
-                                    icon!(search),
-                                    15.0,
-                                    if app.search_active {
-                                        ACCENT_RED.into()
-                                    } else {
-                                        theme::TEXT_TERTIARY.into()
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(if app.search.is_empty() {
-                                            TEXT_TERTIARY
-                                        } else {
-                                            TEXT_PRIMARY
-                                        })
-                                        .truncate()
-                                        .child(if app.search.is_empty() {
-                                            "过滤歌曲、艺术家或专辑...".to_string()
-                                        } else {
-                                            app.search.clone()
-                                        }),
-                                )
-                                .child_if(!app.search.is_empty(), || {
-                                    div()
-                                        .id("library-search-clear")
-                                        .size(px(18.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_full()
-                                        .bg(theme::bg_hover())
-                                        .child(themed_icon(
-                                            icon!(x),
-                                            10.0,
-                                            TEXT_SECONDARY.into(),
-                                        ))
-                                        .on_mouse_down(gpui::MouseButton::Left, app_listener(view, |this, _, _, cx| {
-                                            this.search.clear();
-                                            this.search_active = false;
-                                            cx.notify();
-                                        }))
-                                })
-                                .on_mouse_down(gpui::MouseButton::Left, app_listener(view, |this, _, _, cx| {
-                                    this.search_active = true;
-                                    cx.notify();
-                                }))
-                        )
                         .children(if app.library_tab == LibraryTab::Songs {
                             Some(
                                 div()
@@ -241,7 +175,7 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                                                 div()
                                                     .text_xs()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .child("导入目录"),
+                                                    .child(crate::i18n::text("ui-import-folder-c7046b", "导入目录")),
                                             )
                                             .on_mouse_down(gpui::MouseButton::Left, app_listener(view, |this, _, _, cx| {
                                                 this.choose_folder(cx)
@@ -257,23 +191,23 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                                             .py_2()
                                             .rounded_full()
                                             .cursor_pointer()
-                                            .bg(theme::BG_CARD)
+                                            .bg(theme::bg_card())
                                             .border_1()
-                                            .border_color(BORDER_CARD)
-                                            .text_color(TEXT_PRIMARY)
+                                            .border_color(border_card())
+                                            .text_color(text_primary())
                                             .hover(|s| s.bg(theme::bg_hover()))
                                             .transition(press_transition())
                                             .active(|s| s.scale(theme::PRESS_STANDARD))
                                             .child(themed_icon(
                                                 icon!(refresh_cw),
                                                 14.0,
-                                                TEXT_SECONDARY.into(),
+                                                text_secondary().into(),
                                             ))
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .child("重新扫描"),
+                                                    .child(crate::i18n::text("ui-rescan-daf510", "重新扫描")),
                                             )
                                             .on_mouse_down(gpui::MouseButton::Left, app_listener(view, |this, _, _, cx| {
                                                 this.rescan_library(cx)
@@ -292,15 +226,15 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                                     .py_2()
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .bg(theme::BG_CARD)
+                                    .bg(theme::bg_card())
                                     .border_1()
-                                    .border_color(BORDER_CARD)
-                                    .text_color(TEXT_SECONDARY)
-                                    .hover(|s| s.bg(theme::bg_hover()).text_color(TEXT_PRIMARY))
+                                    .border_color(border_card())
+                                    .text_color(text_secondary())
+                                    .hover(|s| s.bg(theme::bg_hover()).text_color(text_primary()))
                                     .transition(press_transition())
                                     .active(|s| s.scale(theme::PRESS_STANDARD))
-                                    .child(themed_icon(icon!(trash_2), 14.0, TEXT_SECONDARY.into()))
-                                    .child(div().text_xs().child("清空记录"))
+                                    .child(themed_icon(icon!(trash_2), 14.0, text_secondary().into()))
+                                    .child(div().text_xs().child(crate::i18n::text("ui-clear-history-80e015","清空记录")))
                                     .on_mouse_down(gpui::MouseButton::Left, app_listener(view, |this, _, _, cx| {
                                         this.recent_plays.clear();
                                         cx.notify();
@@ -319,9 +253,9 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                 .gap_1()
                 .p_1()
                 .rounded_full()
-                .bg(theme::BORDER_CARD)
+                .bg(theme::border_card())
                 .child(segmented_tab_item(
-                    "本地歌曲",
+                    crate::i18n::text("ui-local-tracks-f9c673","本地歌曲"),
                     icon!(music),
                     app.library_tab == LibraryTab::Songs,
                     app_listener(view, |this, _, _, cx| {
@@ -329,7 +263,7 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                     }),
                 ))
                 .child(segmented_tab_item(
-                    "我的收藏",
+                    crate::i18n::text("ui-my-favorites-9385bf","我的收藏"),
                     icon!(heart),
                     app.library_tab == LibraryTab::Favorites,
                     app_listener(view, |this, _, _, cx| {
@@ -337,7 +271,7 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                     }),
                 ))
                 .child(segmented_tab_item(
-                    "最近播放",
+                    crate::i18n::text("ui-recently-played-c35040","最近播放"),
                     icon!(history),
                     app.library_tab == LibraryTab::Recent,
                     app_listener(view, |this, _, _, cx| {
@@ -345,7 +279,7 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                     }),
                 ))
                 .child(segmented_tab_item(
-                    "专辑",
+                    crate::i18n::text("ui-album-9e0707","专辑"),
                     icon!(disc_3),
                     app.library_tab == LibraryTab::Albums,
                     app_listener(view, |this, _, _, cx| {
@@ -353,7 +287,7 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                     }),
                 ))
                 .child(segmented_tab_item(
-                    "艺术家",
+                    crate::i18n::text("ui-artist-810452","艺术家"),
                     icon!(users_round),
                     app.library_tab == LibraryTab::Artists,
                     app_listener(view, |this, _, _, cx| {
@@ -361,7 +295,7 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                     }),
                 ))
                 .child(segmented_tab_item(
-                    "播放列表",
+                    crate::i18n::text("ui-playlists-2a0faa","播放列表"),
                     icon!(list_music),
                     app.library_tab == LibraryTab::Playlists,
                     app_listener(view, |this, _, _, cx| {
@@ -384,8 +318,8 @@ where
         .id(SharedString::from(format!("seg-{label}")))
         .flex()
         .items_center()
-        .gap_2()
-        .px_4()
+        .gap_1p5()
+        .px_2p5()
         .py_1p5()
         .rounded_full()
         .cursor_pointer()
@@ -403,7 +337,7 @@ where
             if active {
                 ACCENT_RED.into()
             } else {
-                theme::TEXT_TERTIARY.into()
+                theme::text_tertiary().into()
             },
         ))
         .child(
@@ -414,7 +348,7 @@ where
                 } else {
                     gpui::FontWeight::NORMAL
                 })
-                .text_color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY })
+                .text_color(if active { text_primary() } else { text_secondary() })
                 .child(label),
         )
         .on_mouse_down(gpui::MouseButton::Left, on_click)
@@ -429,21 +363,21 @@ fn track_table_header(title_label: &'static str, artist_label: &'static str) -> 
         .py_2()
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(TEXT_TERTIARY)
+        .text_color(text_tertiary())
         .child(div().w(px(36.0)).child("#"))
         .child(div().flex_1().min_w(px(0.0)).child(title_label))
         .child(div().flex_1().min_w(px(110.0)).max_w(px(240.0)).child(artist_label))
-        .child(div().flex_1().min_w(px(110.0)).max_w(px(260.0)).child("专辑"))
-        .child(div().w(px(64.0)).child("时长"))
-        .child(div().w(px(80.0)).child("操作"))
+        .child(div().flex_1().min_w(px(110.0)).max_w(px(260.0)).child(crate::i18n::text("ui-album-9e0707", "专辑")))
+        .child(div().w(px(64.0)).child(crate::i18n::text("ui-duration-04a95e", "时长")))
+        .child(div().w(px(80.0)).child(crate::i18n::text("ui-actions-ed31fb", "操作")))
 }
 
 fn song_table_header() -> impl IntoElement {
-    track_table_header("标题", "艺人")
+    track_table_header(crate::i18n::text("ui-title-c3405f","标题"), crate::i18n::text("ui-artist-f9b6bb","艺人"))
 }
 
 fn online_table_header() -> impl IntoElement {
-    track_table_header("单曲标题", "歌手")
+    track_table_header(crate::i18n::text("ui-track-title-532e47","单曲标题"), crate::i18n::text("ui-artist-cfb624","歌手"))
 }
 
 fn online_search_row<V: 'static>(
@@ -486,7 +420,7 @@ fn online_search_row<V: 'static>(
             div()
                 .w(px(36.0))
                 .text_xs()
-                .text_color(TEXT_TERTIARY)
+                .text_color(text_tertiary())
                 .child(format!("{index:02}")),
         )
         .child(
@@ -510,7 +444,7 @@ fn online_search_row<V: 'static>(
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(TEXT_PRIMARY)
+                                .text_color(text_primary())
                                 .truncate()
                                 .child(title),
                         )
@@ -535,7 +469,7 @@ fn online_search_row<V: 'static>(
             div()
                 .w(px(200.0))
                 .text_xs()
-                .text_color(TEXT_SECONDARY)
+                .text_color(text_secondary())
                 .truncate()
                 .child(artists),
         )
@@ -543,7 +477,7 @@ fn online_search_row<V: 'static>(
             div()
                 .w(px(220.0))
                 .text_xs()
-                .text_color(TEXT_TERTIARY)
+                .text_color(text_tertiary())
                 .truncate()
                 .child(album),
         )
@@ -551,7 +485,7 @@ fn online_search_row<V: 'static>(
             div()
                 .w(px(80.0))
                 .text_xs()
-                .text_color(TEXT_TERTIARY)
+                .text_color(text_tertiary())
                 .child(duration),
         )
         .child(
@@ -564,7 +498,7 @@ fn online_search_row<V: 'static>(
                     lucide_gpui::filled_icon(icon!(heart), 14.0, ACCENT_RED.into())
                         .into_any_element()
                 } else {
-                    themed_icon(icon!(heart), 14.0, TEXT_TERTIARY.into())
+                    themed_icon(icon!(heart), 14.0, text_tertiary().into())
                         .into_any_element()
                 })
                 .when(can_like, |element| {
@@ -597,7 +531,7 @@ fn online_search_row<V: 'static>(
                             div()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("播放"),
+                                .child(crate::i18n::text("ui-play-c33961", "播放")),
                         )
                         .on_mouse_down(
                             gpui::MouseButton::Left,
@@ -657,24 +591,24 @@ fn songs_view<V: 'static>(
                 div()
                     .size(px(48.0))
                     .rounded_full()
-                    .bg(theme::BG_CANVAS)
+                    .bg(theme::bg_canvas())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(themed_icon(icon!(search), 22.0, TEXT_TERTIARY.into())),
+                    .child(themed_icon(icon!(search), 22.0, text_tertiary().into())),
             )
             .child(
                 div()
                     .text_base()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(TEXT_PRIMARY)
-                    .child("本地与网易云均未找到匹配歌曲"),
+                    .text_color(text_primary())
+                    .child(crate::i18n::text("ui-no-matching-tracks-locally-or-on-netease-391bcd", "本地与网易云均未找到匹配歌曲")),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(TEXT_TERTIARY)
-                    .child("尝试更换关键词重新搜索"),
+                    .text_color(text_tertiary())
+                    .child(crate::i18n::text("ui-try-a-different-search-term-e8a4a8", "尝试更换关键词重新搜索")),
             )
             .into_any_element();
     }
@@ -727,7 +661,7 @@ fn songs_view<V: 'static>(
                         div()
                             .text_sm()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(TEXT_PRIMARY)
+                            .text_color(text_primary())
                             .child(format!("本地曲库匹配结果 ({count})")),
                     )
                     .child(song_table_header())
@@ -746,15 +680,15 @@ fn songs_view<V: 'static>(
                     .gap_2()
                     .p_4()
                     .rounded_xl()
-                    .bg(theme::BG_CANVAS)
+                    .bg(theme::bg_canvas())
                     .border_1()
-                    .border_color(BORDER_CARD)
+                    .border_color(border_card())
                     .child(themed_icon(icon!(refresh_cw), 16.0, ACCENT_RED.into()))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(TEXT_SECONDARY)
-                            .child("正在网易云音乐曲库中全力搜索…"),
+                            .text_color(text_secondary())
+                            .child(crate::i18n::text("ui-searching-netease-cloud-music-717a52", "正在网易云音乐曲库中全力搜索…")),
                     ),
             );
         } else {
@@ -791,8 +725,8 @@ fn songs_view<V: 'static>(
                                     div()
                                         .text_sm()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(TEXT_PRIMARY)
-                                        .child("网易云音乐 在线曲库"),
+                                        .text_color(text_primary())
+                                        .child(crate::i18n::text("ui-netease-cloud-music-catalog-e06524", "网易云音乐 在线曲库")),
                                 )
                                 .child(
                                     div()
@@ -803,7 +737,7 @@ fn songs_view<V: 'static>(
                                         .text_color(ACCENT_RED)
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(format!("{} 首", app.online_search_results.len())),
+                                        .child(crate::i18n::count("tracks-count", app.online_search_results.len(), || format!("{} 首", app.online_search_results.len()))),
                                 ),
                         )
                         .child_if(online_loading, || {
@@ -812,9 +746,9 @@ fn songs_view<V: 'static>(
                                 .items_center()
                                 .gap_1()
                                 .text_xs()
-                                .text_color(TEXT_TERTIARY)
-                                .child(themed_icon(icon!(refresh_cw), 12.0, TEXT_TERTIARY.into()))
-                                .child("正在更新搜索结果…")
+                                .text_color(text_tertiary())
+                                .child(themed_icon(icon!(refresh_cw), 12.0, text_tertiary().into()))
+                                .child(crate::i18n::text("ui-updating-search-results-047dc2", "正在更新搜索结果…"))
                         }),
                 )
                 .child(online_table_header())
@@ -833,9 +767,11 @@ fn songs_view<V: 'static>(
         .child(song_table_header())
         .child(
             div().flex_1().min_h(px(0.0)).overflow_hidden().child(
-                uniform_list(
+                super::control_glass::dock_list(
                     "library-song-table-vlist",
                     count,
+                    app.config.player_chrome.floating_transport,
+                    52.0,
                     move |range: Range<usize>, _window, cx| {
                         view_clone
                             .update(cx, |this, _cx| {
@@ -896,19 +832,19 @@ fn liked_view(
             .items_center()
             .justify_center()
             .gap_3()
-            .child(themed_icon(icon!(heart), 22.0, TEXT_TERTIARY.into()))
+            .child(themed_icon(icon!(heart), 22.0, text_tertiary().into()))
             .child(
                 div()
                     .text_base()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(TEXT_PRIMARY)
-                    .child("暂无本地收藏"),
+                    .text_color(text_primary())
+                    .child(crate::i18n::text("ui-no-local-favorites-d5b512", "暂无本地收藏")),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(TEXT_TERTIARY)
-                    .child("本地文件的红心保存在播放器；在线歌曲请查看对应平台的喜欢歌单"),
+                    .text_color(text_tertiary())
+                    .child(crate::i18n::text("ui-local-favorites-are-saved-here-find-online-f-c3ff43", "本地文件的红心保存在播放器；在线歌曲请查看对应平台的喜欢歌单")),
             )
             .into_any_element();
     }
@@ -928,9 +864,11 @@ fn liked_view(
                 .min_h(px(0.0))
                 .overflow_hidden()
                 .child(
-                    uniform_list(
+                    super::control_glass::dock_list(
                         "library-liked-table-vlist",
                         count,
+                        app.config.player_chrome.floating_transport,
+                        52.0,
                         move |range: Range<usize>, _window, cx| {
                             view_clone
                                 .update(cx, |app, _| {
@@ -1018,31 +956,31 @@ fn recent_view(
                 div()
                     .size(px(48.0))
                     .rounded_full()
-                    .bg(theme::BG_CANVAS)
+                    .bg(theme::bg_canvas())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(themed_icon(icon!(history), 22.0, TEXT_TERTIARY.into())),
+                    .child(themed_icon(icon!(history), 22.0, text_tertiary().into())),
             )
             .child(
                 div()
                     .text_base()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(TEXT_PRIMARY)
+                    .text_color(text_primary())
                     .child(if query.is_empty() {
-                        "暂无最近播放记录"
+                        crate::i18n::text("ui-no-recent-playback-b58d40","暂无最近播放记录")
                     } else {
-                        "未找到匹配的播放历史"
+                        crate::i18n::text("ui-no-matching-playback-history-c696b1","未找到匹配的播放历史")
                     }),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(TEXT_TERTIARY)
+                    .text_color(text_tertiary())
                     .child(if query.is_empty() {
-                        "播放歌曲后将自动沉淀足迹，方便随时重温"
+                        crate::i18n::text("ui-tracks-appear-here-after-you-play-them-b22779","播放歌曲后将自动沉淀足迹，方便随时重温")
                     } else {
-                        "尝试更换关键词重新搜索"
+                        crate::i18n::text("ui-try-a-different-search-term-e8a4a8","尝试更换关键词重新搜索")
                     }),
             )
             .into_any_element();
@@ -1060,9 +998,11 @@ fn recent_view(
         .child(song_table_header())
         .child(
             div().flex_1().min_h(px(0.0)).overflow_hidden().child(
-                uniform_list(
+                super::control_glass::dock_list(
                     "library-recent-table-vlist",
                     count,
+                    app.config.player_chrome.floating_transport,
+                    52.0,
                     move |range: Range<usize>, _window, cx| {
                         let tracks = tracks_arc.clone();
                         view_clone
@@ -1168,7 +1108,7 @@ fn song_table_row(
                 } else {
                     div()
                         .text_xs()
-                        .text_color(TEXT_TERTIARY)
+                        .text_color(text_tertiary())
                         .child(format!("{index:02}"))
                         .into_any_element()
                 }),
@@ -1189,7 +1129,7 @@ fn song_table_row(
                         } else {
                             gpui::FontWeight::MEDIUM
                         })
-                        .text_color(if is_current { ACCENT_RED } else { TEXT_PRIMARY })
+                        .text_color(if is_current { ACCENT_RED } else { text_primary() })
                         .truncate()
                         .child(track.title.clone()),
                 ),
@@ -1200,7 +1140,7 @@ fn song_table_row(
                 .min_w(px(110.0))
                 .max_w(px(240.0))
                 .text_sm()
-                .text_color(TEXT_SECONDARY)
+                .text_color(text_secondary())
                 .truncate()
                 .child(track.artist.clone()),
         )
@@ -1210,7 +1150,7 @@ fn song_table_row(
                 .min_w(px(110.0))
                 .max_w(px(260.0))
                 .text_sm()
-                .text_color(TEXT_SECONDARY)
+                .text_color(text_secondary())
                 .truncate()
                 .child(track.album.clone()),
         )
@@ -1218,7 +1158,7 @@ fn song_table_row(
             div()
                 .w(px(64.0))
                 .text_xs()
-                .text_color(TEXT_TERTIARY)
+                .text_color(text_tertiary())
                 .child(format_time(track.duration_ms)),
         )
         .child(
@@ -1242,7 +1182,7 @@ fn song_table_row(
                         lucide_gpui::filled_icon(icon!(heart), 14.0, ACCENT_RED.into())
                             .into_any_element()
                     } else {
-                        themed_icon(icon!(heart), 14.0, TEXT_TERTIARY.into())
+                        themed_icon(icon!(heart), 14.0, text_tertiary().into())
                             .into_any_element()
                     })
                     .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
@@ -1265,7 +1205,7 @@ fn song_table_row(
                     .child(themed_icon(
                         icon!(plus),
                         14.0,
-                        theme::TEXT_TERTIARY.into(),
+                        theme::text_tertiary().into(),
                     ))
                     .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
                         let _ = view_add.update(cx, |this, cx| {
@@ -1283,9 +1223,8 @@ fn song_table_row(
 }
 
 /// Poster/circle grid geometry for the virtualized album & artist tabs.
-const ALBUM_CARD_SIZE: f32 = 170.0;
+const ALBUM_CARD_MIN: f32 = 144.0;
 const ALBUM_CARD_ROW_GAP: f32 = 24.0;
-const ALBUM_ROW_HEIGHT: f32 = 248.0;
 const ARTIST_CARD_SIZE: f32 = 140.0;
 const ARTIST_CARD_ROW_GAP: f32 = 32.0;
 const ARTIST_ROW_HEIGHT: f32 = 224.0;
@@ -1295,7 +1234,7 @@ const ARTIST_ROW_HEIGHT: f32 = 224.0;
 fn albums_view(
     tracks: &[Track],
     query: &str,
-    _app: &MusicApp,
+    app: &MusicApp,
     view: &WeakEntity<MusicApp>,
     viewport_width: f32,
 ) -> impl IntoElement {
@@ -1306,7 +1245,7 @@ fn albums_view(
             continue;
         }
         let display_name = if track.album.trim().is_empty() {
-            "未知专辑"
+            crate::i18n::text("ui-unknown-album-a3ef1e","未知专辑")
         } else {
             track.album.as_str()
         };
@@ -1322,10 +1261,13 @@ fn albums_view(
         return empty_filter_state().into_any_element();
     }
 
-    let usable = (viewport_width - 64.0).max(ALBUM_CARD_SIZE);
-    let cols = ((usable / (ALBUM_CARD_SIZE + ALBUM_CARD_ROW_GAP)).floor() as usize)
-        .clamp(2, 8)
-        .max(1);
+    let usable = (viewport_width - 64.0).max(1.0);
+    let preferred_min = (usable * 0.16).clamp(ALBUM_CARD_MIN, 190.0);
+    let cols = (((usable + ALBUM_CARD_ROW_GAP) / (preferred_min + ALBUM_CARD_ROW_GAP))
+        .floor() as usize).clamp(1, 8);
+    let card_size = ((usable - (cols - 1) as f32 * ALBUM_CARD_ROW_GAP) / cols as f32)
+        .floor().clamp(1.0, 228.0);
+    let row_height = card_size + 78.0;
     let rows = albums.len().div_ceil(cols);
     let albums = std::sync::Arc::new(albums);
     let view_weak = view.clone();
@@ -1338,9 +1280,11 @@ fn albums_view(
         .overflow_hidden()
         .child(
             div().flex_1().min_h(px(0.0)).overflow_hidden().child(
-                uniform_list(
+                super::control_glass::dock_list(
                     "library-albums-vlist",
                     rows,
+                    app.config.player_chrome.floating_transport,
+                    row_height,
                     move |range: Range<usize>, _window, cx| {
                         let albums = albums.clone();
                         let view = view_weak.clone();
@@ -1351,7 +1295,7 @@ fn albums_view(
                                     .flex()
                                     .flex_none()
                                     .gap(px(ALBUM_CARD_ROW_GAP))
-                                    .h(px(ALBUM_ROW_HEIGHT))
+                                    .h(px(row_height))
                                     .items_start();
                                 for slot in 0..cols {
                                     let Some((name, artist, track_id, count)) =
@@ -1366,6 +1310,7 @@ fn albums_view(
                                         *track_id,
                                         *count,
                                         artwork,
+                                        card_size,
                                         &view,
                                     ));
                                 }
@@ -1388,19 +1333,20 @@ fn album_poster_card(
     track_id: TrackId,
     count: usize,
     artwork: Option<std::sync::Arc<[u8]>>,
+    card_size: f32,
     view: &WeakEntity<MusicApp>,
 ) -> impl IntoElement {
     let cover = if let Some(bytes) = artwork {
         img(image_cache::encoded_png(bytes))
             .render_to_bounds()
-            .size(px(170.0))
+            .size(px(card_size))
             .rounded_xl()
             .object_fit(ObjectFit::Cover)
             .into_any_element()
     } else {
         let (c1, c2) = elegant_gradient_for(track_id);
         div()
-            .size(px(170.0))
+            .size(px(card_size))
             .rounded_xl()
             .bg(linear_gradient(
                 135.0,
@@ -1420,7 +1366,7 @@ fn album_poster_card(
 
     div()
         .id(SharedString::from(format!("lib-album-card-{track_id}")))
-        .w(px(170.0))
+        .w(px(card_size))
         .flex_none()
         .flex()
         .flex_col()
@@ -1431,7 +1377,7 @@ fn album_poster_card(
         .active(|s| s.scale(theme::PRESS_STANDARD))
         .child(
             div()
-                .size(px(170.0))
+                .size(px(card_size))
                 .rounded_xl()
                 .overflow_hidden()
                 .relative()
@@ -1473,14 +1419,14 @@ fn album_poster_card(
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(text_primary())
                         .truncate()
                         .child(name),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(TEXT_SECONDARY)
+                        .text_color(text_secondary())
                         .truncate()
                         .child(format!("{artist} · {count} 首")),
                 ),
@@ -1494,7 +1440,7 @@ fn album_poster_card(
 fn artists_view(
     tracks: &[Track],
     query: &str,
-    _app: &MusicApp,
+    app: &MusicApp,
     view: &WeakEntity<MusicApp>,
     viewport_width: f32,
 ) -> impl IntoElement {
@@ -1505,7 +1451,7 @@ fn artists_view(
             continue;
         }
         let display_name = if track.artist.trim().is_empty() {
-            "未知艺术家"
+            crate::i18n::text("ui-unknown-artist-6755a3","未知艺术家")
         } else {
             track.artist.as_str()
         };
@@ -1522,9 +1468,8 @@ fn artists_view(
     }
 
     let usable = (viewport_width - 64.0).max(ARTIST_CARD_SIZE);
-    let cols = ((usable / (ARTIST_CARD_SIZE + ARTIST_CARD_ROW_GAP)).floor() as usize)
-        .clamp(3, 9)
-        .max(1);
+    let cols = (((usable + ARTIST_CARD_ROW_GAP) / (ARTIST_CARD_SIZE + ARTIST_CARD_ROW_GAP))
+        .floor() as usize).clamp(1, 9);
     let rows = artists.len().div_ceil(cols);
     let artists = std::sync::Arc::new(artists);
     let view_weak = view.clone();
@@ -1537,9 +1482,11 @@ fn artists_view(
         .overflow_hidden()
         .child(
             div().flex_1().min_h(px(0.0)).overflow_hidden().child(
-                uniform_list(
+                super::control_glass::dock_list(
                     "library-artists-vlist",
                     rows,
+                    app.config.player_chrome.floating_transport,
+                    ARTIST_ROW_HEIGHT,
                     move |range: Range<usize>, _window, cx| {
                         let artists = artists.clone();
                         let view = view_weak.clone();
@@ -1603,9 +1550,9 @@ fn artist_circle_card(
                 .size(px(130.0))
                 .rounded_full()
                 .p_1()
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .border_1()
-                .border_color(BORDER_CARD)
+                .border_color(border_card())
                 .child(
                     div()
                         .size_full()
@@ -1634,14 +1581,14 @@ fn artist_circle_card(
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(text_primary())
                         .truncate()
                         .child(name),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(TEXT_SECONDARY)
+                        .text_color(text_secondary())
                         .child(format!("{count} 首作品")),
                 ),
         )
@@ -1674,12 +1621,12 @@ fn queue_view(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                 .justify_between()
                 .p_4()
                 .rounded_xl()
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .child(
                     div()
                         .text_sm()
-                        .text_color(TEXT_SECONDARY)
-                        .child("当前播放队列可从底部播放器随时打开"),
+                        .text_color(text_secondary())
+                        .child(crate::i18n::text("ui-open-the-current-queue-from-the-player-bar-da1d57", "当前播放队列可从底部播放器随时打开")),
                 )
                 .child(
                     div()
@@ -1691,7 +1638,7 @@ fn queue_view(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                         .bg(theme::accent_red_muted())
                         .text_color(ACCENT_RED)
                         .text_sm()
-                        .child("查看队列")
+                        .child(crate::i18n::text("ui-view-queue-f9c574", "查看队列"))
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             app_listener(view, |app, _, _, cx| app.toggle_queue_drawer(cx)),
@@ -1722,26 +1669,26 @@ pub(super) fn queue_drawer_items(
             .justify_center()
             .gap_3()
             .rounded_2xl()
-            .bg(theme::BG_CARD)
+            .bg(theme::bg_card())
             .border_1()
-            .border_color(BORDER_CARD)
+            .border_color(border_card())
             .child(themed_icon(
                 icon!(list_music),
                 32.0,
-                TEXT_TERTIARY.into(),
+                text_tertiary().into(),
             ))
             .child(
                 div()
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(TEXT_PRIMARY)
-                    .child("待播队列为空"),
+                    .text_color(text_primary())
+                    .child(crate::i18n::text("ui-the-play-queue-is-empty-d51c93", "待播队列为空")),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(TEXT_SECONDARY)
-                    .child("在任意歌曲右侧点击“+”，即可将其加入待播队列"),
+                    .text_color(text_secondary())
+                    .child(crate::i18n::text("ui-select-next-to-any-track-to-queue-it-222cd1", "在任意歌曲右侧点击“+”，即可将其加入待播队列")),
             )
             .into_any_element()
     } else {
@@ -1750,7 +1697,7 @@ pub(super) fn queue_drawer_items(
             .min_h(px(0.0))
             .overflow_hidden()
             .child(
-                uniform_list(
+                gpui::uniform_list(
                     "queue-drawer-vlist",
                     queue_ids.len(),
                     move |range: Range<usize>, _window, cx| {
@@ -1794,6 +1741,8 @@ pub(super) fn queue_drawer_items(
                             .unwrap_or_default()
                     },
                 )
+                .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
+                .with_item_height(px(64.0))
                 .track_scroll(app.queue_drawer_local_scroll.clone())
                 .size_full(),
             )
@@ -1811,13 +1760,13 @@ fn local_playlists_section(playlists: Arc<[LocalPlaylistSummary]>) -> gpui::AnyE
             .gap_3()
             .px_4()
             .rounded_xl()
-            .bg(theme::BG_CARD)
+            .bg(theme::bg_card())
             .border_1()
-            .border_color(BORDER_CARD)
+            .border_color(border_card())
             .child(themed_icon(
                 icon!(list_music),
                 20.0,
-                TEXT_TERTIARY.into(),
+                text_tertiary().into(),
             ))
             .child(
                 div()
@@ -1828,14 +1777,14 @@ fn local_playlists_section(playlists: Arc<[LocalPlaylistSummary]>) -> gpui::AnyE
                         div()
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(TEXT_PRIMARY)
-                            .child("本地播放列表"),
+                            .text_color(text_primary())
+                            .child(crate::i18n::text("ui-local-playlists-dcfdb6", "本地播放列表")),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(TEXT_TERTIARY)
-                            .child("当前数据库中没有播放列表"),
+                            .text_color(text_tertiary())
+                            .child(crate::i18n::text("ui-there-are-no-playlists-in-your-library-3d7b94", "当前数据库中没有播放列表")),
                     ),
             )
             .into_any_element();
@@ -1861,14 +1810,14 @@ fn local_playlists_section(playlists: Arc<[LocalPlaylistSummary]>) -> gpui::AnyE
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(TEXT_PRIMARY)
+                        .text_color(text_primary())
                         .child(format!("本地播放列表 · {} 个", playlists.len())),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(TEXT_TERTIARY)
-                        .child("本地数据库"),
+                        .text_color(text_tertiary())
+                        .child(crate::i18n::text("ui-local-database-069464", "本地数据库")),
                 ),
         )
         .child(
@@ -1908,9 +1857,9 @@ fn local_playlist_row(playlist: &LocalPlaylistSummary) -> gpui::AnyElement {
         .gap_3()
         .px_4()
         .rounded_xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(BORDER_CARD)
+        .border_color(border_card())
         .hover(|style| style.bg(theme::bg_hover()))
         .transition(theme::hover_transition())
         .child(
@@ -1938,15 +1887,15 @@ fn local_playlist_row(playlist: &LocalPlaylistSummary) -> gpui::AnyElement {
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(TEXT_PRIMARY)
+                                .text_color(text_primary())
                                 .truncate()
                                 .child(playlist.name.clone()),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(TEXT_TERTIARY)
-                                .child(format!("{} 首本地曲目", playlist.track_count)),
+                                .text_color(text_tertiary())
+                                .child(crate::i18n::count("local-track-count", playlist.track_count as usize, || format!("{} 首本地曲目", playlist.track_count))),
                         ),
                 ),
         )
@@ -1975,7 +1924,7 @@ fn queue_item_row(
                 .cloned()
                 .unwrap_or_else(|| route.provider_id.clone())
         })
-        .unwrap_or_else(|| "本地音乐".to_owned());
+        .unwrap_or_else(|| crate::i18n::text("ui-local-music-a9531e", "本地音乐").to_owned());
     let artwork = if let Some(bytes) = app.artwork_display_bytes(track_id) {
         img(image_cache::encoded_png(bytes.clone()))
             .render_to_bounds()
@@ -1990,12 +1939,12 @@ fn queue_item_row(
     } else {
         div()
             .size(px(42.0))
-            .bg(theme::BG_CANVAS)
+            .bg(theme::bg_canvas())
             .rounded(px(9.0))
             .flex()
             .items_center()
             .justify_center()
-            .child(themed_icon(icon!(music), 17.0, TEXT_SECONDARY.into()))
+            .child(themed_icon(icon!(music), 17.0, text_secondary().into()))
             .into_any_element()
     };
     let cover = queue_cover::tile(
@@ -2024,7 +1973,7 @@ fn queue_item_row(
         .transition(theme::press_transition())
         .cursor_pointer()
         .border_1()
-        .border_color(BORDER_CARD)
+        .border_color(border_card())
         .on_mouse_down(
             gpui::MouseButton::Left,
             app_listener(view, move |this, _, _, cx| {
@@ -2092,14 +2041,14 @@ fn queue_item_row(
                                 } else {
                                     gpui::FontWeight::MEDIUM
                                 })
-                                .text_color(if is_current { ACCENT_RED } else { TEXT_PRIMARY })
+                                .text_color(if is_current { ACCENT_RED } else { text_primary() })
                                 .truncate()
                                 .child(track.title.clone()),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(TEXT_SECONDARY)
+                                .text_color(text_secondary())
                                 .truncate()
                                 .child(format!("{} · {} · {}", track.artist, track.album, source_name)),
                         ),
@@ -2113,7 +2062,7 @@ fn queue_item_row(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(TEXT_TERTIARY)
+                        .text_color(text_tertiary())
                         .child(format_time(track.duration_ms)),
                 )
                 .child(
@@ -2131,7 +2080,7 @@ fn queue_item_row(
                         .child(themed_icon(
                             icon!(x),
                             14.0,
-                            TEXT_TERTIARY.into(),
+                            text_tertiary().into(),
                         ))
                         .on_mouse_down(gpui::MouseButton::Left, app_listener(view, move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -2163,21 +2112,21 @@ fn empty_filter_state() -> impl IntoElement {
         .justify_center()
         .gap_2()
         .rounded_2xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(BORDER_CARD)
+        .border_color(border_card())
         .child(
             div()
                 .text_base()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(TEXT_PRIMARY)
-                .child("没有匹配的内容"),
+                .text_color(text_primary())
+                .child(crate::i18n::text("ui-no-matches-e02b96", "没有匹配的内容")),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(TEXT_TERTIARY)
-                .child("尝试更改过滤条件或添加新的音乐文件夹"),
+                .text_color(text_tertiary())
+                .child(crate::i18n::text("ui-change-the-filters-or-add-a-music-folder-5d47e6", "尝试更改过滤条件或添加新的音乐文件夹")),
         )
 }
 

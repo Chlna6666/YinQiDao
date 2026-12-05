@@ -46,6 +46,17 @@ impl Default for SliderStyle {
 }
 
 impl SliderStyle {
+    pub fn floating_progress() -> Self {
+        Self {
+            track_height: px(3.0),
+            hover_track_height: px(3.0),
+            interaction_height: px(14.0),
+            hover_thumb_scale: 1.0,
+            edge_overlay: false,
+            ..Self::mini_progress()
+        }
+    }
+
     pub fn mini_progress() -> Self {
         Self {
             track_height: px(2.0),
@@ -54,7 +65,7 @@ impl SliderStyle {
             hover_thumb_scale: 1.20,
             // 2px rail + 1px tolerance. Expansion occurs outside the player.
             interaction_height: px(3.0),
-            track_bg: theme::BORDER_HAIRLINE.into(),
+            track_bg: theme::border_hairline().into(),
             filled_color: theme::ACCENT_RED.into(),
             thumb_color: dark::white(1.0),
             thumb_border: Some(dark::scrim(0.15)),
@@ -99,7 +110,7 @@ impl SliderStyle {
             thumb_size: px(10.0),
             hover_thumb_scale: 1.20,
             interaction_height: px(22.0),
-            track_bg: theme::BORDER_HAIRLINE.into(),
+            track_bg: theme::border_hairline().into(),
             filled_color: theme::ACCENT_RED.into(),
             thumb_color: dark::white(1.0),
             thumb_border: Some(dark::scrim(0.12)),
@@ -114,10 +125,10 @@ impl SliderStyle {
             thumb_size: px(13.0),
             hover_thumb_scale: 1.15,
             interaction_height: px(30.0),
-            track_bg: theme::BORDER_HAIRLINE.into(),
+            track_bg: theme::border_hairline().into(),
             filled_color: theme::ACCENT_RED.into(),
             thumb_color: dark::white(1.0),
-            thumb_border: Some(theme::BORDER_HAIRLINE.into()),
+            thumb_border: Some(theme::border_hairline().into()),
             edge_overlay: false,
         }
     }

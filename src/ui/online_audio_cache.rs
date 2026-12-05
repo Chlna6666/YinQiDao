@@ -249,7 +249,7 @@ impl OnlineAudioCache {
         let join = handle.spawn(async move {
             let result: PreparedResult = async {
                 let frontend = crate::plugin::frontend::global()
-                    .ok_or_else(|| anyhow!("插件前端尚未初始化"))?;
+                    .ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
                 let response = frontend
                     .prepare_remote_track_for_route(
                         &route,
@@ -326,7 +326,7 @@ fn unavailable_stream_reason(failures: &[PluginCallFailure], client_ready: bool)
             || lowercase.contains("token")
             || lowercase.contains("authorization")
         {
-            return "在线音源解析失败，请检查该平台账号、版权和网络状态".into();
+            return crate::i18n::text("ui-could-not-resolve-the-stream-check-your-acco-6e8d87", "在线音源解析失败，请检查该平台账号、版权和网络状态").into();
         }
         if !message.is_empty() {
             let reason: String = message.chars().take(180).collect();
@@ -334,9 +334,9 @@ fn unavailable_stream_reason(failures: &[PluginCallFailure], client_ready: bool)
         }
     }
     if !client_ready {
-        "在线音源插件尚未就绪，请检查插件安装与账号登录状态".into()
+        crate::i18n::text("ui-online-audio-plugin-is-unavailable-check-the-54afd4", "在线音源插件尚未就绪，请检查插件安装与账号登录状态").into()
     } else {
-        "当前账号未提供可播放的在线音源（可能受版权、会员或地区限制）".into()
+        crate::i18n::text("ui-no-playable-stream-is-available-for-this-acc-842385", "当前账号未提供可播放的在线音源（可能受版权、会员或地区限制）").into()
     }
 }
 

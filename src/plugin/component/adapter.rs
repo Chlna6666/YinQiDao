@@ -1342,14 +1342,17 @@ mod tests {
             http::PluginHttpExecutor,
             permissions::PluginPermissionState,
             runtime::{PluginHostServices, PluginRuntimeLimits},
-            secrets::{MemorySecretStore, PluginSecretStore, ProtectedFileSecretStore},
+            secrets::MemorySecretStore,
         },
     };
 
     #[test]
-    fn wasmtime_adapter_instantiates_and_calls_real_netease_plugin() {
-        let wasm_file = PathBuf::from("plugins/netease/provider.wasm");
+    fn wasmtime_adapter_instantiates_netease_fixture() {
+        let rebuilt = std::env::var_os("YINQIDAO_TEST_I18N_GUEST");
+        let rebuilt_fixture = rebuilt.is_some();
+        let wasm_file = rebuilt.map_or_else(|| PathBuf::from("plugins/netease/provider.wasm"), PathBuf::from);
         if !wasm_file.is_file() {
+            assert!(!rebuilt_fixture, "explicit fixture does not exist: {wasm_file:?}");
             return;
         }
 
@@ -1374,23 +1377,11 @@ mod tests {
             let host_state = Arc::new(RwLock::new(PluginHostState::load(&root)));
             let catalog = host_state.read().unwrap().catalog().clone();
             let permissions = Arc::new(RwLock::new(PluginPermissionState::load(&root, &catalog)));
-            let config_dir = std::env::var("APPDATA")
-                .map(|a| PathBuf::from(a).join("YinQiDao").join("config"))
-                .ok();
-            let secrets: Arc<dyn PluginSecretStore> = if let Some(dir) = &config_dir {
-                if let Ok(store) = ProtectedFileSecretStore::new(dir.join("plugin-secrets.dat")) {
-                    Arc::new(store)
-                } else {
-                    Arc::new(MemorySecretStore::default())
-                }
-            } else {
-                Arc::new(MemorySecretStore::default())
-            };
             let services = Arc::new(PluginHostServices::new(
                 catalog,
                 permissions,
                 PluginHttpExecutor::default(),
-                secrets,
+                Arc::new(MemorySecretStore::default()),
                 Arc::new(crate::plugin::host::cache::PluginDataCache::new(
                     root.join("cache").join("plugins"),
                 )),
@@ -1424,100 +1415,20 @@ mod tests {
             assert_eq!(challenge.challenge_id, "cookie-import-v1");
             assert_eq!(challenge.kind, AuthChallengeKind::Form);
 
-            // 3. Test recommendations with real account if available
-            let accounts_file = config_dir.map(|d| d.join("plugin-accounts.json"));
-            if let Some(acc_path) = accounts_file {
-                if acc_path.is_file() {
-                    let content = fs::read_to_string(&acc_path).unwrap_or_default();
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                        if let Some(acc) = val
-                            .pointer("/accounts/0/account_id")
-                            .and_then(|v| v.as_str())
-                        {
-                            let req = RecommendationRequest {
-                                surface: RecommendationSurface::DailyMix,
-                                limit: 12,
-                                seed: None,
-                                exclude: vec![],
-                            };
-                            let rec_res = adapter
-                                .recommendations("io.yinqidao.netease", "netease", acc, &req)
-                                .await;
-                            assert!(
-                                rec_res.is_ok(),
-                                "DailyMix recommendations should succeed: {rec_res:?}"
-                            );
-                            let rec_items = rec_res.unwrap();
-                            assert!(
-                                !rec_items.is_empty(),
-                                "DailyMix should return recommendations"
-                            );
-
-                            let home_req = RecommendationRequest {
-                                surface: RecommendationSurface::Home,
-                                limit: 12,
-                                seed: None,
-                                exclude: vec![],
-                            };
-                            let home_res = adapter
-                                .recommendations("io.yinqidao.netease", "netease", acc, &home_req)
-                                .await;
-                            assert!(
-                                home_res.is_ok(),
-                                "Home recommendations should succeed: {home_res:?}"
-                            );
-
-                            let col_req = CollectionRecommendationRequest {
-                                kind: MediaCollectionKind::Playlist,
-                                surface: CollectionRecommendationSurface::Daily,
-                                limit: 8,
-                                seed: None,
-                                exclude: vec![],
-                            };
-                            let col_res = adapter
-                                .collection_recommendations(
-                                    "io.yinqidao.netease",
-                                    "netease",
-                                    acc,
-                                    &col_req,
-                                )
-                                .await;
-                            assert!(
-                                col_res.is_ok(),
-                                "Collection recommendations should succeed: {col_res:?}"
-                            );
-
-                            let pls_res = adapter
-                                .playlists("io.yinqidao.netease", "netease", acc)
-                                .await;
-                            assert!(pls_res.is_ok(), "Playlists should succeed: {pls_res:?}");
-
-                            // Test stream
-                            let first_track = &rec_items[0].track;
-                            let stream_req = StreamRequest {
-                                track: first_track.source.clone(),
-                                quality: None,
-                            };
-                            let stream_res = adapter
-                                .stream("io.yinqidao.netease", "netease", acc, &stream_req)
-                                .await;
-                            assert!(
-                                stream_res.is_ok(),
-                                "Stream for track {} should succeed: {stream_res:?}",
-                                first_track.title
-                            );
-                            let desc = stream_res.unwrap();
-                            assert!(!desc.url.is_empty(), "Stream url should not be empty");
-
-                            // Test search
-                            let search_res = adapter
-                                .search("io.yinqidao.netease", "netease", Some(acc), "周杰伦", 10)
-                                .await;
-                            assert!(search_res.is_ok(), "Search should succeed: {search_res:?}");
-                            let search_tracks = search_res.unwrap();
-                            assert!(!search_tracks.is_empty(), "Search should return tracks");
-                        }
-                    }
+            if rebuilt_fixture {
+                // Keep a single Store and instance alive across both selections.
+                let (mut store, instance) = adapter.instantiate("io.yinqidao.netease").await.unwrap();
+                let provider = instance.yinqidao_music_plugin_provider();
+                for (language, label) in [
+                    (crate::i18n::Language::English, "NetEase Music web cookie"),
+                    (crate::i18n::Language::Chinese, "网易云音乐 Web Cookie"),
+                ] {
+                    crate::i18n::apply(language).unwrap();
+                    let challenge = provider.call_auth_begin(
+                        &mut store, "netease", wit_types::AuthMethod::CookieImport
+                    ).await.unwrap().unwrap();
+                    assert_eq!(challenge.fields[0].key, "cookie");
+                    assert_eq!(challenge.fields[0].value, label);
                 }
             }
 

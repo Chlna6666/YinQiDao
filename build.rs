@@ -6,6 +6,11 @@ use std::{
 };
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(nova_liquid_backdrop)");
+    println!("cargo:rerun-if-env-changed=YINQIDAO_GPUI_LIQUID_BACKDROP");
+    if env::var("YINQIDAO_GPUI_LIQUID_BACKDROP").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=nova_liquid_backdrop");
+    }
     // Nova's native shader compiler runs once at build time. DX12 ships DXBC,
     // Vulkan ships SPIR-V; the audio render thread never invokes a compiler.
     use gfx_shader_build::{BackendSelection, Dx12ArtifactPolicy, Shader, ShaderSet, ShaderStage};
@@ -29,6 +34,12 @@ fn main() {
                 .wgsl_file("src/gpu/liquid_glass.wgsl")
                 .entry("vs_liquid_glass", ShaderStage::Vertex)
                 .entry("fs_liquid_glass", ShaderStage::Fragment),
+        )
+        .shader(
+            Shader::new("glass_preblur")
+                .wgsl_file("src/gpu/glass_preblur.wgsl")
+                .entry("vs_glass_preblur", ShaderStage::Vertex)
+                .entry("fs_glass_preblur", ShaderStage::Fragment),
         )
         .shader(
             Shader::new("stage_breath")
@@ -55,6 +66,9 @@ fn main() {
         env::var_os("CARGO_MANIFEST_DIR").expect("Cargo must provide CARGO_MANIFEST_DIR"),
     );
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo must provide OUT_DIR"));
+
+    generate_builtin_plugins(&manifest_dir, &out_dir)
+        .unwrap_or_else(|error| panic!("failed to bundle built-in plugins: {error}"));
 
     generate_lucide_assets(&manifest_dir, &out_dir)
         .unwrap_or_else(|error| panic!("failed to generate Lucide assets: {error}"));
@@ -87,6 +101,37 @@ fn main() {
     .unwrap_or_else(|error| panic!("failed to compile Windows application resources: {error}"));
 
     println!("cargo:rustc-link-arg-bin=yin_qi_dao={}", resource.display());
+}
+
+fn generate_builtin_plugins(manifest_dir: &Path, out_dir: &Path) -> Result<(), String> {
+    const REQUIRED: &str = "YINQIDAO_REQUIRE_BUNDLED_PLUGINS";
+    const COMPONENT_HEADER: &[u8] = b"\0asm\x0d\0\x01\0";
+    println!("cargo:rerun-if-env-changed={REQUIRED}");
+    let required = env::var(REQUIRED).as_deref() == Ok("1");
+    let mut generated = String::new();
+    for (folder, constant) in [("netease", "NETEASE_WASM"), ("qqmusic", "QQMUSIC_WASM")] {
+        let source = manifest_dir.join("plugins").join(folder).join("provider.wasm");
+        println!("cargo:rerun-if-changed={}", source.display());
+        let present = match fs::metadata(&source) {
+            Ok(meta) if meta.is_file() && meta.len() <= 16 * 1024 * 1024 => true,
+            Ok(_) => return Err(format!("invalid built-in plugin artifact: {}", source.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => false,
+            Err(error) => return Err(format!("cannot read {}: {error}", source.display())),
+        };
+        let rust = if present {
+            let bytes = fs::read(&source).map_err(|error| error.to_string())?;
+            if !bytes.starts_with(COMPONENT_HEADER) {
+                return Err(format!("not a WASM component: {}", source.display()));
+            }
+            let snapshot = format!("{folder}-builtin.wasm");
+            fs::write(out_dir.join(&snapshot), bytes).map_err(|error| error.to_string())?;
+            format!("Some(include_bytes!({snapshot:?}))")
+        } else {
+            "None".to_owned()
+        };
+        generated.push_str(&format!("const {constant}: Option<&[u8]> = {rust};\n"));
+    }
+    fs::write(out_dir.join("builtin_plugins.rs"), generated).map_err(|error| error.to_string())
 }
 
 fn generate_lucide_assets(manifest_dir: &Path, out_dir: &Path) -> Result<(), String> {

@@ -33,10 +33,18 @@ fn vs_stage_glow(
     return out;
 }
 
+// Preserve the low-end response and compress peaks without flattening high gains.
+fn soft_response(value: f32) -> f32 {
+    let knee = 0.55;
+    let room = 0.35;
+    let excess = max(value - knee, 0.0);
+    return min(value, knee) + room * excess / (room + excess);
+}
+
 @fragment
 fn fs_stage_glow(input: GlowVarying) -> @location(0) vec4<f32> {
     let levels = effect.audio[0];
-    let intensity = clamp(levels.w, 0.0, 1.5);
+    let intensity = max(levels.w, 0.0);
     if intensity <= 0.001 {
         return vec4<f32>(0.0);
     }
@@ -60,11 +68,7 @@ fn fs_stage_glow(input: GlowVarying) -> @location(0) vec4<f32> {
     // Soften the canvas boundary so docking to the lyric column does not leave
     // a hard vertical cut where the glow begins.
     let edge_fade = smoothstep(0.0, 0.10, x) * smoothstep(1.0, 0.90, x);
-    let alpha = clamp(
-        soft * shape * sway * (0.38 + low * 0.46) * intensity * edge_fade,
-        0.0,
-        0.90,
-    );
+    let alpha = soft_response(soft * shape * sway * (0.38 + low * 0.46) * intensity * edge_fade);
     if alpha <= 0.002 {
         return vec4<f32>(0.0);
     }

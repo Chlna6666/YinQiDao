@@ -17,8 +17,8 @@ use crate::audio::{
     set_audio_debug_enabled, set_audio_debug_monitor_mode, spatial_debug_latest_snapshot,
 };
 use crate::ui::theme::{
-    ACCENT_RED, STAGE_BG, STAGE_BG_ELEVATED, STAGE_BG_SUNKEN, SUCCESS_GREEN, TEXT_SECONDARY,
-    TEXT_TERTIARY, WARNING_AMBER, dark, success_fg,
+    ACCENT_RED, STAGE_BG, STAGE_BG_ELEVATED, STAGE_BG_SUNKEN, SUCCESS_GREEN, text_secondary,
+    text_tertiary, WARNING_AMBER, dark, success_fg,
 };
 
 use super::{
@@ -118,10 +118,10 @@ enum AudioDebugTab {
 impl AudioDebugTab {
     fn label(self) -> &'static str {
         match self {
-            Self::Overview => "概览 · 3D",
-            Self::Telemetry => "空间遥测",
-            Self::Reflection => "反射矩阵",
-            Self::Analysis => "信号分析",
+            Self::Overview => crate::i18n::text("ui-overview-3d-7c226f", "概览 · 3D"),
+            Self::Telemetry => crate::i18n::text("ui-spatial-telemetry-4ec291","空间遥测"),
+            Self::Reflection => crate::i18n::text("ui-reflection-matrix-071e50","反射矩阵"),
+            Self::Analysis => crate::i18n::text("ui-signal-analysis-4ffaf3","信号分析"),
         }
     }
 }
@@ -305,7 +305,7 @@ impl Render for AudioDebugView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(TEXT_SECONDARY)
+                                    .text_color(text_secondary())
                                     .truncate()
                                     .child(format!(
                                         "SOURCE / EQ / SPATIAL · {} Hz · frame #{} · 监听 {} · scene {} · bed {}",
@@ -341,21 +341,21 @@ impl Render for AudioDebugView {
                                     cx.notify();
                                 }),
                             ))
-                            .child(action_button("重置视角").on_click(
+                            .child(action_button(crate::i18n::text("ui-reset-view-d26785", "重置视角")).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.camera.reset();
                                     this.drag_anchor = None;
                                     cx.notify();
                                 }),
                             ))
-                            .child(action_button("听者归中").on_click(
+                            .child(action_button(crate::i18n::text("ui-recenter-listener-afb656", "听者归中")).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.center_debug_head_pose();
                                     this.drag_anchor = None;
                                     cx.notify();
                                 }),
                             ))
-                            .child(action_button(if frozen { "继续采样" } else { "冻结分析" }).on_click(
+                            .child(action_button(if frozen { crate::i18n::text("ui-resume-sampling-db31c1", "继续采样") } else { crate::i18n::text("ui-freeze-analyzer-39ca27", "冻结分析") }).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     this.frozen = !this.frozen;
                                     if this.frozen {
@@ -429,7 +429,7 @@ fn debug_tab_button(
         .text_color(if is_active {
             gpui::Hsla::from(ACCENT_RED)
         } else {
-            gpui::Hsla::from(TEXT_SECONDARY)
+            gpui::Hsla::from(text_secondary())
         })
         .hover(|style| style.bg(dark::hover_fill()))
         .on_click(cx.listener(move |this, _, _, cx| {
@@ -450,7 +450,7 @@ fn overview_tab(
     cx: &mut Context<AudioDebugView>,
 ) -> gpui::AnyElement {
     let subtitle = spatial.map_or_else(
-        || "等待 SpatialEngine scene".to_string(),
+        || crate::i18n::text("ui-waiting-for-spatial-audio-e8f742", "等待 SpatialEngine scene").to_string(),
         |scene| {
             format!(
                 "{} · {} source · {} early reflection · {} Hz · seq {} · speaker 亮度/大小=实时 RMS+Peak · 独立 L/R ear path",
@@ -474,13 +474,13 @@ fn overview_tab(
                 .gap_3()
                 .child(analysis_stage_card(
                     "SOURCE",
-                    "解码 / 多声道双耳化 / 重采样",
+                    crate::i18n::text("ui-decoding-binaural-rendering-resampling-eb9396", "解码 / 多声道双耳化 / 重采样"),
                     &snapshot.source,
-                    TEXT_SECONDARY.into(),
+                    text_secondary().into(),
                 ))
                 .child(analysis_stage_card(
                     "POST-EQ",
-                    "十段 PEQ + Preamp",
+                    crate::i18n::text("ui-10-band-peq-preamp-233bae", "十段 PEQ + Preamp"),
                     &snapshot.eq,
                     rgb(0xffa63d).into(),
                 ))
@@ -543,9 +543,9 @@ fn spatial_field_canvas(
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(TEXT_SECONDARY)
+                .text_color(text_secondary())
                 .child(mesh_error.map_or_else(
-                    || "播放空间音频后显示球形 3D 声场".to_string(),
+                    || crate::i18n::text("ui-play-spatial-audio-to-see-the-3d-sound-field-f7afce", "播放空间音频后显示球形 3D 声场").to_string(),
                     |error| format!("3D shader/mesh: {error}"),
                 ))
                 .into_any_element(),
@@ -560,7 +560,7 @@ fn spatial_field_canvas(
                 .rounded_md()
                 .bg(STAGE_BG)
                 .text_xs()
-                .text_color(TEXT_SECONDARY)
+                .text_color(text_secondary())
                 .child(interaction_hint),
         )
         .on_mouse_down(
@@ -733,7 +733,7 @@ fn panel(title: &'static str, subtitle: Option<String>, content: impl IntoElemen
             .child(title),
     );
     if let Some(subtitle) = subtitle {
-        header = header.child(div().text_xs().text_color(TEXT_SECONDARY).child(subtitle));
+        header = header.child(div().text_xs().text_color(text_secondary()).child(subtitle));
     }
     div()
         .flex()
@@ -761,7 +761,7 @@ fn metric(label: &'static str, value: String) -> gpui::Div {
         .gap_0p5()
         .flex_grow()
         .flex_basis(px(84.0))
-        .child(div().text_xs().text_color(TEXT_TERTIARY).child(label))
+        .child(div().text_xs().text_color(text_tertiary()).child(label))
         .child(div().text_xs().child(value))
 }
 
@@ -769,8 +769,8 @@ fn environment_metrics(spatial: Option<SpatialDebugSnapshot>) -> gpui::AnyElemen
     let Some(snapshot) = spatial else {
         return div()
             .text_xs()
-            .text_color(TEXT_SECONDARY)
-            .child("等待 scene")
+            .text_color(text_secondary())
+            .child(crate::i18n::text("ui-waiting-for-scene-74435a", "等待 scene"))
             .into_any_element();
     };
     let late = late_field_telemetry(snapshot.sample_rate, snapshot.environment);
@@ -819,8 +819,8 @@ fn source_telemetry_grid(spatial: Option<SpatialDebugSnapshot>) -> gpui::AnyElem
             .child(
                 div()
                     .text_sm()
-                    .text_color(TEXT_SECONDARY)
-                    .child("等待 scene"),
+                    .text_color(text_secondary())
+                    .child(crate::i18n::text("ui-waiting-for-scene-74435a", "等待 scene")),
             )
             .into_any_element();
     };
@@ -860,7 +860,7 @@ fn source_telemetry_grid(spatial: Option<SpatialDebugSnapshot>) -> gpui::AnyElem
                             .font_weight(gpui::FontWeight::BOLD)
                             .child(format!("#{:02} {channel} · {kind}", source.source_index)),
                     )
-                    .child(div().text_xs().text_color(TEXT_SECONDARY).child(format!(
+                    .child(div().text_xs().text_color(text_secondary()).child(format!(
                         "az {:+.1}° / el {:+.1}° / {:.2}m",
                         source.azimuth_degrees, source.elevation_degrees, source.distance_meters
                     ))),
@@ -870,11 +870,11 @@ fn source_telemetry_grid(spatial: Option<SpatialDebugSnapshot>) -> gpui::AnyElem
                 linear_dbfs(source.input_peak),
                 linear_dbfs(source.input_rms),
             )))
-            .child(div().text_xs().text_color(TEXT_SECONDARY).child(format!(
+            .child(div().text_xs().text_color(text_secondary()).child(format!(
                 "ITD {:.2}smp · ILD {:+.2}dB · L/R {:.3}/{:.3}",
                 source.itd_samples, source.ild_db, source.left_gain, source.right_gain
             )))
-            .child(div().text_xs().text_color(TEXT_TERTIARY).child(format!(
+            .child(div().text_xs().text_color(text_tertiary()).child(format!(
                 "near {:.0}% · shadow {:.0}% · air {:.0}% · direct {:.3}",
                 source.near_field_amount * 100.0,
                 source.head_shadow_amount * 100.0,
@@ -903,8 +903,8 @@ fn source_telemetry_grid(spatial: Option<SpatialDebugSnapshot>) -> gpui::AnyElem
         grid = grid.child(
             div()
                 .text_sm()
-                .text_color(TEXT_SECONDARY)
-                .child("当前没有 active source"),
+                .text_color(text_secondary())
+                .child(crate::i18n::text("ui-no-active-sources-25ebd9", "当前没有 active source")),
         );
     }
     grid.into_any_element()
@@ -917,8 +917,8 @@ fn reflection_telemetry_grid(spatial: Option<SpatialDebugSnapshot>) -> gpui::Any
             .child(
                 div()
                     .text_sm()
-                    .text_color(TEXT_SECONDARY)
-                    .child("等待 reflection matrix"),
+                    .text_color(text_secondary())
+                    .child(crate::i18n::text("ui-waiting-for-reflection-matrix-58ed6f", "等待 reflection matrix")),
             )
             .into_any_element();
     };
@@ -967,18 +967,18 @@ fn reflection_telemetry_grid(spatial: Option<SpatialDebugSnapshot>) -> gpui::Any
                     .child(
                         div()
                             .text_xs()
-                            .text_color(TEXT_SECONDARY)
+                            .text_color(text_secondary())
                             .child(format!("{:.2} ms", reflection.delay_milliseconds)),
                     ),
             )
-            .child(div().text_xs().text_color(TEXT_SECONDARY).child(format!(
+            .child(div().text_xs().text_color(text_secondary()).child(format!(
                 "path {:.2}m (+{:.2}m) · wet {:.3} · reflect {:.3}",
                 reflection.path_length_meters,
                 reflection.excess_path_meters,
                 reflection.wet_contribution,
                 reflection.wall_reflectance
             )))
-            .child(div().text_xs().text_color(TEXT_TERTIARY).child(format!(
+            .child(div().text_xs().text_color(text_tertiary()).child(format!(
                 "arrival az {:+.1}° / el {:+.1}° · L/R delay {:.2}/{:.2} · gain {:.3}/{:.3}",
                 reflection.arrival_azimuth_degrees,
                 reflection.arrival_elevation_degrees,
@@ -993,8 +993,8 @@ fn reflection_telemetry_grid(spatial: Option<SpatialDebugSnapshot>) -> gpui::Any
         grid = grid.child(
             div()
                 .text_sm()
-                .text_color(TEXT_SECONDARY)
-                .child("当前没有 active reflection"),
+                .text_color(text_secondary())
+                .child(crate::i18n::text("ui-no-active-reflections-63ef86", "当前没有 active reflection")),
         );
     }
     grid.into_any_element()

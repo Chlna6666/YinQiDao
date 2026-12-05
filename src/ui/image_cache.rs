@@ -13,7 +13,7 @@ use gpui::{
 };
 use lucide_gpui::icon;
 
-use super::theme::{self, ACCENT_RED, BORDER_HAIRLINE, TEXT_SECONDARY, themed_icon};
+use super::theme::{self, ACCENT_RED, border_hairline, text_secondary, themed_icon};
 
 /// 远端图片内存缓存条目上限（512px PNG 约 50–300KB/张）。FIFO 驱逐：渲染
 /// working set（首屏与当前歌单）远小于该上限，不会抖动；被驱逐的图片仍可
@@ -353,14 +353,14 @@ pub fn render_remote_avatar<V: 'static>(
     let border_col = if is_default {
         ACCENT_RED
     } else {
-        BORDER_HAIRLINE
+        border_hairline()
     };
 
     let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
         return div()
             .size(px(size_px))
             .rounded_full()
-            .bg(theme::BG_CANVAS)
+            .bg(theme::bg_canvas())
             .border_1()
             .border_color(border_col)
             .flex()
@@ -370,7 +370,7 @@ pub fn render_remote_avatar<V: 'static>(
             .child(themed_icon(
                 icon!(user),
                 (size_px * 0.45).clamp(12.0, 36.0),
-                TEXT_SECONDARY.into(),
+                text_secondary().into(),
             ))
             .into_any_element();
     };
@@ -389,7 +389,7 @@ pub fn render_remote_avatar<V: 'static>(
         div()
             .size(px(size_px))
             .rounded_full()
-            .bg(theme::BG_CANVAS)
+            .bg(theme::bg_canvas())
             .border_1()
             .border_color(border_col)
             .flex()
@@ -399,7 +399,7 @@ pub fn render_remote_avatar<V: 'static>(
             .child(themed_icon(
                 icon!(user),
                 (size_px * 0.45).clamp(12.0, 36.0),
-                TEXT_SECONDARY.into(),
+                text_secondary().into(),
             ))
             .into_any_element()
     }
@@ -501,9 +501,9 @@ pub fn render_remote_cover<V: 'static>(
             .w(px(width_px))
             .h(px(height_px))
             .rounded(px(rounded_px))
-            .bg(theme::BG_CANVAS)
+            .bg(theme::bg_canvas())
             .border_1()
-            .border_color(BORDER_HAIRLINE)
+            .border_color(border_hairline())
             .flex()
             .items_center()
             .justify_center()
@@ -511,7 +511,7 @@ pub fn render_remote_cover<V: 'static>(
             .child(themed_icon(
                 icon!(music),
                 (width_px * 0.3).clamp(14.0, 48.0),
-                TEXT_SECONDARY.into(),
+                text_secondary().into(),
             ))
             .into_any_element();
     };
@@ -531,9 +531,9 @@ pub fn render_remote_cover<V: 'static>(
             .w(px(width_px))
             .h(px(height_px))
             .rounded(px(rounded_px))
-            .bg(theme::BG_CANVAS)
+            .bg(theme::bg_canvas())
             .border_1()
-            .border_color(BORDER_HAIRLINE)
+            .border_color(border_hairline())
             .flex()
             .items_center()
             .justify_center()
@@ -541,7 +541,7 @@ pub fn render_remote_cover<V: 'static>(
             .child(themed_icon(
                 icon!(music),
                 (width_px * 0.3).clamp(14.0, 48.0),
-                TEXT_SECONDARY.into(),
+                text_secondary().into(),
             ))
             .into_any_element()
     }
@@ -562,9 +562,9 @@ pub fn render_remote_cover_with_sink<V: 'static>(
             .w(px(width_px))
             .h(px(height_px))
             .rounded(px(rounded_px))
-            .bg(theme::BG_CANVAS)
+            .bg(theme::bg_canvas())
             .border_1()
-            .border_color(BORDER_HAIRLINE)
+            .border_color(border_hairline())
             .flex()
             .items_center()
             .justify_center()
@@ -572,7 +572,7 @@ pub fn render_remote_cover_with_sink<V: 'static>(
             .child(themed_icon(
                 icon!(music),
                 (width_px * 0.3).clamp(14.0, 48.0),
-                TEXT_SECONDARY.into(),
+                text_secondary().into(),
             ))
             .into_any_element()
     };
@@ -609,11 +609,11 @@ pub fn render_remote_cover_fill<V: 'static>(
         div()
             .size_full()
             .rounded(px(rounded_px))
-            .bg(theme::BG_CANVAS)
+            .bg(theme::bg_canvas())
             .flex()
             .items_center()
             .justify_center()
-            .child(themed_icon(icon!(music), icon_size, TEXT_SECONDARY.into()))
+            .child(themed_icon(icon!(music), icon_size, text_secondary().into()))
             .into_any_element()
     };
 

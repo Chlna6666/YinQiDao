@@ -115,40 +115,9 @@ impl PluginPermissionState {
             }
         }
 
-        // For any installed plugin that does not have an existing permission record,
-        // automatically grant its declared manifest network domains so it is immediately usable.
-        let mut dirty = false;
-        for plugin in catalog.plugins() {
-            if seen_plugins.insert(plugin.manifest.id.clone()) {
-                let has_playback_events = plugin.manifest.providers.iter().any(|provider| {
-                    provider
-                        .capabilities
-                        .contains(&PluginCapability::PlaybackEvents)
-                });
-                let default_grant = PluginPermissionGrant {
-                    plugin_id: plugin.manifest.id.clone(),
-                    network_domains: plugin.manifest.network_domains.clone(),
-                    playback_events: has_playback_events,
-                };
-                match normalize_and_validate_grant(&plugin.manifest, default_grant) {
-                    Ok(grant) => {
-                        grants.push(grant);
-                        dirty = true;
-                    }
-                    Err(error) => {
-                        startup_errors.push(format!(
-                            "插件 {} 默认清单权限校验失败: {error:#}",
-                            plugin.manifest.id
-                        ));
-                    }
-                }
-            }
-        }
-
+        // Installation and discovery are not authorization. Only explicit user-approved
+        // grants are loaded; missing records deny both network and playback telemetry.
         grants.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
-        if dirty {
-            let _ = store.save(&grants);
-        }
 
         Self {
             store,
@@ -196,6 +165,20 @@ impl PluginPermissionState {
         Ok(())
     }
 
+    pub(super) fn is_for_profile(&self, base_dir: &Path) -> bool {
+        self.store.path() == base_dir.join(PLUGIN_PERMISSION_STORE_FILE)
+    }
+
+    // Persist an explicit clearing even if the in-memory state discarded an orphaned
+    // record at startup. Reinstalling a previously absent plugin must not revive it.
+    pub(super) fn clear_for_fresh_install(&mut self, plugin_id: &str) -> Result<()> {
+        let mut next = self.grants.clone();
+        next.retain(|grant| grant.plugin_id != plugin_id);
+        self.store.save(&next)?;
+        self.grants = next;
+        Ok(())
+    }
+
     pub fn revoke(&mut self, plugin_id: &str) -> Result<bool> {
         let mut next = self.grants.clone();
         let previous_len = next.len();
@@ -211,41 +194,20 @@ impl PluginPermissionState {
     /// Reconcile user grants after a committed live package-catalog change.
     ///
     /// Existing grants are narrowed against the updated manifest (e.g. removed domains or revoked
-    /// capabilities are dropped). Newly discovered plugins without an existing grant record receive
-    /// their manifest-declared network domains by default.
+    /// capabilities are dropped). Newly discovered plugins receive no implicit grants.
     pub fn reconcile_catalog(&mut self, catalog: &PluginCatalog) -> Result<usize> {
         let mut next = Vec::with_capacity(self.grants.len());
         let mut changed = 0usize;
-        let mut seen_plugins = HashSet::new();
         for grant in &self.grants {
             let Some(plugin) = catalog.plugin(&grant.plugin_id) else {
                 changed = changed.saturating_add(1);
                 continue;
             };
-            seen_plugins.insert(grant.plugin_id.clone());
             let reconciled = reconcile_grant(&plugin.manifest, grant);
             if reconciled != *grant {
                 changed = changed.saturating_add(1);
             }
             next.push(reconciled);
-        }
-        for plugin in catalog.plugins() {
-            if seen_plugins.insert(plugin.manifest.id.clone()) {
-                let has_playback_events = plugin.manifest.providers.iter().any(|provider| {
-                    provider
-                        .capabilities
-                        .contains(&PluginCapability::PlaybackEvents)
-                });
-                let default_grant = PluginPermissionGrant {
-                    plugin_id: plugin.manifest.id.clone(),
-                    network_domains: plugin.manifest.network_domains.clone(),
-                    playback_events: has_playback_events,
-                };
-                if let Ok(grant) = normalize_and_validate_grant(&plugin.manifest, default_grant) {
-                    next.push(grant);
-                    changed = changed.saturating_add(1);
-                }
-            }
         }
         next.sort_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
         if changed > 0 {
@@ -468,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn load_auto_grants_permissions_from_manifest_when_missing() {
+    fn discovery_remains_denied_until_an_explicit_grant() {
         let root = std::env::temp_dir().join(format!(
             "yinqidao-perm-test-{}",
             std::time::SystemTime::now()
@@ -500,28 +462,21 @@ auth_methods = ["qr_code"]
         let catalog = PluginCatalog::discover(root.join("plugins"));
         assert_eq!(catalog.plugins().len(), 1);
 
-        // Load permissions when store file does not exist yet
-        let state = PluginPermissionState::load(&root, &catalog);
-        let grant = state
-            .grant_for("plugin.test")
-            .expect("grant was auto-created");
-        assert_eq!(grant.plugin_id, "plugin.test");
-        assert_eq!(
-            grant.network_domains,
-            ["*.music.126.net", "api.example.com"]
-        );
-        assert!(grant.playback_events);
+        let mut state = PluginPermissionState::load(&root, &catalog);
+        assert!(state.grant_for("plugin.test").is_none());
+        assert_eq!(state.reconcile_catalog(&catalog).unwrap(), 0);
+        assert!(state.grant_for("plugin.test").is_none());
+        assert!(!state.store.path().exists());
 
-        // Verify it was saved to disk and can be reloaded
+        state.set_grant(&catalog, PluginPermissionGrant {
+            plugin_id: "plugin.test".into(),
+            network_domains: vec!["api.example.com".into()],
+            playback_events: false,
+        }).unwrap();
         let reloaded = PluginPermissionState::load(&root, &catalog);
-        let reloaded_grant = reloaded
-            .grant_for("plugin.test")
-            .expect("grant was persisted");
-        assert_eq!(
-            reloaded_grant.network_domains,
-            ["*.music.126.net", "api.example.com"]
-        );
-        assert!(reloaded_grant.playback_events);
+        let grant = reloaded.grant_for("plugin.test").expect("explicit grant persisted");
+        assert_eq!(grant.network_domains, ["api.example.com"]);
+        assert!(!grant.playback_events);
 
         let _ = std::fs::remove_dir_all(root);
     }

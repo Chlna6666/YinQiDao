@@ -13,7 +13,7 @@ use crate::plugin::component::{gc, registry as component_registry};
 
 use super::{
     catalog::{
-        PLUGIN_PACKAGE_FILE, PluginCatalog, PluginHostState, PluginPackageFile, valid_identifier,
+        PLUGIN_PACKAGE_FILE, PluginCatalog, PluginHostState, PluginPackageFile, load_plugin_package, valid_identifier,
     },
     permissions, runtime, secrets, sessions,
 };
@@ -109,7 +109,7 @@ impl PluginPackageManager {
         for plugin in catalog.plugins() {
             summaries.push(InstalledPluginSummary {
                 plugin_id: plugin.manifest.id.clone(),
-                name: plugin.manifest.name.clone(),
+                name: plugin.display_name(crate::i18n::locale_tag()).to_owned(),
                 version: plugin.manifest.version.clone(),
                 enabled: !disabled.contains(&plugin.manifest.id),
                 provider_count: plugin.manifest.providers.len(),
@@ -130,10 +130,30 @@ impl PluginPackageManager {
     /// plugin package, and only then atomically renamed into `<config>/plugins/<plugin-id>`. Symlinks
     /// and non-regular filesystem objects are rejected instead of followed.
     pub fn import_directory(&self, source: &Path) -> Result<PluginImportResult> {
+        self.import_directory_impl(source, None)?
+            .ok_or_else(|| anyhow!("explicit plugin import unexpectedly became a no-op"))
+    }
+
+    /// Install only the expected built-in id, without replacing or enabling an existing package
+    /// and without granting any permissions. An existing path is a no-op even if invalid.
+    pub(crate) fn import_builtin_new(&self, source: &Path, plugin_id: &str) -> Result<Option<PluginImportResult>> {
+        anyhow::ensure!(valid_identifier(plugin_id), "invalid built-in plugin id");
+        self.import_directory_impl(source, Some(plugin_id))
+    }
+
+    fn import_directory_impl(&self, source: &Path, builtin: Option<&str>) -> Result<Option<PluginImportResult>> {
         let _operation = self
             .operation_lock
             .lock()
             .map_err(|error| anyhow!("插件包管理锁已损坏: {error}"))?;
+
+        if let Some(id) = builtin {
+            match fs::symlink_metadata(self.plugin_root.join(id)) {
+                Ok(_) => return Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
 
         let source_meta = fs::symlink_metadata(source)
             .with_context(|| format!("读取插件导入目录失败: {}", source.display()))?;
@@ -173,7 +193,7 @@ impl PluginPackageManager {
         fs::create_dir_all(&staging_root)
             .with_context(|| format!("创建插件 staging 目录失败: {}", staging_root.display()))?;
 
-        let import_result = (|| -> Result<PluginImportResult> {
+        let import_result = (|| -> Result<Option<PluginImportResult>> {
             let mut budget = CopyBudget::default();
             copy_tree_bounded(&canonical_source, &staged_package, &mut budget)?;
 
@@ -195,7 +215,23 @@ impl PluginPackageManager {
             let plugin_id = staged_plugin.manifest.id.clone();
             let version = staged_plugin.manifest.version.clone();
             let destination = self.plugin_root.join(&plugin_id);
-            let updated_existing = destination.exists();
+            let updated_existing = if let Some(expected_id) = builtin {
+                anyhow::ensure!(plugin_id == expected_id, "bundled plugin identity mismatch");
+                match fs::symlink_metadata(&destination) {
+                    Ok(_) => return Ok(None),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                if let Some(permissions) = permissions::global() {
+                    let mut permissions = permissions.write().map_err(|_| anyhow!("插件权限状态锁已损坏"))?;
+                    if permissions.is_for_profile(&self.base_dir) {
+                        permissions.clear_for_fresh_install(&plugin_id)?;
+                    }
+                }
+                false
+            } else {
+                destination.exists()
+            };
             let trash_parent = self
                 .base_dir
                 .join(IMPORT_TRASH_DIR)
@@ -277,10 +313,11 @@ impl PluginPackageManager {
             }
             publish_runtime_catalog(&installed_catalog);
             reconcile_host_catalog(&self.base_dir, &installed_catalog);
-            // The user confirmed the import dialog — that is the explicit permission grant.
-            // Automatically register all manifest-declared network domains so the plugin can
-            // make its first Host HTTP call (e.g. QR-login) without a separate approval step.
-            grant_manifest_network_permissions(&self.base_dir, &installed_catalog, &plugin_id);
+            if builtin.is_none() {
+                // Ordinary manual import retains its explicit import-dialog consent. Built-in
+                // onboarding install never grants network access or playback telemetry.
+                grant_manifest_network_permissions(&self.base_dir, &installed_catalog, &plugin_id);
+            }
 
             if backup.exists() {
                 let _ = fs::remove_dir_all(&backup);
@@ -289,17 +326,63 @@ impl PluginPackageManager {
                 let _ = fs::remove_dir(&trash_parent);
             }
 
-            Ok(PluginImportResult {
+            Ok(Some(PluginImportResult {
                 plugin_id,
                 version,
                 updated_existing,
                 enabled,
                 provider_runtime_refresh_pending: true,
-            })
+            }))
         })();
 
         let _ = fs::remove_dir_all(&staging_root);
         import_result
+    }
+
+    pub(crate) fn inspect_builtin_install(&self, plugin_id: &str) -> Result<Option<(String, bool)>> {
+        anyhow::ensure!(valid_identifier(plugin_id), "invalid built-in plugin id");
+        let directory = self.plugin_root.join(plugin_id);
+        match fs::symlink_metadata(&directory) {
+            Ok(meta) => anyhow::ensure!(meta.is_dir() && !meta.file_type().is_symlink(),
+                "existing plugin path is not an ordinary directory: {plugin_id}"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let installed = load_plugin_package(&directory, &directory.join(PLUGIN_PACKAGE_FILE))?;
+        Ok(Some((installed.manifest.version, self.is_enabled(plugin_id))))
+    }
+
+    pub(crate) fn set_builtin_network_grant(
+        &self,
+        plugin_id: &str,
+        expected_manifest: &[u8],
+        expected_component: &[u8],
+        domains: &[String],
+    ) -> Result<()> {
+        let _operation = self.operation_lock.lock().map_err(|_| anyhow!("插件包管理锁已损坏"))?;
+        anyhow::ensure!(valid_identifier(plugin_id), "invalid built-in plugin id");
+        anyhow::ensure!(self.inspect_builtin_install(plugin_id)?.is_some(), "built-in is not installed");
+        let catalog = PluginCatalog::discover(self.plugin_root.clone());
+        let installed = catalog.plugin(plugin_id).ok_or_else(|| anyhow!("built-in package missing"))?;
+        let ordinary_exact = |path: &Path, expected: &[u8]| -> Result<bool> {
+            let metadata = fs::symlink_metadata(path)?;
+            Ok(metadata.is_file() && !metadata.file_type().is_symlink()
+                && metadata.len() == expected.len() as u64 && fs::read(path)? == expected)
+        };
+        anyhow::ensure!(
+            ordinary_exact(&installed.package_dir.join(PLUGIN_PACKAGE_FILE), expected_manifest)?
+                && ordinary_exact(&installed.package_dir.join("provider.wasm"), expected_component)?,
+            "installed package differs from the bundled package; no authorization changed"
+        );
+        let permissions = permissions::global().ok_or_else(|| anyhow!("插件权限状态尚未初始化"))?;
+        let mut state = permissions.write().map_err(|_| anyhow!("插件权限状态锁已损坏"))?;
+        anyhow::ensure!(state.is_for_profile(&self.base_dir), "permission store profile changed");
+        let playback_events = state.grant_for(plugin_id).is_some_and(|grant| grant.playback_events);
+        state.set_grant(&catalog, super::security::PluginPermissionGrant {
+            plugin_id: plugin_id.to_owned(),
+            network_domains: domains.to_vec(),
+            playback_events,
+        })
     }
 
     pub fn set_enabled(&self, plugin_id: &str, enabled: bool) -> Result<bool> {

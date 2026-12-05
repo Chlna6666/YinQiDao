@@ -39,7 +39,7 @@ fn snapshot_for_generation(generation: u64) -> (ServiceAccountsSnapshot, bool) {
     if state.loaded && state.generation != generation {
         state.loaded = false;
         state.services = Arc::new(Vec::new());
-        state.status = "插件已更新，正在刷新音乐服务账号状态…".into();
+        state.status = crate::i18n::text("ui-plugin-updated-refreshing-service-accounts-73de5e", "插件已更新，正在刷新音乐服务账号状态…").into();
         state.action_status.clear();
     }
     let should_refresh = !state.loaded && !state.loading;
@@ -61,7 +61,7 @@ fn begin_refresh(generation: u64) -> bool {
         return false;
     }
     state.loading = true;
-    state.status = "正在读取音乐服务、账号与权限状态…".into();
+    state.status = crate::i18n::text("ui-loading-services-accounts-and-permissions-65b667", "正在读取音乐服务、账号与权限状态…").into();
     if state.generation != generation {
         state.loaded = false;
         state.services = Arc::new(Vec::new());
@@ -148,7 +148,7 @@ fn begin_action(generation: u64, message: &str) -> bool {
         state.loaded = false;
         state.generation = current_generation;
         state.services = Arc::new(Vec::new());
-        state.action_status = "插件已更新，请刷新账号状态后重试".into();
+        state.action_status = crate::i18n::text("ui-plugin-updated-refresh-account-status-and-tr-f56d07", "插件已更新，请刷新账号状态后重试").into();
         return false;
     }
     if state.loading || state.action_in_flight {
@@ -187,13 +187,13 @@ fn logout_account_action(
     generation: u64,
     cx: &mut Context<MusicApp>,
 ) {
-    if !begin_action(generation, "正在退出账号并撤销 Host 凭据…") {
+    if !begin_action(generation, crate::i18n::text("ui-signing-out-and-clearing-local-credentials-688dd0", "正在退出账号并撤销 Host 凭据…")) {
         cx.notify();
         return;
     }
     cx.notify();
     let task = Tokio::spawn_result(cx, async move {
-        let frontend = frontend::global().ok_or_else(|| anyhow!("插件服务前端尚未初始化"))?;
+        let frontend = frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-service-plugin-frontend-is-not-initialized-fcd071", "插件服务前端尚未初始化")))?;
         let outcome = frontend
             .logout_account_by_id(&plugin_id, &provider_id, &account_id)
             .await?;
@@ -220,16 +220,16 @@ fn switch_default_account_action(
     generation: u64,
     cx: &mut Context<MusicApp>,
 ) {
-    if !begin_action(generation, "正在切换当前生效账号…") {
+    if !begin_action(generation, crate::i18n::text("ui-switching-active-account-86189f", "正在切换当前生效账号…")) {
         cx.notify();
         return;
     }
     cx.notify();
     let task = Tokio::spawn_result(cx, async move {
         tokio::task::spawn_blocking(move || {
-            let frontend = frontend::global().ok_or_else(|| anyhow!("插件服务前端尚未初始化"))?;
+            let frontend = frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-service-plugin-frontend-is-not-initialized-fcd071", "插件服务前端尚未初始化")))?;
             frontend.set_default_account(&plugin_id, &provider_id, &account_id)?;
-            Ok::<_, anyhow::Error>("已成功将该账号切换为当前生效账号".to_string())
+            Ok::<_, anyhow::Error>(crate::i18n::text("ui-this-account-is-now-active-a18bd0","已成功将该账号切换为当前生效账号").to_string())
         })
         .await
         .map_err(|_| anyhow!("切换账号任务异常退出"))?
@@ -255,16 +255,16 @@ fn remove_account_action(
     generation: u64,
     cx: &mut Context<MusicApp>,
 ) {
-    if !begin_action(generation, "正在移除账号并清理凭据…") {
+    if !begin_action(generation, crate::i18n::text("ui-removing-account-and-clearing-credentials-0aecea", "正在移除账号并清理凭据…")) {
         cx.notify();
         return;
     }
     cx.notify();
     let task = Tokio::spawn_result(cx, async move {
         tokio::task::spawn_blocking(move || {
-            let frontend = frontend::global().ok_or_else(|| anyhow!("插件服务前端尚未初始化"))?;
+            let frontend = frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-service-plugin-frontend-is-not-initialized-fcd071", "插件服务前端尚未初始化")))?;
             frontend.remove_account_by_id(&plugin_id, &provider_id, &account_id)?;
-            Ok::<_, anyhow::Error>("账号已彻底移除并清理凭据".to_string())
+            Ok::<_, anyhow::Error>(crate::i18n::text("ui-account-removed-and-credentials-cleared-d88d44", "账号已彻底移除并清理凭据").to_string())
         })
         .await
         .map_err(|_| anyhow!("移除账号任务异常退出"))?
@@ -289,13 +289,13 @@ fn logout_provider_action(
     generation: u64,
     cx: &mut Context<MusicApp>,
 ) {
-    if !begin_action(generation, "正在退出该 Provider 的全部账号并撤销凭据…") {
+    if !begin_action(generation, crate::i18n::text("ui-signing-out-of-all-accounts-for-this-provide-a207d8", "正在退出该 Provider 的全部账号并撤销凭据…")) {
         cx.notify();
         return;
     }
     cx.notify();
     let task = Tokio::spawn_result(cx, async move {
-        let frontend = frontend::global().ok_or_else(|| anyhow!("插件服务前端尚未初始化"))?;
+        let frontend = frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-service-plugin-frontend-is-not-initialized-fcd071", "插件服务前端尚未初始化")))?;
         let result = frontend
             .logout_provider_all(&plugin_id, &provider_id)
             .await?;
@@ -316,15 +316,15 @@ fn logout_provider_action(
 }
 
 fn logout_plugin_action(plugin_id: String, generation: u64, cx: &mut Context<MusicApp>) {
-    if !begin_action(generation, "正在退出该插件的全部账号并撤销凭据…") {
+    if !begin_action(generation, crate::i18n::text("ui-signing-out-of-all-accounts-for-this-plugin-04bf5f", "正在退出该插件的全部账号并撤销凭据…")) {
         cx.notify();
         return;
     }
     cx.notify();
     let task = Tokio::spawn_result(cx, async move {
-        let frontend = frontend::global().ok_or_else(|| anyhow!("插件服务前端尚未初始化"))?;
+        let frontend = frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-service-plugin-frontend-is-not-initialized-fcd071", "插件服务前端尚未初始化")))?;
         let result = frontend.logout_plugin_all(&plugin_id).await?;
-        Ok::<_, anyhow::Error>(summarize_bulk_logout("插件", &result))
+        Ok::<_, anyhow::Error>(summarize_bulk_logout(crate::i18n::text("ui-plugin-e806fb","插件"), &result))
     });
     cx.spawn(async move |this, cx| -> Result<()> {
         let result = task.await;
@@ -398,9 +398,9 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
             div()
                 .p_5()
                 .rounded_xl()
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .border_1()
-                .border_color(theme::BORDER_CARD)
+                .border_color(theme::border_card())
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -408,20 +408,20 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::TEXT_PRIMARY)
+                        .text_color(theme::text_primary())
                         .child(if current.loading {
-                            "正在读取音乐服务…"
+                            crate::i18n::text("ui-loading-music-services-53c907","正在读取音乐服务…")
                         } else if current.action_in_flight {
-                            "正在处理账号操作…"
+                            crate::i18n::text("ui-updating-account-ce37fc","正在处理账号操作…")
                         } else {
-                            "当前没有可显示的音乐服务插件"
+                            crate::i18n::text("ui-no-music-service-plugins-to-show-78244b","当前没有可显示的音乐服务插件")
                         }),
                 )
-                .child(div().text_xs().text_color(theme::TEXT_TERTIARY).child(
+                .child(div().text_xs().text_color(theme::text_tertiary()).child(
                     if interaction_busy {
                         "Host 正在后台执行账号/凭据操作，不会在 render 路径执行插件代码。"
                     } else {
-                        "安装带 Provider 的插件后，可在此查看账号会话、能力和 Host 权限授权状态。"
+                        crate::i18n::text("ui-install-a-provider-plugin-to-view-accounts-c-30dbd1", "安装带 Provider 的插件后，可在此查看账号会话、能力和 Host 权限授权状态。")
                     },
                 )),
         );
@@ -432,18 +432,18 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
     }
 
     let refresh_label = if current.action_in_flight {
-        "操作中…"
+        crate::i18n::text("ui-working-b78011","操作中…")
     } else if current.loading {
-        "刷新中…"
+        crate::i18n::text("ui-refreshing-7f3c83","刷新中…")
     } else {
-        "刷新状态"
+        crate::i18n::text("ui-refresh-status-802a40","刷新状态")
     };
 
     div()
         .id("service-accounts-scroll")
         .size_full()
         .overflow_y_scroll()
-        .bg(theme::BG_CANVAS)
+        .bg(theme::bg_canvas())
         .px_8()
         .py_6()
         .child(
@@ -468,14 +468,14 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
                                     div()
                                         .text_2xl()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(theme::TEXT_PRIMARY)
-                                        .child("音乐服务与账号"),
+                                        .text_color(theme::text_primary())
+                                        .child(crate::i18n::text("ui-music-services-and-accounts-036933", "音乐服务与账号")),
                                 )
                                 .child(
                                     div()
                                         .text_sm()
-                                        .text_color(theme::TEXT_SECONDARY)
-                                        .child("统一查看插件 Provider、账号会话、认证方式、能力与 Host 权限；Secret 不进入此页面。"),
+                                        .text_color(theme::text_secondary())
+                                        .child(crate::i18n::text("ui-view-providers-accounts-sign-in-methods-capa-dee8a8", "统一查看插件 Provider、账号会话、认证方式、能力与 Host 权限；Secret 不进入此页面。")),
                                 ),
                         )
                         .child(refresh_button(
@@ -490,7 +490,7 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
                         .text_color(if status_is_error(&current.status) {
                             theme::ACCENT_RED
                         } else {
-                            theme::TEXT_TERTIARY
+                            theme::text_tertiary()
                         })
                         .child(if current.status.is_empty() {
                             "账号状态来自 Host SessionCoordinator；PendingValidation 不会参与在线路由。".to_string()
@@ -502,14 +502,14 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
                     div()
                         .p_3()
                         .rounded_lg()
-                        .bg(theme::BG_CARD)
+                        .bg(theme::bg_card())
                         .border_1()
-                        .border_color(theme::BORDER_HAIRLINE)
+                        .border_color(theme::border_hairline())
                         .text_xs()
                         .text_color(if status_is_error(&current.action_status) {
                             theme::ACCENT_RED
                         } else {
-                            theme::TEXT_SECONDARY
+                            theme::text_secondary()
                         })
                         .child(current.action_status.clone())
                 })
@@ -518,11 +518,11 @@ pub(super) fn render(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
                     div()
                         .p_4()
                         .rounded_xl()
-                        .bg(theme::BG_CARD)
+                        .bg(theme::bg_card())
                         .border_1()
-                        .border_color(theme::BORDER_CARD)
+                        .border_color(theme::border_card())
                         .text_xs()
-                        .text_color(theme::TEXT_TERTIARY)
+                        .text_color(theme::text_tertiary())
                         .child("本页只展示 Host 已验证的非 Secret 元数据。退出操作先使本地 Session 失效，再 best-effort 注销远端，最后由 Host 精确撤销账号、Provider 或插件 Secret namespace。"),
                 ),
         )
@@ -540,16 +540,16 @@ fn service_card(
     let requested_domains = service.permissions.requested_network_domains.len();
     let granted_domains = service.permissions.granted_network_domains.len();
     let network_summary = if requested_domains == 0 {
-        "网络域：未请求".to_string()
+        crate::i18n::text("ui-network-domains-not-requested-51b7bb","网络域：未请求").to_string()
     } else {
         format!("网络域授权：{granted_domains}/{requested_domains}")
     };
     let playback_summary = if !service.permissions.playback_events_requested {
-        "播放事件：未请求"
+        crate::i18n::text("ui-playback-events-not-requested-8017b6","播放事件：未请求")
     } else if service.permissions.playback_events_granted {
-        "播放事件：已授权"
+        crate::i18n::text("ui-playback-events-granted-3bfd26","播放事件：已授权")
     } else {
-        "播放事件：未授权"
+        crate::i18n::text("ui-playback-events-not-granted-6124e3","播放事件：未授权")
     };
     let plugin_id = service.plugin_id.clone();
 
@@ -559,10 +559,10 @@ fn service_card(
             div()
                 .p_3()
                 .rounded_lg()
-                .bg(theme::BG_CANVAS)
+                .bg(theme::bg_canvas())
                 .text_xs()
-                .text_color(theme::TEXT_TERTIARY)
-                .child("此插件没有声明音乐 Provider。"),
+                .text_color(theme::text_tertiary())
+                .child(crate::i18n::text("ui-this-plugin-declares-no-music-provider-c69e26", "此插件没有声明音乐 Provider。")),
         );
     } else {
         for provider in service.providers {
@@ -580,9 +580,9 @@ fn service_card(
     div()
         .p_4()
         .rounded_xl()
-        .bg(theme::BG_CARD)
+        .bg(theme::bg_card())
         .border_1()
-        .border_color(theme::BORDER_CARD)
+        .border_color(theme::border_card())
         .flex()
         .flex_col()
         .gap_4()
@@ -607,15 +607,15 @@ fn service_card(
                                     div()
                                         .text_base()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme::TEXT_PRIMARY)
-                                        .child(service.name.clone()),
+                                        .text_color(theme::text_primary())
+                                        .child(crate::plugin::management::localized_plugin_name(&service.plugin_id, &service.name)),
                                 )
                                 .child(enabled_badge(enabled)),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_SECONDARY)
+                                .text_color(theme::text_secondary())
                                 .child(format!("{} · v{}", plugin_id, service.version)),
                         ),
                 )
@@ -628,11 +628,11 @@ fn service_card(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_TERTIARY)
+                                .text_color(theme::text_tertiary())
                                 .child(format!("{provider_count} 个 Provider")),
                         )
                         .child(action_button(
-                            "退出全部",
+                            crate::i18n::text("ui-sign-out-all-1accd1","退出全部"),
                             interaction_busy,
                             cx.listener(move |_, _, _, cx| {
                                 logout_plugin_action(plugin_id_for_logout.clone(), generation, cx)
@@ -644,7 +644,7 @@ fn service_card(
             div()
                 .p_3()
                 .rounded_lg()
-                .bg(theme::BG_CANVAS)
+                .bg(theme::bg_canvas())
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -652,13 +652,13 @@ fn service_card(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme::TEXT_SECONDARY)
-                        .child("Host 权限"),
+                        .text_color(theme::text_secondary())
+                        .child(crate::i18n::text("ui-host-permissions-722f51", "Host 权限")),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::TEXT_TERTIARY)
+                        .text_color(theme::text_tertiary())
                         .child(format!("{network_summary} · {playback_summary}")),
                 )
                 .child_if(
@@ -666,7 +666,7 @@ fn service_card(
                     || {
                         div()
                             .text_xs()
-                            .text_color(theme::TEXT_TERTIARY)
+                            .text_color(theme::text_tertiary())
                             .truncate()
                             .child(format!(
                                 "声明域名：{}",
@@ -679,7 +679,7 @@ fn service_card(
                     || {
                         div()
                             .text_xs()
-                            .text_color(theme::TEXT_TERTIARY)
+                            .text_color(theme::text_tertiary())
                             .truncate()
                             .child(format!(
                                 "已授权：{}",
@@ -709,7 +709,7 @@ fn provider_card(
             div()
                 .p_3()
                 .rounded_lg()
-                .bg(theme::BG_CARD)
+                .bg(theme::bg_card())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -717,11 +717,11 @@ fn provider_card(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(theme::TEXT_TERTIARY)
-                        .child("尚无已登记账号；可点击右侧添加账号或使用 Provider 级清理。"),
+                        .text_color(theme::text_tertiary())
+                        .child(crate::i18n::text("ui-no-accounts-added-add-an-account-or-clear-cr-760c71", "尚无已登记账号；可点击右侧添加账号或使用 Provider 级清理。")),
                 )
                 .child(action_button(
-                    "添加账号",
+                    crate::i18n::text("ui-add-account-91af6e","添加账号"),
                     interaction_busy,
                     cx.listener(move |app, _, _, cx| {
                         app.open_modal(crate::ui::components::GlobalModal::ServiceAuth, cx);
@@ -742,9 +742,9 @@ fn provider_card(
             let account_id_for_remove = account_id.clone();
             let is_logged_out = account.state == PluginAccountSessionStatus::LoggedOut;
             let action_label = if is_logged_out {
-                "移除账号"
+                crate::i18n::text("ui-remove-account-f83faa","移除账号")
             } else {
-                "退出"
+                crate::i18n::text("ui-sign-out-498e1d","退出")
             };
             let avatar_element = crate::ui::image_cache::render_remote_avatar(
                 account.avatar_url.as_deref(),
@@ -758,7 +758,7 @@ fn provider_card(
                     .px_3()
                     .py_2()
                     .rounded_lg()
-                    .bg(theme::BG_CARD)
+                    .bg(theme::bg_card())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -785,18 +785,18 @@ fn provider_card(
                                                 div()
                                                     .text_sm()
                                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(theme::TEXT_PRIMARY)
+                                                    .text_color(theme::text_primary())
                                                     .truncate()
                                                     .child(account.display_name),
                                             )
                                             .child_if(account.is_default, || {
-                                                active_badge("✓ 当前生效")
+                                                active_badge(crate::i18n::text("ui-active-59def2", "✓ 当前生效"))
                                             }),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(theme::TEXT_TERTIARY)
+                                            .text_color(theme::text_tertiary())
                                             .truncate()
                                             .child(format!(
                                                 "UID: {} · 优先级 {} · 能力：{}",
@@ -816,7 +816,7 @@ fn provider_card(
                             .child(session_badge(account.state))
                             .child_if(!account.is_default && !is_logged_out, || {
                                 action_button(
-                                    "设为当前",
+                                    crate::i18n::text("ui-make-active-21c867","设为当前"),
                                     interaction_busy,
                                     cx.listener(move |_, _, _, cx| {
                                         switch_default_account_action(
@@ -862,9 +862,9 @@ fn provider_card(
     div()
         .p_3()
         .rounded_lg()
-        .bg(theme::BG_CANVAS)
+        .bg(theme::bg_canvas())
         .border_1()
-        .border_color(theme::BORDER_HAIRLINE)
+        .border_color(theme::border_hairline())
         .flex()
         .flex_col()
         .gap_3()
@@ -884,13 +884,13 @@ fn provider_card(
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme::TEXT_PRIMARY)
-                                .child(provider.display_name),
+                                .text_color(theme::text_primary())
+                                .child(crate::plugin::management::localized_provider_name(plugin_id, &provider_id, &provider.display_name)),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_SECONDARY)
+                                .text_color(theme::text_secondary())
                                 .child(provider_id),
                         ),
                 )
@@ -903,18 +903,18 @@ fn provider_card(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme::TEXT_TERTIARY)
+                                .text_color(theme::text_tertiary())
                                 .child(format!("{account_count} 个账号")),
                         )
                         .child(action_button(
-                            "添加账号",
+                            crate::i18n::text("ui-add-account-91af6e","添加账号"),
                             interaction_busy,
                             cx.listener(move |app, _, _, cx| {
                                 app.open_modal(crate::ui::components::GlobalModal::ServiceAuth, cx);
                             }),
                         ))
                         .child(action_button(
-                            "退出全部",
+                            crate::i18n::text("ui-sign-out-all-1accd1","退出全部"),
                             interaction_busy,
                             cx.listener(move |_, _, _, cx| {
                                 logout_provider_action(
@@ -930,13 +930,13 @@ fn provider_card(
         .child(
             div()
                 .text_xs()
-                .text_color(theme::TEXT_TERTIARY)
+                .text_color(theme::text_tertiary())
                 .child(format!("能力：{capability_text}")),
         )
         .child(
             div()
                 .text_xs()
-                .text_color(theme::TEXT_TERTIARY)
+                .text_color(theme::text_tertiary())
                 .child(format!("认证方式：{auth_text}")),
         )
         .child(accounts)
@@ -957,27 +957,27 @@ fn enabled_badge(enabled: bool) -> gpui::AnyElement {
         .text_color(if enabled {
             theme::success_fg()
         } else {
-            theme::TEXT_TERTIARY.into()
+            theme::text_tertiary().into()
         })
-        .child(if enabled { "已启用" } else { "已禁用" })
+        .child(if enabled { crate::i18n::text("ui-enabled-dfb802", "已启用") } else { crate::i18n::text("ui-disabled-bc5a87", "已禁用") })
         .into_any_element()
 }
 
 fn session_badge(status: PluginAccountSessionStatus) -> gpui::AnyElement {
     let (label, background, text) = match status {
         PluginAccountSessionStatus::Authenticated => {
-            ("已认证", theme::success_tint(0.12), theme::success_fg())
+            (crate::i18n::text("ui-authenticated-9a6463","已认证"), theme::success_tint(0.12), theme::success_fg())
         }
         PluginAccountSessionStatus::PendingValidation => {
-            ("待验证", theme::warning_tint(0.14), theme::warning_fg())
+            (crate::i18n::text("ui-pending-validation-76a2e8","待验证"), theme::warning_tint(0.14), theme::warning_fg())
         }
         PluginAccountSessionStatus::Expired => {
-            ("已过期", theme::error_tint(0.12), theme::ACCENT_RED.into())
+            (crate::i18n::text("ui-expired-2fe0e3","已过期"), theme::error_tint(0.12), theme::ACCENT_RED.into())
         }
         PluginAccountSessionStatus::LoggedOut => (
-            "已退出",
+            crate::i18n::text("ui-signed-out-899df7","已退出"),
             theme::dark::scrim(0.05),
-            theme::TEXT_TERTIARY.into(),
+            theme::text_tertiary().into(),
         ),
     };
     div()
@@ -1028,7 +1028,7 @@ where
         .py(px(4.0))
         .rounded_lg()
         .border_1()
-        .border_color(theme::BORDER_HAIRLINE)
+        .border_color(theme::border_hairline())
         .bg(theme::accent_red_muted())
         .text_xs()
         .text_color(theme::ACCENT_RED)
@@ -1055,10 +1055,10 @@ where
         .py_2()
         .rounded_lg()
         .border_1()
-        .border_color(theme::BORDER_CARD)
-        .bg(theme::BG_CARD)
+        .border_color(theme::border_card())
+        .bg(theme::bg_card())
         .text_sm()
-        .text_color(theme::TEXT_PRIMARY)
+        .text_color(theme::text_primary())
         .child(label);
     if disabled {
         button.opacity(0.45).into_any_element()
@@ -1073,10 +1073,10 @@ where
 }
 
 fn status_is_error(status: &str) -> bool {
-    status.contains("失败")
-        || status.contains("异常")
-        || status.contains("未确认")
-        || status.contains("已丢弃")
+    status.contains(crate::i18n::text("ui-failed-28384d","失败"))
+        || status.contains(crate::i18n::text("ui-error-428fb8","异常"))
+        || status.contains(crate::i18n::text("ui-unconfirmed-c098e8","未确认"))
+        || status.contains(crate::i18n::text("ui-discarded-ba23ce","已丢弃"))
 }
 
 fn capability_list(capabilities: &[PluginCapability]) -> String {
@@ -1086,20 +1086,20 @@ fn capability_list(capabilities: &[PluginCapability]) -> String {
     capabilities
         .iter()
         .map(|capability| match capability {
-            PluginCapability::Authentication => "认证",
-            PluginCapability::Search => "搜索",
-            PluginCapability::Metadata => "元数据",
-            PluginCapability::Lyrics => "歌词",
-            PluginCapability::Artwork => "封面",
-            PluginCapability::Streaming => "串流",
-            PluginCapability::Playlists => "歌单",
-            PluginCapability::MediaCollections => "媒体收藏",
-            PluginCapability::CloudLibrary => "云曲库",
-            PluginCapability::Recommendations => "推荐",
-            PluginCapability::Recognition => "识别",
-            PluginCapability::UserProfile => "用户资料",
-            PluginCapability::LikeSync => "喜欢同步",
-            PluginCapability::PlaybackEvents => "播放事件",
+            PluginCapability::Authentication => crate::i18n::text("ui-authentication-d2d648","认证"),
+            PluginCapability::Search => crate::i18n::text("ui-search-44ce7a","搜索"),
+            PluginCapability::Metadata => crate::i18n::text("ui-metadata-aeae1c","元数据"),
+            PluginCapability::Lyrics => crate::i18n::text("ui-lyrics-9dbfa9","歌词"),
+            PluginCapability::Artwork => crate::i18n::text("ui-artwork-ccbb5e","封面"),
+            PluginCapability::Streaming => crate::i18n::text("ui-streaming-4300c9","串流"),
+            PluginCapability::Playlists => crate::i18n::text("ui-playlist-473e57","歌单"),
+            PluginCapability::MediaCollections => crate::i18n::text("ui-media-collections-71bb64","媒体收藏"),
+            PluginCapability::CloudLibrary => crate::i18n::text("ui-cloud-library-c1b200","云曲库"),
+            PluginCapability::Recommendations => crate::i18n::text("ui-recommendations-1452de","推荐"),
+            PluginCapability::Recognition => crate::i18n::text("ui-recognition-d11889","识别"),
+            PluginCapability::UserProfile => crate::i18n::text("ui-user-profile-d2ff54","用户资料"),
+            PluginCapability::LikeSync => crate::i18n::text("ui-sync-favorites-ec5267","喜欢同步"),
+            PluginCapability::PlaybackEvents => crate::i18n::text("ui-playback-events-9e00c0","播放事件"),
         })
         .collect::<Vec<_>>()
         .join(" · ")
@@ -1107,16 +1107,16 @@ fn capability_list(capabilities: &[PluginCapability]) -> String {
 
 fn auth_method_list(methods: &[AuthMethod]) -> String {
     if methods.is_empty() {
-        return "未声明".into();
+        return crate::i18n::text("ui-not-declared-524a0b", "未声明").into();
     }
     methods
         .iter()
         .map(|method| match method {
-            AuthMethod::QrCode => "二维码",
-            AuthMethod::BrowserOAuth => "浏览器 OAuth",
-            AuthMethod::DeviceCode => "设备码",
-            AuthMethod::CookieImport => "Cookie 导入",
-            AuthMethod::CustomForm => "Host 表单",
+            AuthMethod::QrCode => crate::i18n::text("ui-qr-code-9b1cd3","二维码"),
+            AuthMethod::BrowserOAuth => crate::i18n::text("ui-browser-oauth-bd4d4e","浏览器 OAuth"),
+            AuthMethod::DeviceCode => crate::i18n::text("ui-device-code-78ebef","设备码"),
+            AuthMethod::CookieImport => crate::i18n::text("ui-import-cookies-4e16b1","Cookie 导入"),
+            AuthMethod::CustomForm => crate::i18n::text("ui-host-form-5705f6","Host 表单"),
         })
         .collect::<Vec<_>>()
         .join(" · ")

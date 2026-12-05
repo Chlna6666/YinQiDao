@@ -134,3 +134,10 @@ mod tests {
         );
     }
 }
+
+pub(crate) fn scrollbar_geometry_with_thumb_limit(viewport: f32, max_offset: f32, offset: f32, inset: f32, min_thumb: f32, max_thumb: f32) -> Option<ScrollbarGeometry> {
+    let mut result = scrollbar_geometry(viewport, max_offset, offset, inset, min_thumb)?;
+    result.thumb_height = result.thumb_height.min(max_thumb.max(min_thumb));
+    result.thumb_top = (-offset / max_offset).clamp(0.0,1.0) * (result.track_height - result.thumb_height);
+    Some(result)
+}

@@ -324,6 +324,11 @@ interface host {
     cache-set: func(scope: secret-scope, key: string, value: list<u8>) -> result<bool, string>;
     cache-delete: func(scope: secret-scope, key: string) -> result<bool, string>;
 
+    /// Effective YinQiDao UI language as a BCP 47 tag, e.g. "zh-CN" or "en".
+    /// Read at use time: a warm instance sees host language changes on its next call.
+    /// This setting is not the track language, network region, or OS locale list.
+    interface-locale: func() -> string;
+
     now-ms: func() -> u64;
     log: func(level: log-level, message: string);
 }

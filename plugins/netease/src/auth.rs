@@ -314,6 +314,9 @@ mod tests {
 }
 
 fn begin_form() -> Result<types::AuthChallenge, String> {
+    let locale = host::interface_locale();
+    let english = locale.split('-').next() == Some("en");
+    let label = |zh: &str, en: &str| if english { en.to_owned() } else { zh.to_owned() };
     Ok(types::AuthChallenge {
         challenge_id: FORM_CHALLENGE_ID.into(),
         kind: types::AuthChallengeKind::Form,
@@ -323,19 +326,19 @@ fn begin_form() -> Result<types::AuthChallenge, String> {
         fields: vec![
             types::KeyValue {
                 key: "phone".into(),
-                value: "手机号 (若匿名登录可留空)".into(),
+                value: label("手机号 (若匿名登录可留空)", "Phone number (optional for guest login)"),
             },
             types::KeyValue {
                 key: "password".into(),
-                value: "密码 (留空则使用验证码)".into(),
+                value: label("密码 (留空则使用验证码)", "Password (leave blank to use SMS verification)"),
             },
             types::KeyValue {
                 key: "captcha".into(),
-                value: "短信验证码 (留空则使用密码)".into(),
+                value: label("短信验证码 (留空则使用密码)", "SMS code (leave blank to use password)"),
             },
             types::KeyValue {
                 key: "anonymous".into(),
-                value: "填 true 启用匿名游客登录".into(),
+                value: label("填 true 启用匿名游客登录", "Enter true to sign in as a guest"),
             },
         ],
         expires_at_ms: Some(host::now_ms().saturating_add(15 * 60 * 1_000)),

@@ -60,6 +60,10 @@ impl WasiView for PluginStoreData {
 impl wit_types::Host for PluginStoreData {}
 
 impl wit_host::Host for PluginStoreData {
+    async fn interface_locale(&mut self) -> wasmtime::Result<String> {
+        Ok(crate::i18n::locale_tag().to_owned())
+    }
+
     async fn http_request(
         &mut self,
         request: wit_host::HttpRequestData,

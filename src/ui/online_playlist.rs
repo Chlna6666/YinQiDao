@@ -14,7 +14,7 @@ use crate::{
         image_cache,
         shell::{MusicApp, app_listener},
         theme::{
-            self, ACCENT_RED, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TEXT_WHITE, format_time,
+            self, ACCENT_RED, text_primary, text_secondary, text_tertiary, TEXT_WHITE, format_time,
             press_transition, themed_icon,
         },
     },
@@ -63,7 +63,7 @@ pub(super) fn render<V: 'static>(
             .flex()
             .items_center()
             .justify_center()
-            .text_color(TEXT_SECONDARY)
+            .text_color(text_secondary())
             .child("暂无歌单数据")
             .into_any_element();
     };
@@ -171,7 +171,7 @@ pub(super) fn render<V: 'static>(
         .id("online-playlist-page")
         .size_full()
         .overflow_hidden()
-        .bg(theme::BG_CANVAS)
+        .bg(theme::bg_canvas())
         .flex()
         .flex_col()
         .child(
@@ -185,10 +185,10 @@ pub(super) fn render<V: 'static>(
                         .cursor_pointer()
                         .text_sm()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(TEXT_SECONDARY)
+                        .text_color(text_secondary())
                         .hover(|s| s.text_color(ACCENT_RED))
                         .transition(theme::hover_transition())
-                        .child(themed_icon(icon!(arrow_left), 16.0, TEXT_SECONDARY.into()))
+                        .child(themed_icon(icon!(arrow_left), 16.0, text_secondary().into()))
                         .child("返回发现")
                         .on_mouse_down(
                             gpui::MouseButton::Left,
@@ -279,7 +279,7 @@ fn render_playlist_header<V: 'static>(
                                     div()
                                         .text_xl()
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(TEXT_PRIMARY)
+                                        .text_color(text_primary())
                                         .truncate()
                                         .child(title.to_string()),
                                 ),
@@ -287,7 +287,7 @@ fn render_playlist_header<V: 'static>(
                         .children((!subtitle.is_empty()).then(|| {
                             div()
                                 .text_xs()
-                                .text_color(TEXT_SECONDARY)
+                                .text_color(text_secondary())
                                 .truncate()
                                 .child(subtitle.to_string())
                         }))
@@ -343,14 +343,14 @@ fn render_playlist_header<V: 'static>(
                                         .px_3p5()
                                         .py_1p5()
                                         .rounded_full()
-                                        .text_color(TEXT_SECONDARY)
+                                        .text_color(text_secondary())
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme::bg_hover()))
                                         .transition(press_transition())
                                         .child(themed_icon(
                                             icon!(download),
                                             13.0,
-                                            TEXT_SECONDARY.into(),
+                                            text_secondary().into(),
                                         ))
                                         .child(
                                             div()
@@ -370,7 +370,7 @@ fn render_playlist_header<V: 'static>(
                                     div()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(TEXT_TERTIARY)
+                                        .text_color(text_tertiary())
                                         .child(if loading {
                                             "正在加载歌曲列表…".to_string()
                                         } else {
@@ -399,7 +399,7 @@ fn render_online_table_header(
                 .px_4()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(TEXT_TERTIARY)
+                .text_color(text_tertiary())
                 .child(div().w(px(48.0)).child("#"))
                 .child(
                     sortable_header_cell(
@@ -467,7 +467,7 @@ fn render_playlist_empty_state(loading: bool) -> AnyElement {
         .items_center()
         .justify_center()
         .text_sm()
-        .text_color(TEXT_TERTIARY)
+        .text_color(text_tertiary())
         .child(if loading {
             "正在加载歌曲列表…"
         } else {
@@ -500,8 +500,8 @@ fn online_playlist_scrollbar(app: &MusicApp, view: &WeakEntity<MusicApp>) -> Any
         .w(px(ONLINE_PLAYLIST_SCROLL_THUMB_WIDTH))
         .h(px(geometry.thumb_height))
         .rounded_full()
-        .bg(theme::TEXT_TERTIARY)
-        .hover(|s| s.bg(theme::TEXT_SECONDARY));
+        .bg(theme::text_tertiary())
+        .hover(|s| s.bg(theme::text_secondary()));
 
     let dragging = app.online_playlist_scroll_grab.is_some();
     div()
@@ -741,7 +741,7 @@ fn render_online_song_row(
                         .text_color(if is_current {
                             ACCENT_RED
                         } else {
-                            TEXT_TERTIARY
+                            text_tertiary()
                         })
                         .child(num_str)
                         .into_any_element()
@@ -776,7 +776,7 @@ fn render_online_song_row(
                                         .text_color(if is_current {
                                             ACCENT_RED
                                         } else {
-                                            TEXT_PRIMARY
+                                            text_primary()
                                         })
                                         .truncate()
                                         .child(title),
@@ -797,7 +797,7 @@ fn render_online_song_row(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(TEXT_SECONDARY)
+                                .text_color(text_secondary())
                                 .truncate()
                                 .child(artists),
                         ),
@@ -810,7 +810,7 @@ fn render_online_song_row(
                 .min_w(px(110.0))
                 .max_w(px(260.0))
                 .text_xs()
-                .text_color(TEXT_SECONDARY)
+                .text_color(text_secondary())
                 .truncate()
                 .child(album),
         )
@@ -820,7 +820,7 @@ fn render_online_song_row(
                 .w(px(60.0))
                 .text_right()
                 .text_xs()
-                .text_color(TEXT_TERTIARY)
+                .text_color(text_tertiary())
                 .child(duration),
         )
         .child(
@@ -838,7 +838,7 @@ fn render_online_song_row(
                     lucide_gpui::filled_icon(icon!(heart), 15.0, ACCENT_RED.into())
                         .into_any_element()
                 } else {
-                    themed_icon(icon!(heart), 15.0, TEXT_TERTIARY.into()).into_any_element()
+                    themed_icon(icon!(heart), 15.0, text_tertiary().into()).into_any_element()
                 })
                 .when(can_like, |element| {
                     element

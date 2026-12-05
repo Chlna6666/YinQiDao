@@ -196,6 +196,10 @@ impl MusicApp {
                             window,
                             always_on_top,
                         );
+                        crate::window_platform::sync_desktop_lyrics_backdrop(
+                            window,
+                            config.desktop_native_blur && config.background_opacity > 0.001,
+                        );
                         window.show_window();
                         // First presentation must not depend on pointer input. This widget is
                         // NOACTIVATE, so explicitly dirty and request one presentation frame.
@@ -339,6 +343,13 @@ impl MusicApp {
         cx.notify();
     }
 
+    pub(crate) fn toggle_desktop_native_blur(&mut self, cx: &mut Context<Self>) {
+        self.config.desktop_lyrics.desktop_native_blur =
+            !self.config.desktop_lyrics.desktop_native_blur;
+        self.save_config();
+        cx.notify();
+    }
+
     pub(crate) fn adjust_desktop_lyrics_font(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.config.desktop_lyrics.font_size =
             (self.config.desktop_lyrics.font_size + delta).clamp(18.0, 64.0);
@@ -463,9 +474,9 @@ impl MusicApp {
         crate::hotkeys::set_enabled(self.config.lyrics_shortcuts.enabled);
         self.save_config();
         self.status = if self.config.lyrics_shortcuts.enabled {
-            "系统级全局快捷键已启用".into()
+            crate::i18n::text("ui-global-shortcuts-enabled-559006", "系统级全局快捷键已启用").into()
         } else {
-            "系统级全局快捷键已关闭".into()
+            crate::i18n::text("ui-global-shortcuts-disabled-5439b0", "系统级全局快捷键已关闭").into()
         };
         cx.notify();
     }

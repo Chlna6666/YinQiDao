@@ -116,7 +116,7 @@ pub fn service_summaries() -> Result<Vec<PluginServiceSummary>> {
                     });
                     PluginProviderSummary {
                         provider_id: provider.id.clone(),
-                        display_name: provider.display_name.clone(),
+                        display_name: plugin.provider_display_name(provider, crate::i18n::locale_tag()).to_owned(),
                         capabilities: provider.capabilities.clone(),
                         auth_methods: provider.auth_methods.clone(),
                         accounts: provider_accounts,
@@ -130,7 +130,7 @@ pub fn service_summaries() -> Result<Vec<PluginServiceSummary>> {
             });
             PluginServiceSummary {
                 plugin_id: plugin.manifest.id.clone(),
-                name: plugin.manifest.name.clone(),
+                name: plugin.display_name(crate::i18n::locale_tag()).to_owned(),
                 version: plugin.manifest.version.clone(),
                 enabled: true,
                 providers,
