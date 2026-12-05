@@ -12,6 +12,8 @@ on:
       - 'Cargo.lock'
       - 'src/**'
       - 'assets/**'
+      - 'build.rs'
+      - 'plugins/**'
       - 'vendor/**'
       - '.github/workflows/desktop-release.yml'
 
@@ -26,6 +28,7 @@ concurrency:
 
 jobs:
   desktop:
+    needs: plugins
     name: YinQiDao (${{ matrix.platform }})
     strategy:
       fail-fast: false
@@ -52,7 +55,17 @@ jobs:
             libxcb-composite0-dev libxcb-xkb-dev libxrandr-dev \
             libfontconfig1-dev libfreetype6-dev libdbus-1-dev \
             libvulkan-dev libgl1-mesa-dev libgtk-3-dev
+      - name: Download the matching built-in plugin artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: YinQiDao-plugin-*
+          path: builtin-plugin-artifacts
+          merge-multiple: true
+      - name: Verify and stage the embedded WASM components
+        run: python plugins/stage-release-bundles.py builtin-plugin-artifacts
       - name: Build release binary
+        env:
+          YINQIDAO_REQUIRE_BUNDLED_PLUGINS: '1'
         run: cargo build --locked --release
       - name: Test main application before packaging
         run: cargo test --locked -- --test-threads=1 --nocapture
