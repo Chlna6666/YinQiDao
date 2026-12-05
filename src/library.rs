@@ -19,6 +19,9 @@ use crate::{
 use rayon::prelude::*;
 
 mod metadata;
+mod selected_files;
+
+pub(crate) use selected_files::supported_extensions;
 
 use metadata::read_track;
 
@@ -132,13 +135,13 @@ impl Library {
 
         // 1. 从数据库读取该根目录已收录文件的索引字典 (path -> (file_size, modified_at))
         let existing_index: HashMap<String, (i64, i64)> = self.with_connection(|conn| {
-            let root_prefix = format!("{}/", normalize_path(&root));
+            let root_prefix = root_prefix(&root);
             let mut stmt = conn.prepare(
                 "SELECT path, COALESCE(file_size, 0), COALESCE(modified_at, 0)
-                 FROM tracks WHERE path = ?1 OR path LIKE ?2",
+                 FROM tracks WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
             )?;
             let rows = stmt.query_map(
-                params![normalize_path(&root), format!("{root_prefix}%")],
+                params![normalize_path(&root), root_prefix.0, root_prefix.1],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -252,9 +255,13 @@ impl Library {
             }
 
             let transaction = connection.transaction()?;
-            let root_prefix = format!("{}/", normalize_path(&root));
-            let mut statement = transaction.prepare("SELECT id, path FROM tracks WHERE path = ?1 OR path LIKE ?2")?;
-            let rows = statement.query_map(params![normalize_path(&root), format!("{root_prefix}%")], |row| {
+            let root_prefix = root_prefix(&root);
+            let mut statement = transaction.prepare(
+                "SELECT id, path FROM tracks t WHERE
+                    (t.path = ?1 OR (t.path >= ?2 AND t.path < ?3))
+                    AND NOT EXISTS (SELECT 1 FROM library_files f WHERE f.path = t.path)"
+            )?;
+            let rows = statement.query_map(params![normalize_path(&root), root_prefix.0, root_prefix.1], |row| {
                 Ok((row.get::<_, TrackId>(0)?, row.get::<_, String>(1)?))
             })?;
             let stale = rows
@@ -290,7 +297,14 @@ impl Library {
     }
 
     pub fn scan_all(&self, roots: &[PathBuf]) -> Result<Vec<ScanReport>> {
-        roots.iter().map(|root| self.scan_root(root)).collect()
+        let mut reports: Vec<_> = roots
+            .iter()
+            .map(|root| self.scan_root(root))
+            .collect::<Result<_>>()?;
+        if let Some(report) = self.scan_selected_files()? {
+            reports.push(report);
+        }
+        Ok(reports)
     }
 
     pub fn tracks(&self, search: Option<&str>) -> Result<Vec<Track>> {
@@ -512,6 +526,9 @@ fn initialize_schema(connection: &mut Connection) -> Result<()> {
             path TEXT PRIMARY KEY NOT NULL,
             scanned_at INTEGER
          );
+         CREATE TABLE IF NOT EXISTS library_files (
+            path TEXT PRIMARY KEY NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS tracks (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             path TEXT NOT NULL UNIQUE,
@@ -655,7 +672,18 @@ fn track_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Track> {
 }
 
 fn normalize_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    #[cfg(windows)]
+    return path.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    path.to_string_lossy().into_owned()
+}
+
+/// Exact lexicographic subtree range. Slash is immediately below '0' in
+/// SQLite's BINARY collation and keeps wildcard names and sibling roots out.
+fn root_prefix(root: &Path) -> (String, String) {
+    let normalized = normalize_path(root);
+    let stem = normalized.trim_end_matches('/');
+    (format!("{stem}/"), format!("{stem}0"))
 }
 
 fn now_unix() -> i64 {
