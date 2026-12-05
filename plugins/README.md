@@ -16,6 +16,12 @@ YinQiDao 音乐服务插件使用 WebAssembly Component Model。当前仓库处�
 
 `<plugin-id>` 必须与 `plugin.toml` 中的 `id` 完全一致。Host 启动时只解析清单并校验 component 路径，不会为了扫描插件而立即实例化 WASM。
 
+## 桌面版内置插件
+
+发行工作流先构建本次提交的两个 WASI 插件，校验 ZIP 的 SHA-256 与清单后，再把组件编译进 Windows/Linux 的程序。Windows 便携版单独运行 EXE 不需要额外下载。开发者如需内置包，先按各插件目录的 Cargo 配置生成对应的 WASI 组件，再复制成各目录下的 `provider.wasm`，最后重新构建桌面程序；无包的普通源码构建仍可手动导入。设置环境变量 `YINQIDAO_REQUIRE_BUNDLED_PLUGINS=1` 可要求缺少组件时构建失败。
+
+引导中的安装是可选的，只安装尚不存在的包，不覆盖现有版本或变更启用状态，不自动授权网络及播放行为，也不启动登录。已批准的权限保持不变；没有批准记录的新包默认无网络权限。内置插件的网络域名可经独立确认授权，登录仍需用户操作。
+
 ## plugin.toml v1
 
 ```toml
@@ -55,6 +61,26 @@ auth_methods = ["qr_code", "cookie_import"]
 ```
 
 `plugin.toml` 使用 Host 的 `snake_case` 枚举名称；WIT world 使用 Component Model 的 kebab-case 名称。
+
+## 应用语言 / 插件 i18n
+
+- Guest 可调用 WIT `host.interface-locale()` 获取当前有效界面语言的 BCP 47 标签（例如 `zh-CN` 或 `en`）。请在构造登录表单、提示、可见错误等界面文本时读取，不要缓存至组件全生命周期；切换语言后，当前实例下次调用立即得到新语言。不要用它猜测音源语言、请求区域或用户位置。
+- 新 Host 可加载未导入该函数的旧 WASM；导入该函数的新 WASM 需要带有此接口的新 Host。已有 ABI 的其他函数、Provider ID、表单字段 key 和音质 profile ID 不变。
+- 安装包可在 `plugin.toml` 中为每个语言声明可选的名称、介绍、Provider 显示名及音质文案。Host 按精确标签、父语言、原始清单文本逐字段回退。未提供翻译的任一文案正常可用，无需重建 WASM。用户数据和平台返回的曲目、账号及歌单名称不翻译。
+
+```toml
+[localizations.en]
+name = "Example Music"
+description = "Example music service"
+
+[localizations.en.providers.example]
+display_name = "Example Music"
+
+[localizations.en.providers.example.quality_labels]
+lossless = "Lossless"
+```
+
+其中 `example` / `lossless` 引用同一清单内已声明的 Provider ID 和音质档位 ID。
 
 ## Provider 显式路由
 
