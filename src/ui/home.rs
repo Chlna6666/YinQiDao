@@ -1,10 +1,9 @@
 use std::collections::HashSet;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnimationProperty, Context, ElementId, IntoElement, ObjectFit,
-    SharedString, TransformOrigin, WeakEntity, deferred, div, img, linear_color_stop,
+    Context, ElementId, IntoElement, ObjectFit, SharedString, WeakEntity, div, img, linear_color_stop,
     linear_gradient, point, prelude::*, px, rgb,
 };
 use lucide_gpui::icon;
@@ -61,12 +60,71 @@ impl HomeLibrarySummary {
 }
 
 pub(super) const FEATURE_CARD_COUNT: usize = 6;
+const CAROUSEL_GAP: f32 = 16.0;
+const CAROUSEL_GUTTER: f32 = 36.0;
+const CAROUSEL_MOTION: Duration = Duration::from_millis(260);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CarouselMotion {
+    from: f32,
+    to: f32,
+    started: Option<Instant>,
+}
+
+impl CarouselMotion {
+    fn sample(self, now: Instant) -> f32 {
+        let Some(started) = self.started else { return self.to; };
+        let p = (now.saturating_duration_since(started).as_secs_f32()
+            / CAROUSEL_MOTION.as_secs_f32()).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * theme::ease_out_cubic(p)
+    }
+
+    fn retarget(&mut self, to: usize, now: Instant, reduce_motion: bool) {
+        let current = self.sample(now);
+        self.to = to as f32;
+        self.from = current;
+        self.started = (!reduce_motion && (current - self.to).abs() > 0.001).then_some(now);
+    }
+
+    pub(super) fn animates(self, now: Instant) -> bool {
+        self.started.is_some_and(|start| now.saturating_duration_since(start) <= CAROUSEL_MOTION)
+    }
+}
+
+struct CarouselGeometry {
+    card: f32,
+    step: f32,
+    viewport: f32,
+    last: usize,
+}
+
+impl CarouselGeometry {
+    fn new(width: f32, card: f32, count: usize) -> Self {
+        let viewport = (width - 2.0 * CAROUSEL_GUTTER).max(0.0);
+        let fit = ((viewport + CAROUSEL_GAP) / (card + CAROUSEL_GAP)).floor() as usize;
+        // Show whole cards only, rather than inviting interaction with a sliver.
+        let visible = fit.max(1).min(count.max(1));
+        let card = card.min(viewport.max(1.0));
+        let step = card + CAROUSEL_GAP;
+        let viewport = (step * visible as f32 - CAROUSEL_GAP).min(viewport);
+        Self { card, step, viewport, last: count.saturating_sub(visible) }
+    }
+
+    fn track(&self, id: &'static str, height: f32, cards: gpui::Stateful<gpui::Div>,
+             motion: CarouselMotion, now: Instant) -> impl IntoElement {
+        div().id(id).relative().flex_none().w(px(self.viewport)).h(px(height))
+            .overflow_hidden()
+            .child(cards.absolute().top_0().left(px(-motion.sample(now).clamp(0.0, self.last as f32) * self.step)))
+    }
+}
 
 pub(super) fn render<V: 'static>(
     app: &MusicApp,
     view: &WeakEntity<MusicApp>,
     cx: &gpui::Context<V>,
     catalog: &HomeLibrarySummary,
+    page_width: f32,
+    now: Instant,
 ) -> gpui::AnyElement {
     let has_online_plugin = app.has_online_plugins;
     let is_authenticated = app.online_authenticated;
@@ -88,8 +146,8 @@ pub(super) fn render<V: 'static>(
     if has_online_plugin && is_authenticated {
         // 在线服务已登录：优先显示在线音乐推荐
         home = home
-            .child(discover_feature_cards(app, view, cx))
-            .children(recommended_playlists_section(app, view, cx))
+            .child(discover_feature_cards(app, view, cx, (page_width - 64.0).max(0.0), now))
+            .children(recommended_playlists_section(app, view, cx, (page_width - 64.0).max(0.0), now))
             .children(daily_recommended_tracks_section(app, view, cx));
 
         if !app.tracks.is_empty() {
@@ -609,6 +667,8 @@ fn discover_feature_cards<V: 'static>(
     app: &MusicApp,
     view: &WeakEntity<MusicApp>,
     cx: &gpui::Context<V>,
+    width: f32,
+    now: Instant,
 ) -> impl IntoElement {
     let route = app
         .online_route
@@ -726,6 +786,7 @@ fn discover_feature_cards<V: 'static>(
     // One horizontal track, moved by the renderer-owned compositor. The
     // viewport clips off-screen cards without nesting a wheel scroller inside
     // the vertically scrolling home page.
+    let geometry = CarouselGeometry::new(width, 168.0, FEATURE_CARD_COUNT);
     let cards = div()
         .id("discover-feature-cards")
         .flex()
@@ -734,7 +795,8 @@ fn discover_feature_cards<V: 'static>(
         .child(feature_card(
             app,
             0,
-            false,
+            geometry.card,
+            now,
             "每日推荐",
             card1_subtitle,
             icon!(calendar_heart),
@@ -767,7 +829,8 @@ fn discover_feature_cards<V: 'static>(
         .child(feature_card(
             app,
             1,
-            false,
+            geometry.card,
+            now,
             "心动模式",
             "你的红心歌曲和更多相似推荐".to_string(),
             icon!(heart),
@@ -799,7 +862,8 @@ fn discover_feature_cards<V: 'static>(
         .child(feature_card(
             app,
             2,
-            false,
+            geometry.card,
+            now,
             "私人雷达",
             card3_subtitle,
             icon!(radio),
@@ -839,7 +903,8 @@ fn discover_feature_cards<V: 'static>(
         .child(feature_card(
             app,
             3,
-            true,
+            geometry.card,
+            now,
             "私人漫游",
             "开启无限漫游随心听".to_string(),
             icon!(compass),
@@ -871,7 +936,8 @@ fn discover_feature_cards<V: 'static>(
         .child(feature_card(
             app,
             4,
-            true,
+            geometry.card,
+            now,
             "新歌速递",
             card5_subtitle,
             icon!(sparkles),
@@ -903,7 +969,8 @@ fn discover_feature_cards<V: 'static>(
         .child(feature_card(
             app,
             5,
-            true,
+            geometry.card,
+            now,
             "精选歌单",
             card6_subtitle,
             icon!(list_music),
@@ -941,125 +1008,81 @@ fn discover_feature_cards<V: 'static>(
             },
         ));
 
-    const CARD_STEP: f32 = 184.0;
-    const VISIBLE_CARDS: usize = 4;
-    let max_index = FEATURE_CARD_COUNT.saturating_sub(VISIBLE_CARDS);
+    let max_index = geometry.last;
     let current = app.home_carousel_index.min(max_index);
-    let previous = app.home_carousel_previous_index.min(max_index);
-    let animation = Animation::new(Duration::from_millis(320)).with_property(
-        AnimationProperty::translation_opacity(
-            point(px(-(previous as f32) * CARD_STEP), px(0.0)),
-            point(px(-(current as f32) * CARD_STEP), px(0.0)),
-            1.0,
-            1.0,
-        ),
-    );
-    let track = cards.with_animation(
-        ElementId::named_usize("home-feature-track", current),
-        animation,
-        |element, _| element,
-    );
-
-    let left_arrow = (app.home_carousel_hovered && current > 0).then(|| {
-        carousel_arrow(
-            "home-feature-prev",
-            icon!(chevron_left),
-            false,
-            max_index,
-            view,
-        )
-    });
-    let right_arrow = (app.home_carousel_hovered && current < max_index).then(|| {
-        carousel_arrow(
-            "home-feature-next",
-            icon!(chevron_right),
-            true,
-            max_index,
-            view,
-        )
-    });
-
     div()
         .id("discover-feature-carousel")
-        .relative()
         .w_full()
-        .h(px(200.0))
         .flex_none()
-        .overflow_hidden()
-        .on_hover(app_listener(view, |this, hovered: &bool, _, cx| {
-            if this.home_carousel_hovered != *hovered {
-                this.home_carousel_hovered = *hovered;
-                if !*hovered {
-                    this.home_feature_hovered = None;
-                }
-                cx.notify();
-            }
-        }))
-        .child(track)
-        .children(left_arrow)
-        .children(right_arrow)
+        .flex()
+        .items_center()
+        .child(carousel_slot(current > 0, "home-feature-prev", false, max_index, false, view))
+        .child(geometry.track("home-feature-viewport", 200.0, cards, app.home_carousel_motion, now))
+        .child(carousel_slot(current < max_index, "home-feature-next", true, max_index, false, view))
 }
 
-fn carousel_arrow(
+fn carousel_slot(
+    enabled: bool,
     id: &'static str,
-    icon_path: &'static str,
     forward: bool,
     max_index: usize,
+    playlists: bool,
     view: &WeakEntity<MusicApp>,
-) -> gpui::AnyElement {
-    let view = view.clone();
+) -> impl IntoElement {
+    let parent = view.clone();
     div()
-        .id(id)
-        .absolute()
-        .top(px(84.0))
-        .when(forward, |element| element.right(px(8.0)))
-        .when(!forward, |element| element.left(px(8.0)))
-        .size(px(32.0))
-        .rounded_full()
-        .bg(dark::scrim(0.62))
-        .border_1()
-        .border_color(dark::white(0.16))
+        .w(px(CAROUSEL_GUTTER))
+        .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
-        .occlude()
-        .hover(|style| style.bg(dark::scrim(0.82)))
-        .transition(press_transition())
-        .child(themed_icon(icon_path, 18.0, TEXT_WHITE.into()))
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            app_listener(&view, move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.home_carousel_previous_index = this.home_carousel_index.min(max_index);
-                this.home_carousel_index = if forward {
-                    (this.home_carousel_index + 1).min(max_index)
-                } else {
-                    this.home_carousel_index.saturating_sub(1)
-                };
-                cx.notify();
-            }),
+        .child(
+            div()
+                .id(id)
+                .size(px(28.0))
+                .rounded_full()
+                .border_1()
+                .border_color(border_card())
+                .bg(theme::bg_card())
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(if enabled { 1.0 } else { 0.30 })
+                .child(themed_icon(
+                    if forward { icon!(chevron_right) } else { icon!(chevron_left) },
+                    16.0, text_primary().into(),
+                ))
+                .when(enabled, |button| {
+                    button.focusable().tab_stop(true).cursor_pointer()
+                        .hover(|style| style.bg(theme::bg_hover()))
+                        .on_click(app_listener(&parent, move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            let now = Instant::now();
+                            let reduce_motion = theme::prefers_reduced_motion();
+                            let (index, motion) = if playlists {
+                                (&mut this.home_playlist_index, &mut this.home_playlist_motion)
+                            } else {
+                                (&mut this.home_carousel_index, &mut this.home_carousel_motion)
+                            };
+                            let current = (*index).min(max_index);
+                            *index = if forward {
+                                (current + 1).min(max_index)
+                            } else {
+                                current.saturating_sub(1)
+                            };
+                            motion.retarget(*index, now, reduce_motion);
+                            this.set_home_feature_hover(None);
+                            cx.notify();
+                        }))
+                }),
         )
-        .with_animation(
-            ElementId::from(id),
-            Animation::new(Duration::from_millis(150)).with_property(
-                AnimationProperty::scale_opacity(
-                    0.82,
-                    1.0,
-                    0.0,
-                    1.0,
-                    TransformOrigin::new(0.5, 0.5),
-                ),
-            ),
-            |element, _| element,
-        )
-        .into_any_element()
 }
 
 fn feature_card<V, F, R>(
     app: &MusicApp,
     index: usize,
-    expand_left: bool,
+    card_width: f32,
+    now: Instant,
     title: &'static str,
     subtitle: String,
     badge_icon: &'static str,
@@ -1089,6 +1112,10 @@ where
             .into_any_element()
     };
     let hovered = app.home_feature_hovered == Some(index);
+    let face = app.home_feature_motion[index].sample(now).clamp(0.0, 1.0);
+    // Only one text face is visible at a time; the photo never moves.
+    let base_alpha = (1.0 - 2.0 * face).clamp(0.0, 1.0);
+    let preview_alpha = (2.0 * face - 1.0).clamp(0.0, 1.0);
     let route = app
         .online_route
         .clone()
@@ -1125,8 +1152,10 @@ where
         .id(ElementId::named_usize("home-feature-card", index))
         .relative()
         .flex_none()
-        .w(px(168.0))
+        .w(px(card_width))
         .h(px(200.0))
+        .rounded(px(theme::RADIUS_XL))
+        .overflow_hidden()
         .cursor_pointer()
         .transition(press_transition())
         .on_hover(app_listener(view, move |this, hovered: &bool, _, cx| {
@@ -1137,8 +1166,7 @@ where
             } else {
                 return;
             };
-            if this.home_feature_hovered != next {
-                this.home_feature_hovered = next;
+            if this.set_home_feature_hover(next) {
                 if next == Some(index)
                     && let Some(collection) = preview_collection.clone()
                 {
@@ -1175,6 +1203,7 @@ where
                         .absolute()
                         .top_3()
                         .left_3()
+                        .opacity(base_alpha)
                         .flex()
                         .items_center()
                         .gap_1p5()
@@ -1197,6 +1226,7 @@ where
                         .bottom_0()
                         .left_0()
                         .right_0()
+                        .opacity(base_alpha)
                         .p_2p5()
                         .bg(dark::scrim(0.65))
                         .child(
@@ -1210,32 +1240,16 @@ where
                 ),
         );
 
-    if hovered {
-        let mut overlay = div()
+    if hovered || preview_alpha > 0.0 {
+        let overlay = div()
             .absolute()
-            .top(px(0.0))
-            .w(px(300.0))
-            .h(px(200.0))
+            .inset_0()
             .rounded(px(theme::RADIUS_XL))
             .overflow_hidden()
             .border_1()
             .border_color(ACCENT_RED)
-            .bg(theme::bg_card())
-            .shadow_lg();
-        overlay = if expand_left {
-            overlay.right(px(0.0))
-        } else {
-            overlay.left(px(0.0))
-        };
-        if let Some(url) = cover_url {
-            overlay = overlay.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .opacity(0.34)
-                    .child(image_cache::render_remote_cover_fill(Some(url), 0.0, cx)),
-            );
-        }
+            .bg(dark::scrim(0.64))
+            .opacity(preview_alpha);
         let mut content = div()
             .relative()
             .size_full()
@@ -1301,21 +1315,7 @@ where
                     ),
             );
         }
-        let overlay = overlay.child(content);
-        let overlay = overlay.with_animation(
-            ElementId::named_usize("home-feature-expand", index),
-            Animation::new(Duration::from_millis(180)).with_property(
-                AnimationProperty::scale_opacity(
-                    0.96,
-                    1.0,
-                    0.0,
-                    1.0,
-                    TransformOrigin::new(0.5, 0.5),
-                ),
-            ),
-            |element, _| element,
-        );
-        card = card.child(deferred(overlay).with_priority(10));
+        card = card.child(overlay.child(content));
     }
 
     card
@@ -1325,6 +1325,8 @@ fn recommended_playlists_section<V: 'static>(
     app: &MusicApp,
     view: &WeakEntity<MusicApp>,
     cx: &gpui::Context<V>,
+    width: f32,
+    now: Instant,
 ) -> Option<gpui::AnyElement> {
     let provider_labels = crate::plugin::management::provider_display_labels();
     if app.online_playlists.is_empty() && !app.online_recommendations_loading {
@@ -1539,7 +1541,7 @@ fn recommended_playlists_section<V: 'static>(
                             ),
                     ),
             )
-            .child(playlist_carousel(app, view, grid))
+            .child(playlist_carousel(app, view, grid, width, now))
             .into_any_element(),
     )
 }
@@ -1548,108 +1550,26 @@ fn playlist_carousel(
     app: &MusicApp,
     view: &WeakEntity<MusicApp>,
     cards: gpui::Div,
-) -> gpui::AnyElement {
-    const CARD_STEP: f32 = 166.0;
-    const VISIBLE_CARDS: usize = 4;
+    width: f32,
+    now: Instant,
+) -> impl IntoElement {
     let count = if app.online_playlists.is_empty() && app.online_recommendations_loading {
         8
     } else {
         app.online_playlists.len().min(8)
     };
-    let max_index = count.saturating_sub(VISIBLE_CARDS);
-    let current = app.home_playlist_index.min(max_index);
-    let previous = app.home_playlist_previous_index.min(max_index);
-    let animation = Animation::new(Duration::from_millis(320)).with_property(
-        AnimationProperty::translation_opacity(
-            point(px(-(previous as f32) * CARD_STEP), px(0.0)),
-            point(px(-(current as f32) * CARD_STEP), px(0.0)),
-            1.0,
-            1.0,
-        ),
-    );
-    let track = cards.with_animation(
-        ElementId::named_usize("home-playlist-carousel-track", current),
-        animation,
-        |element, _| element,
-    );
-    let left_arrow = (app.home_playlist_hovered && current > 0).then(|| {
-        playlist_carousel_arrow(
-            "home-playlist-prev",
-            icon!(chevron_left),
-            false,
-            max_index,
-            view,
-        )
-    });
-    let right_arrow = (app.home_playlist_hovered && current < max_index).then(|| {
-        playlist_carousel_arrow(
-            "home-playlist-next",
-            icon!(chevron_right),
-            true,
-            max_index,
-            view,
-        )
-    });
+    let cards = cards.id("home-playlist-cards");
+    let geometry = CarouselGeometry::new(width, 150.0, count);
+    let current = app.home_playlist_index.min(geometry.last);
     div()
         .id("home-playlist-carousel")
-        .relative()
         .w_full()
-        .h(px(232.0))
         .flex_none()
-        .overflow_hidden()
-        .on_hover(app_listener(view, |this, hovered: &bool, _, cx| {
-            if this.home_playlist_hovered != *hovered {
-                this.home_playlist_hovered = *hovered;
-                cx.notify();
-            }
-        }))
-        .child(track)
-        .children(left_arrow)
-        .children(right_arrow)
-        .into_any_element()
-}
-
-fn playlist_carousel_arrow(
-    id: &'static str,
-    icon_path: &'static str,
-    forward: bool,
-    max_index: usize,
-    view: &WeakEntity<MusicApp>,
-) -> gpui::AnyElement {
-    let view = view.clone();
-    div()
-        .id(id)
-        .absolute()
-        .top(px(72.0))
-        .when(forward, |element| element.right(px(8.0)))
-        .when(!forward, |element| element.left(px(8.0)))
-        .size(px(30.0))
-        .rounded_full()
-        .bg(dark::scrim(0.55))
-        .border_1()
-        .border_color(dark::white(0.14))
         .flex()
         .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .occlude()
-        .hover(|style| style.bg(dark::scrim(0.78)))
-        .transition(press_transition())
-        .child(themed_icon(icon_path, 16.0, TEXT_WHITE.into()))
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            app_listener(&view, move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.home_playlist_previous_index = this.home_playlist_index.min(max_index);
-                this.home_playlist_index = if forward {
-                    (this.home_playlist_index + 1).min(max_index)
-                } else {
-                    this.home_playlist_index.saturating_sub(1)
-                };
-                cx.notify();
-            }),
-        )
-        .into_any_element()
+        .child(carousel_slot(current > 0, "home-playlist-prev", false, geometry.last, true, view))
+        .child(geometry.track("home-playlist-viewport", 232.0, cards, app.home_playlist_motion, now))
+        .child(carousel_slot(current < geometry.last, "home-playlist-next", true, geometry.last, true, view))
 }
 
 fn daily_recommended_tracks_section<V: 'static>(
@@ -2433,5 +2353,37 @@ mod catalog_cache_tests {
             stats.featured_indices[0..4],
             [Some(0), Some(2), Some(3), None]
         );
+    }
+}
+
+#[cfg(test)]
+mod carousel_tests {
+    use super::*;
+
+    #[test]
+    fn viewport_keeps_room_for_both_arrows_and_only_full_cards() {
+        let wide = CarouselGeometry::new(820.0, 168.0, 6);
+        assert_eq!((wide.last, wide.viewport), (2, 720.0));
+        assert!(wide.viewport + 2.0 * CAROUSEL_GUTTER <= 820.0);
+        let narrow = CarouselGeometry::new(520.0, 168.0, 6);
+        assert_eq!((narrow.last, narrow.viewport), (4, 352.0));
+        let small = CarouselGeometry::new(124.0, 168.0, 2);
+        assert_eq!((small.card, small.last, small.viewport), (52.0, 1, 52.0));
+    }
+
+    #[test]
+    fn retargeting_keeps_carousel_position_continuous() {
+        let start = Instant::now();
+        let mut track = CarouselMotion::default();
+        track.retarget(1, start, false);
+        let interruption = start + Duration::from_millis(95);
+        let previous = track.sample(interruption);
+        assert!(previous > 0.0 && previous < 1.0);
+        track.retarget(0, interruption, false);
+        assert_eq!(track.sample(interruption), previous);
+        assert_eq!(track.sample(interruption + CAROUSEL_MOTION), 0.0);
+        track.retarget(2, interruption, true);
+        assert_eq!(track.sample(interruption), 2.0);
+        assert!(!track.animates(interruption));
     }
 }

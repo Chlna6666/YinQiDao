@@ -387,14 +387,12 @@ pub struct MusicApp {
     pub(crate) online_route: Option<crate::plugin::abi::PluginRoute>,
     pub(crate) online_recommendations_loading: bool,
     pub(crate) home_carousel_index: usize,
-    pub(crate) home_carousel_previous_index: usize,
-    pub(crate) home_carousel_hovered: bool,
-    pub(crate) home_playlist_hovered: bool,
+    pub(super) home_carousel_motion: home::CarouselMotion,
     pub(crate) home_feature_hovered: Option<usize>,
     pub(crate) home_feature_motion: [theme::SampledMotion; home::FEATURE_CARD_COUNT],
     pub(crate) home_carousel_preview: bool,
     pub(crate) home_playlist_index: usize,
-    pub(crate) home_playlist_previous_index: usize,
+    pub(super) home_playlist_motion: home::CarouselMotion,
     home_feature_previews: HashMap<usize, Vec<crate::plugin::abi::RemoteTrack>>,
     home_feature_preview_loading: HashSet<usize>,
     pub(crate) online_search_results: Vec<(
@@ -475,9 +473,8 @@ struct HomePageRenderKey {
     scan_in_progress: bool,
     has_online_plugins: bool,
     online_authenticated: bool,
-    carousel: [(usize, usize); 2],
+    carousel: [usize; 2],
     feature_hovered: Option<usize>,
-    carousel_hover: [bool; 2],
     hovered_preview_len: Option<usize>,
     current_track: Option<TrackId>,
 }
@@ -492,11 +489,10 @@ fn home_page_render_key(app: &MusicApp) -> HomePageRenderKey {
         has_online_plugins: app.has_online_plugins,
         online_authenticated: app.online_authenticated,
         carousel: [
-            (app.home_carousel_index, app.home_carousel_previous_index),
-            (app.home_playlist_index, app.home_playlist_previous_index),
+            app.home_carousel_index,
+            app.home_playlist_index,
         ],
         feature_hovered: app.home_feature_hovered,
-        carousel_hover: [app.home_carousel_hovered, app.home_playlist_hovered],
         hovered_preview_len: app
             .home_feature_hovered
             .and_then(|index| app.feature_preview(index))
@@ -810,7 +806,12 @@ impl Render for HomePage {
         {
             window.request_invalidation_for(cx.entity_id(), now + Duration::from_millis(16), cx);
         }
-        home::render(app, &self.parent, cx, catalog)
+        if self.last_key.active && (app.home_carousel_motion.animates(now) || app.home_playlist_motion.animates(now)) {
+            window.request_invalidation_for(cx.entity_id(), now + Duration::from_millis(16), cx);
+        }
+        let viewport_width = f32::from(window.viewport_size().width);
+        let page_width = viewport_width - sidebar_visible_width(app, viewport_width, now);
+        home::render(app, &self.parent, cx, catalog, page_width, now)
     }
 }
 
@@ -1368,16 +1369,14 @@ impl MusicApp {
             online_route: cached_online.route.clone(),
             online_recommendations_loading: false,
             home_carousel_index: 0,
-            home_carousel_previous_index: 0,
-            home_carousel_hovered: false,
-            home_playlist_hovered: false,
+            home_carousel_motion: home::CarouselMotion::default(),
             home_feature_hovered: None,
             home_feature_motion: std::array::from_fn(|_| {
                 theme::SampledMotion::new(theme::DURATION_FACE, theme::ease_out_cubic, false)
             }),
             home_carousel_preview: false,
             home_playlist_index: 0,
-            home_playlist_previous_index: 0,
+            home_playlist_motion: home::CarouselMotion::default(),
             home_feature_previews: HashMap::new(),
             home_feature_preview_loading: HashSet::new(),
             online_search_results: Vec::new(),
@@ -5932,9 +5931,9 @@ impl MusicApp {
         self.online_user_playlists.clear();
         self.online_new_tracks.clear();
         self.home_carousel_index = 0;
-        self.home_carousel_previous_index = 0;
+        self.home_carousel_motion = home::CarouselMotion::default();
         self.home_playlist_index = 0;
-        self.home_playlist_previous_index = 0;
+        self.home_playlist_motion = home::CarouselMotion::default();
         self.set_home_feature_hover(None);
         self.home_feature_previews.clear();
         self.home_feature_preview_loading.clear();
@@ -6019,9 +6018,9 @@ impl MusicApp {
         }
         self.online_recommendations_loading = true;
         self.home_carousel_index = 0;
-        self.home_carousel_previous_index = 0;
+        self.home_carousel_motion = home::CarouselMotion::default();
         self.home_playlist_index = 0;
-        self.home_playlist_previous_index = 0;
+        self.home_playlist_motion = home::CarouselMotion::default();
         self.home_feature_previews.clear();
         self.home_feature_preview_loading.clear();
         let preferred_route = self.online_route.clone();
@@ -7366,7 +7365,7 @@ impl MusicApp {
         // As the sidebar folds, bring its toggle alongside the logo without
         // shifting the reserved Back and Search positions or their hit areas.
         let brand_open = ((brand_width - HEADER_BRAND_MIN_WIDTH) / 60.0).clamp(0.0, 1.0);
-        let toggle_right = 8.0 + (1.0 - brand_open) * 19.0;
+        let toggle_right = 8.0 + (1.0 - brand_open) * 10.0;
         let maximized = window.is_maximized();
         div()
             .id("app-header")
