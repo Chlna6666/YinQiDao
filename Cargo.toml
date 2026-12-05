@@ -82,6 +82,7 @@ yinqidao-codec-avs3 = { path = "crates/audio-codec-avs3" }
 
 gpui_platform = { workspace = true }
 gpui_tokio = { workspace = true }
+egpui = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "63a5ae799f6e8b2b29fa62f75eae5e3b30b87fdf", default-features = false, features = ["desktop"] }
 # Native BMCBL renderer-extension and retained 3D scene interfaces.
 gpui_3d = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "565afb556b1ba42f6753c460ad67dca84895c117", default-features = false, features = [
     "gpui-sidecar",
