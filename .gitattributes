@@ -25,3 +25,6 @@
 *.mp3 binary
 *.flac binary
 *.wav binary
+
+# Unified patches use a space as the prefix of blank context lines.
+patches/*.patch whitespace=-blank-at-eol
