@@ -168,7 +168,7 @@ try {
         $apk = Join-Path $output "YinQiDao-android-$Abi.apk"
         Copy-Item -LiteralPath $candidate -Destination $apk -Force
         $digest = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
-        "$digest  $([IO.Path]::GetFileName($apk))" | Set-Content -LiteralPath "$apk.sha256" -Encoding ascii
+        [IO.File]::WriteAllText("$apk.sha256", "$digest  $([IO.Path]::GetFileName($apk))"+[char]10, [Text.Encoding]::ASCII)
         Write-Output "Verified Android release certificate SHA-256: $expected"
     } else {
         $key = Join-Path $output 'debug.keystore'
