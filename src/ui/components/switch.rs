@@ -63,6 +63,7 @@ pub(crate) fn toggle_switch(
                 .flex_none()
                 .rounded_full()
                 .bg(style.knob)
-                .shadow_sm(),
+                // The small Android thumb can expose a clipped rectangular shadow.
+                .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |knob| knob.shadow_sm()),
         )
 }

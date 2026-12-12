@@ -5,6 +5,9 @@ use gpui::{Context, IntoElement, div, prelude::*, px};
 use super::{components, plugin_settings, shell, theme};
 use shell::MusicApp;
 
+#[path = "settings/storage_chart.rs"]
+mod storage_chart;
+
 #[path = "plugin/service_accounts.rs"]
 mod plugin_service_accounts;
 #[path = "plugin/service_auth.rs"]
@@ -17,6 +20,9 @@ pub(crate) fn render_service_auth(cx: &mut Context<MusicApp>) -> gpui::AnyElemen
 pub(crate) fn render_service_auth_modal_content(cx: &mut Context<MusicApp>) -> gpui::AnyElement {
     plugin_service_auth::render_modal_content(cx)
 }
+
+#[cfg(target_os = "android")]
+pub(crate) use plugin_service_auth::{mobile_auth_has_step, render_mobile_auth};
 
 pub(crate) fn cancel_service_auth_if_active(cx: &mut Context<MusicApp>) {
     plugin_service_auth::cancel_active_if_any(cx);
@@ -74,7 +80,7 @@ pub(super) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
 
     let body = match selected {
         SettingsWorkspace::Preferences => base::render(app, cx),
-        SettingsWorkspace::Services => plugin_service_accounts::render(cx),
+        SettingsWorkspace::Services => plugin_service_accounts::render(app, cx),
         SettingsWorkspace::Authentication => plugin_service_auth::render(cx),
         SettingsWorkspace::Plugins => plugin_settings::render(app, cx),
     };

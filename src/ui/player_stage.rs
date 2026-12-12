@@ -10,13 +10,13 @@ use lucide_gpui::icon;
 use crate::{
     gpu::AppleFluidView,
     model::{PlaybackState, Track, TrackId},
-    settings::StageSettings,
+    settings::{StageBackground, StageSettings},
 };
 
 use super::{
     app_ui_events::{self, AppUiEvent},
     components::{modal::GlobalModal, tooltip::tooltip},
-    player_legacy, stage_audio_effects, stage_controls, stage_lyrics, stage_settings_panel,
+    player_legacy, stage_audio_effects, stage_controls, stage_lyrics, stage_mechanical, stage_settings_panel,
     shell::{MusicApp, app_listener},
     theme::{dark, SampledMotion, STAGE_BG, TEXT_WHITE, elegant_gradient_for, themed_icon},
 };
@@ -45,6 +45,7 @@ type StageChromeLayoutMotion = SampledMotion;
 struct StageLayoutMetrics {
     /// The content column split never changes when the chrome fades away.
     horizontal: bool,
+    bottom_transport: bool,
     gutter: f32,
     column_gap: f32,
     artwork_column_width: f32,
@@ -62,6 +63,13 @@ struct StageLayoutMetrics {
 
 impl StageLayoutMetrics {
     fn compute(viewport_width: f32, viewport_height: f32, _visible_progress: f32) -> Self {
+        Self::for_viewport(viewport_width, viewport_height, cfg!(target_os = "android"))
+    }
+
+    fn for_viewport(viewport_width: f32, viewport_height: f32, mobile: bool) -> Self {
+        if mobile {
+            return Self::mobile(viewport_width, viewport_height);
+        }
         let width = viewport_width.max(320.0);
         let height = viewport_height.max(320.0);
         let horizontal = width >= STAGE_STACKED_BREAKPOINT_PX;
@@ -112,6 +120,7 @@ impl StageLayoutMetrics {
 
         Self {
             horizontal,
+            bottom_transport: false,
             gutter,
             column_gap,
             artwork_column_width,
@@ -128,8 +137,63 @@ impl StageLayoutMetrics {
         }
     }
 
+    fn mobile(width: f32, height: f32) -> Self {
+        // Inputs are logical viewport dimensions, never physical pixels or a
+        // device-orientation flag. Short wide screens get a two-column layout.
+        let gutter = (width * 0.042).clamp(12.0, 26.0);
+        let inner = (width - 2.0 * gutter).max(1.0);
+        let horizontal = inner >= 510.0 && width >= height;
+        let compact_height = height < 480.0;
+        let content_top = if horizontal || compact_height { 48.0 } else { 54.0 };
+        let content_bottom = if horizontal { 12.0 } else { 56.0 };
+        let content_height = (height - content_top - content_bottom).max(1.0);
+        let column_gap = 16.0;
+        let artwork_column_width = if horizontal {
+            // Reserve enough width for the five playback targets even on short,
+            // wide phones; give the rest of the viewport to the lyric column.
+            ((inner - column_gap) * (1.0 - STAGE_LYRICS_GOLDEN_SHARE)).max(258.0)
+        } else {
+            inner
+        };
+        let controls_height = if compact_height { 88.0 } else { 108.0 };
+        let metadata_height = if compact_height { 52.0 } else if horizontal { 62.0 } else { 60.0 };
+        let cluster_gap = 6.0;
+        let cover_budget = if horizontal {
+            content_height - controls_height - metadata_height - 2.0 * cluster_gap
+        } else {
+            // Portrait puts a square thumbnail in the metadata row, not
+            // a second artwork row above the lyrics.
+            0.0
+        };
+        let cover_size = cover_budget
+            .min(artwork_column_width * if horizontal { 0.83 } else { 0.54 })
+            .min(if horizontal { 340.0 } else { 260.0 })
+            .max(0.0);
+        Self {
+            horizontal,
+            bottom_transport: !horizontal,
+            gutter,
+            column_gap,
+            artwork_column_width,
+            lyrics_column_width: if horizontal { inner - column_gap - artwork_column_width } else { inner },
+            content_height,
+            cover_size,
+            controls_width: artwork_column_width.min(440.0),
+            content_top,
+            content_bottom,
+            metadata_height,
+            controls_height,
+            cluster_gap,
+            metadata_offset_y: 0.0,
+        }
+    }
+
     fn artwork_cluster_height(self) -> f32 {
-        self.cover_size + self.metadata_height + self.controls_height + 2.0 * self.cluster_gap
+        if self.bottom_transport {
+            self.cover_size + self.metadata_height + self.cluster_gap
+        } else {
+            self.cover_size + self.metadata_height + self.controls_height + 2.0 * self.cluster_gap
+        }
     }
 
     /// The visible player centers the whole artwork/metadata/controls cluster.
@@ -256,6 +320,24 @@ pub(super) fn sync_if_created(app: &MusicApp, cx: &mut Context<MusicApp>) {
     });
 }
 
+#[cfg(target_os = "android")]
+pub(super) fn close_mobile_lyrics(window: &Window, cx: &mut Context<MusicApp>) -> bool {
+    let viewport = window.viewport_size();
+    if !StageLayoutMetrics::compute(f32::from(viewport.width), f32::from(viewport.height), 1.0)
+        .bottom_transport
+    {
+        return false;
+    }
+    let stage = cx.try_global::<StagePlayerViewCache>().and_then(|cache| cache.view.clone());
+    stage.is_some_and(|stage| stage.update(cx, |stage, cx| {
+        if stage.mobile_page != MobileStagePage::Lyrics {
+            return false;
+        }
+        stage.select_mobile_page(MobileStagePage::Cover, cx);
+        true
+    }))
+}
+
 pub(super) fn render(
     app: &MusicApp,
     cx: &mut Context<MusicApp>,
@@ -290,19 +372,30 @@ pub(super) fn render(
             cx.new(|_| stage_audio_effects::StageAudioEffectsView::new(parent.clone()));
         let view = cx.new(move |cx| {
             let ui_subscription = cx.subscribe(&view_events, |stage: &mut StagePlayerView, _bridge, event, cx| {
-                if let AppUiEvent::PlaybackStateChanged(state) = *event {
-                    let playing = state == PlaybackState::Playing;
-                    if stage.playing != playing {
-                        stage.playing = playing;
-                        let fluid = stage.fluid_background.clone();
-                        fluid.update(cx, |view, cx| view.set_playing(playing, cx));
-                        stage.audio_effects.update(cx, |_, cx| cx.notify());
+                match *event {
+                    AppUiEvent::PlaybackStateChanged(state) => {
+                        if let Some(model) = stage.mechanical_background.as_ref() {
+                            model.update(cx, |_, cx| cx.notify());
+                        }
+                        let playing = state == PlaybackState::Playing;
+                        if stage.playing != playing {
+                            stage.playing = playing;
+                            stage.fluid_background.update(cx, |view, cx| view.set_playing(playing, cx));
+                        }
+                        stage.audio_effects.update(cx, |view, cx| view.playback_state_changed(state, cx));
+                    }
+                    AppUiEvent::ProgressChanged { position_ms, .. } => {
+                        if let Some(model) = stage.mechanical_background.as_ref() {
+                            model.update(cx, |_, cx| cx.notify());
+                        }
+                        stage.audio_effects.update(cx, |view, cx| view.request_preview(position_ms, cx));
                     }
                 }
             });
             StagePlayerView {
                 parent: parent.clone(),
                 fluid_background: initial_fluid,
+                mechanical_background: None,
                 lyrics: initial_lyrics,
                 controls: initial_controls,
                 cover: StageCoverRenderData::default(),
@@ -313,6 +406,8 @@ pub(super) fn render(
                 chrome_epoch: initial_chrome_epoch,
                 stage_settings: initial_stage_settings,
                 audio_effects,
+                mobile_page: MobileStagePage::default(),
+                mobile_motion: MobilePageMotion::default(),
                 _ui_subscription: ui_subscription,
             }
         });
@@ -405,9 +500,85 @@ pub(super) fn stage_cover_bounds(
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum MobileStagePage {
+    #[default]
+    Cover,
+    Lyrics,
+}
+
+#[derive(Default)]
+struct MobilePageMotion {
+    position: f32,
+    touch_delta: gpui::Point<gpui::Pixels>,
+    horizontal: Option<bool>,
+    from: f32,
+    started: Option<std::time::Instant>,
+}
+
+impl MobilePageMotion {
+    fn sample(&mut self, target: f32, now: std::time::Instant) -> bool {
+        let Some(start) = self.started else { return false };
+        let phase = (now.saturating_duration_since(start).as_secs_f32() / 0.23).min(1.0);
+        self.position = self.from + (target - self.from) * super::theme::ease_out_cubic(phase);
+        if phase >= 1.0 {
+            self.position = target;
+            self.started = None;
+        }
+        self.started.is_some()
+    }
+}
+
+/// Translate the prepaint origin (the same mechanism GPUI uses for scroll)
+/// while leaving both pages' layout and the dock geometry unchanged.
+struct MobilePageOffset {
+    child: gpui::AnyElement,
+    x: gpui::Pixels,
+}
+
+impl gpui::IntoElement for MobilePageOffset {
+    type Element = Self;
+    fn into_element(self) -> Self { self }
+}
+
+impl gpui::Element for MobilePageOffset {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(&mut self, _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::diagnostics::inspector::InspectorElementId>, window: &mut Window, cx: &mut gpui::App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(&mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::diagnostics::inspector::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>, _: &mut (), window: &mut Window, cx: &mut gpui::App,
+    ) {
+        window.with_element_offset(gpui::point(self.x, px(0.0)), |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(&mut self, _: Option<&gpui::GlobalElementId>, _: Option<&gpui::diagnostics::inspector::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut gpui::App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+impl MobileStagePage {
+    fn position(self) -> f32 {
+        if self == Self::Lyrics { 1.0 } else { 0.0 }
+    }
+}
+
 struct StagePlayerView {
     parent: WeakEntity<MusicApp>,
     fluid_background: Entity<AppleFluidView>,
+    mechanical_background: Option<Entity<stage_mechanical::MechanicalStage>>,
     lyrics: Entity<stage_lyrics::StageLyricsView>,
     controls: Entity<stage_controls::StageControlsView>,
     cover: StageCoverRenderData,
@@ -418,20 +589,29 @@ struct StagePlayerView {
     stage_settings: StageSettings,
     visible: bool,
     audio_effects: Entity<stage_audio_effects::StageAudioEffectsView>,
+    mobile_page: MobileStagePage,
+    mobile_motion: MobilePageMotion,
     _ui_subscription: Subscription,
 }
 
 impl Render for StagePlayerView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // with_layout_animation_target already schedules the next platform presentation frame.
         // Sample the shared frame clock instead of running a second fixed 60 Hz timer.
         let layout_animating = self.chrome_layout.advance(window.animation_time());
 
         let visible_progress = self.chrome_layout.value();
         let viewport = window.viewport_size();
+        #[cfg(target_os = "android")]
+        let (stage_top, stage_bottom) = {
+            let insets = cx.global::<crate::android::ContentInsets>();
+            (insets.stage_top, insets.stage_bottom)
+        };
+        #[cfg(not(target_os = "android"))]
+        let (stage_top, stage_bottom) = (0.0, 0.0);
         let layout = StageLayoutMetrics::compute(
             f32::from(viewport.width),
-            f32::from(viewport.height),
+            (f32::from(viewport.height) - stage_top - stage_bottom).max(1.0),
             visible_progress,
         );
 
@@ -446,18 +626,18 @@ impl Render for StagePlayerView {
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .pb(px(STAGE_LYRIC_EXTRA_BOTTOM_PX))
+            .pb(px(if layout.bottom_transport { 0.0 } else { STAGE_LYRIC_EXTRA_BOTTOM_PX }))
             .child(AnyView::from(self.lyrics.clone()));
         let controls = div()
             .w(px(layout.controls_width))
-            .h(px(STAGE_CONTROLS_SLOT_HEIGHT_PX))
+            .h(px(layout.controls_height))
             .child(AnyView::from(self.controls.clone()));
 
         let metadata = stage_metadata(
             &self.cover,
             visible_progress,
             layout.metadata_offset_y,
-            layout.cover_size,
+            layout.cover_size.max(if cfg!(target_os = "android") { layout.controls_width } else { 0.0 }),
             self.parent.clone(),
         );
         let control_slot = div()
@@ -495,7 +675,7 @@ impl Render for StagePlayerView {
             .items_center()
             .justify_center()
             .gap(px(layout.cluster_gap))
-            .child(cover)
+            .children((layout.cover_size >= 1.0).then_some(cover))
             .child(
                 div()
                     .w_full()
@@ -503,8 +683,12 @@ impl Render for StagePlayerView {
                     .flex_none()
                     .overflow_hidden()
                     .child(metadata),
-            )
-            .child(control_slot);
+            );
+        let (artwork_column, bottom_controls) = if layout.bottom_transport {
+            (artwork_column, Some(control_slot))
+        } else {
+            (artwork_column.child(control_slot), None)
+        };
 
         let columns = if layout.horizontal {
             div()
@@ -525,8 +709,70 @@ impl Render for StagePlayerView {
                 .min_h(px(0.0))
                 .gap(px(12.0))
                 .items_center()
-                .child(artwork_column)
+                .children((!layout.bottom_transport).then_some(artwork_column))
                 .child(lyrics)
+        };
+
+        let columns = if layout.bottom_transport {
+            let moving = self.mobile_motion.sample(self.mobile_page.position(), window.animation_time());
+            if moving {
+                window.request_animation_frame();
+            }
+            let position = self.mobile_motion.position;
+            let width = layout.artwork_column_width;
+            let drag = !super::theme::prefers_reduced_motion();
+            let cover = (position < 1.0).then(|| MobilePageOffset {
+                child: div().absolute().inset_0().flex().flex_col()
+                    .child(self.mobile_cover_page(layout, visible_progress, cx)).into_any_element(),
+                x: px(-position * width),
+            });
+            let lyrics = (position > 0.0).then(|| MobilePageOffset {
+                child: div().absolute().inset_0().flex().flex_col().gap_3()
+                    .child(mobile_stage_track(&self.cover, visible_progress, self.parent.clone()))
+                    .child(columns)
+                    .into_any_element(),
+                x: px((1.0 - position) * width),
+            });
+            div()
+                .flex_1().min_h(px(0.0)).w_full().flex().flex_col().gap_2()
+                .child(div()
+                    .id("stage-mobile-swipe-area")
+                    .relative().flex_1().min_h(px(0.0)).w_full().overflow_hidden()
+                    .on_scroll_wheel(cx.listener(move |view, event: &gpui::ScrollWheelEvent, _, cx| {
+                        view.handle_mobile_page_swipe(event, width, drag, cx);
+                    }))
+                    .children(cover)
+                    .children(lyrics))
+                .into_any_element()
+        } else {
+            self.mobile_motion.position = self.mobile_page.position();
+            self.mobile_motion.started = None;
+            columns.into_any_element()
+        };
+
+        let wants_model = self.stage_settings.background == StageBackground::Mechanical;
+        let model_mode = wants_model && stage_mechanical::is_available(cx);
+        #[cfg(target_os = "android")]
+        let use_gpu_background = !wants_model && cx.try_global::<crate::android::ActiveRenderer>()
+            .is_some_and(|renderer| matches!(renderer.0, gpui::RendererBackend::NovaOpenGl | gpui::RendererBackend::NovaVulkan));
+        #[cfg(not(target_os = "android"))]
+        let use_gpu_background = !wants_model;
+        let background = if model_mode {
+            let parent = self.parent.clone();
+            AnyView::from(
+                self.mechanical_background
+                    .get_or_insert_with(|| cx.new(|_| stage_mechanical::MechanicalStage::new(parent)))
+                    .clone(),
+            ).into_any_element()
+        } else if use_gpu_background {
+            self.mechanical_background = None;
+            ambient_background(
+                self.fluid_background.clone(),
+                self.stage_settings.background_brightness,
+            )
+        } else {
+            self.mechanical_background = None;
+            div().absolute().inset_0().bg(STAGE_BG).into_any_element()
         };
 
         div()
@@ -538,11 +784,12 @@ impl Render for StagePlayerView {
             .text_color(TEXT_WHITE)
             // Pointer activity is handled once by shell's stage-drawer-root. Duplicating the same
             // move/down handlers here caused nested Entity::update calls for every pointer event.
-            .child(ambient_background(
-                self.fluid_background.clone(),
-                self.stage_settings.background_brightness,
-            ))
-            .child(AnyView::from(self.audio_effects.clone()))
+            .child(background)
+            .children(use_gpu_background.then(|| AnyView::from(self.audio_effects.clone())))
+            .children(layout.bottom_transport.then(|| {
+                div().absolute().inset_0()
+                    .bg(dark::scrim(if model_mode { 0.28 } else { 0.80 }))
+            }))
             .child(
                 div()
                     .absolute()
@@ -550,17 +797,189 @@ impl Render for StagePlayerView {
                     .flex()
                     .flex_col()
                     .px(px(layout.gutter))
-                    .pt(px(layout.content_top))
-                    .pb(px(layout.content_bottom))
-                    .child(columns),
+                    .pt(px(stage_top + layout.content_top))
+                    .pb(px(stage_bottom + layout.content_bottom))
+                    .child(columns)
+                    .children(bottom_controls),
             )
+            .children((layout.bottom_transport && visible_progress > 0.001).then(|| {
+                div().absolute().top(px(stage_top)).left_0().right_0()
+                    .child(self.mobile_page_picker(visible_progress, cx))
+            }))
             .child(stage_settings_panel::render_trigger(
                 self.parent.clone(),
                 visible_progress,
                 self.stage_settings.lyrics.show_translation,
+                layout.bottom_transport,
+                stage_bottom,
             ))
             .with_layout_animation_target(layout_animating)
     }
+}
+
+impl StagePlayerView {
+    fn handle_mobile_page_swipe(
+        &mut self, event: &gpui::ScrollWheelEvent, width: f32, drag: bool, cx: &mut Context<Self>,
+    ) {
+        use gpui::TouchPhase;
+        let delta = event.delta.pixel_delta(px(1.0));
+        match event.touch_phase {
+            TouchPhase::Started => {
+                self.mobile_motion.touch_delta = gpui::point(px(0.0), px(0.0));
+                self.mobile_motion.horizontal = None;
+            }
+            TouchPhase::Moved => {
+                let motion = &mut self.mobile_motion;
+                motion.touch_delta = motion.touch_delta + delta;
+                let x = f32::from(motion.touch_delta.x).abs();
+                let y = f32::from(motion.touch_delta.y).abs();
+                if motion.horizontal.is_none() && x.max(y) >= 8.0 {
+                    motion.horizontal = Some(x > y * 1.25);
+                    if drag && motion.horizontal == Some(true) {
+                        motion.sample(self.mobile_page.position(), std::time::Instant::now());
+                        motion.started = None;
+                        motion.position = (motion.position - f32::from(motion.touch_delta.x) / width).clamp(0.0, 1.0);
+                    }
+                } else if drag && motion.horizontal == Some(true) {
+                    motion.position = (motion.position - f32::from(delta.x) / width).clamp(0.0, 1.0);
+                }
+                if motion.horizontal == Some(true) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            TouchPhase::Ended => {
+                let horizontal = self.mobile_motion.horizontal.take() == Some(true);
+                let swipe = f32::from(self.mobile_motion.touch_delta.x);
+                if horizontal {
+                    let page = if swipe <= -36.0 { MobileStagePage::Lyrics }
+                        else if swipe >= 36.0 { MobileStagePage::Cover }
+                        else { self.mobile_page };
+                    self.select_mobile_page(page, cx);
+                    cx.stop_propagation();
+                }
+            }
+            _ => {
+                if self.mobile_motion.horizontal.take() == Some(true) {
+                    self.select_mobile_page(self.mobile_page, cx);
+                }
+            }
+        }
+    }
+
+    fn select_mobile_page(&mut self, page: MobileStagePage, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        let motion = &mut self.mobile_motion;
+        motion.sample(self.mobile_page.position(), now);
+        let target = page.position();
+        if super::theme::prefers_reduced_motion() || (motion.position - target).abs() < 0.001 {
+            motion.position = target;
+            motion.started = None;
+        } else {
+            motion.from = motion.position;
+            motion.started = Some(now);
+        }
+        if self.mobile_page != page {
+            self.mobile_page = page;
+            if page == MobileStagePage::Lyrics {
+                self.lyrics.update(cx, |lyrics, cx| lyrics.begin_portrait_reveal(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn mobile_page_picker(&self, visibility: f32, cx: &mut Context<Self>) -> gpui::Div {
+        let en = crate::i18n::locale_tag() == "en";
+        const TAB_WIDTH: f32 = 62.0;
+        let position = self.mobile_motion.position.clamp(0.0, 1.0);
+        div().w_full().h(px(44.0)).flex_none().flex().items_center().justify_center()
+            .opacity(visibility)
+            .child(div().relative().flex().flex_none().items_center().h(px(44.0))
+                .child(div().absolute().left_0().right_0().top(px(8.0)).h(px(28.0))
+                    .rounded_full().bg(dark::white(0.07)))
+                .child(div().absolute().left(px(2.0 + position * TAB_WIDTH)).top(px(10.0))
+                    .w(px(TAB_WIDTH - 4.0)).h(px(24.0)).rounded_full().bg(dark::white(0.15)))
+                .children([
+                    (MobileStagePage::Cover, "stage-mobile-tab-cover", if en { "Cover" } else { "封面" }),
+                    (MobileStagePage::Lyrics, "stage-mobile-tab-lyrics", if en { "Lyrics" } else { "歌词" }),
+                ].into_iter().map(|(page, id, label)| {
+                    let selected = self.mobile_page == page;
+                    div().id(id).w(px(TAB_WIDTH)).h(px(44.0)).flex_none()
+                        .flex().items_center().justify_center()
+                        .rounded_full().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(dark::white(if selected { 1.0 } else { 0.66 }))
+                        .active(|tab| tab.opacity(0.78))
+                        .on_click(cx.listener(move |view, _, _, cx| view.select_mobile_page(page, cx)))
+                        .child(label)
+                })))
+    }
+
+    fn mobile_cover_page(
+        &self,
+        layout: StageLayoutMetrics,
+        visibility: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        // Budget for the page picker, both gaps and the separate title/artist.
+        // On low-height split windows, let the artwork disappear before text.
+        let available = layout.content_height - layout.controls_height - 44.0 - 80.0;
+        let text_width = (layout.artwork_column_width * 0.88).min(360.0);
+        let side = available.min(text_width).max(0.0);
+        let has_art = self.cover.artwork.is_some();
+        let artwork = if has_art {
+            stage_artwork(&self.cover, side)
+        } else {
+            div().size(px(side)).rounded_2xl()
+                .bg(dark::white(0.075)).border_1().border_color(dark::white(0.12))
+                .flex().items_center().justify_center()
+                .child(themed_icon(icon!(music), (side * 0.24).min(67.0), dark::white(0.60)))
+                .into_any_element()
+        };
+        div().id("mobile-stage-cover-page").flex_1().min_h(px(0.0)).w_full()
+            .flex().flex_col().items_center().justify_center().gap_3().overflow_hidden()
+            .children((side >= 24.0).then(|| {
+                div().id("mobile-stage-cover-open-lyrics").flex_none().child(artwork)
+                    .on_click(cx.listener(|view, _, _, cx| view.select_mobile_page(MobileStagePage::Lyrics, cx)))
+            }))
+            .child(div().w(px(text_width)).min_w(px(0.0)).flex_none().opacity(visibility)
+                .flex().flex_col().gap_1()
+                .child(div().text_xl().font_weight(gpui::FontWeight::SEMIBOLD)
+                    .truncate().child(self.cover.title.clone()))
+                .child(div().text_sm().text_color(dark::white(0.66)).truncate().child(self.cover.artist.clone())))
+            .into_any_element()
+    }
+}
+
+fn mobile_stage_track(
+    data: &StageCoverRenderData,
+    visibility: f32,
+    parent: WeakEntity<MusicApp>,
+) -> gpui::AnyElement {
+    let cover = div().size(px(52.0)).flex_none().rounded_lg().overflow_hidden()
+        .bg(dark::white(0.08)).border_1().border_color(dark::white(0.12))
+        .flex().items_center().justify_center()
+        .child(if let Some(bytes) = data.artwork.clone() {
+            img(crate::ui::image_cache::encoded_png(bytes)).size_full()
+                .object_fit(ObjectFit::Cover).into_any_element()
+        } else {
+            themed_icon(icon!(music), 23.0, dark::white(0.67)).into_any_element()
+        });
+    div().w_full().h(px(60.0)).flex_none().flex().items_center().gap_3()
+        .opacity(visibility)
+        .child(cover)
+        .child(div().flex_1().min_w(px(0.0)).flex().flex_col().gap_0p5()
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(data.title.clone()))
+            .child(div().text_sm().text_color(dark::white(0.63)).truncate().child(data.artist.clone())))
+        .children(data.track_id.map(|_| {
+            div().id("mobile-stage-track-info").size(px(44.0)).flex_none().rounded_full()
+                .flex().items_center().justify_center()
+                .active(|el| el.bg(dark::white(0.10)))
+                .child(themed_icon(icon!(ellipsis), 20.0, dark::white(0.77)))
+                .on_click(move |_, _, cx| {
+                    let _ = parent.update(cx, |app, cx| app.open_modal(GlobalModal::TrackInfo, cx));
+                })
+        }))
+        .into_any_element()
 }
 
 fn stage_artwork(data: &StageCoverRenderData, size_px: f32) -> gpui::AnyElement {
@@ -597,7 +1016,7 @@ fn stage_artwork(data: &StageCoverRenderData, size_px: f32) -> gpui::AnyElement 
         .overflow_hidden()
         .border_1()
         .border_color(dark::white(0.15))
-        .shadow_lg()
+        .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_lg())
         .child(cover)
         .into_any_element()
 }
@@ -702,6 +1121,36 @@ fn ambient_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_portrait_reserves_lyrics_and_bottom_transport() {
+        for (width, height) in [(320.0, 480.0), (360.0, 640.0), (390.0, 844.0), (360.0, 810.0), (600.0, 800.0)] {
+            let layout = StageLayoutMetrics::for_viewport(width, height, true);
+            assert!(layout.bottom_transport && !layout.horizontal);
+            assert!(layout.cover_size <= layout.artwork_column_width);
+            assert!(layout.content_height - layout.artwork_cluster_height()
+                - layout.controls_height - 12.0 >= 104.0);
+        }
+    }
+
+    #[test]
+    fn mobile_landscape_leaves_room_for_both_columns() {
+        let layout = StageLayoutMetrics::for_viewport(844.0, 390.0, true);
+        assert!(layout.horizontal && !layout.bottom_transport);
+        assert!(layout.artwork_cluster_height() <= layout.content_height);
+        assert!(layout.lyrics_column_width > layout.artwork_column_width);
+    }
+
+    #[test]
+    fn short_wide_stage_preserves_controls_and_lyrics() {
+        for (width, height) in [(560.0, 288.0), (640.0, 360.0), (900.0, 400.0), (1024.0, 768.0)] {
+            let layout = StageLayoutMetrics::for_viewport(width, height, true);
+            assert!(layout.horizontal);
+            assert!(layout.controls_width >= 258.0);
+            assert!(layout.lyrics_column_width >= 236.0);
+            assert!(layout.artwork_cluster_height() <= layout.content_height);
+        }
+    }
 
     #[test]
     fn chrome_hidden_centers_cover_without_changing_column_geometry() {

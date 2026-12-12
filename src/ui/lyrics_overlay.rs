@@ -1138,7 +1138,7 @@ fn settings_panel(
         .bg(hsla(0.0, 0.0, 1.0, 0.88))
         .border_1()
         .border_color(hsla(0.0, 0.0, 0.0, 0.08))
-        .shadow_md()
+        .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_md())
         .flex()
         .flex_wrap()
         .gap(px(4.0))

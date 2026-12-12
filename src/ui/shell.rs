@@ -1,5 +1,9 @@
+#[cfg(target_os = "android")]
+mod android;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    future::Future,
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
@@ -52,8 +56,6 @@ const MAX_ARTWORK_MEMORY_ENTRIES: usize = 256;
 const MAX_ARTWORK_RELOAD_QUEUE: usize = 128;
 /// 单批补载/喂入的封面数量（沿用原批量喂入的 40 张节奏）。
 const ARTWORK_LOAD_BATCH: usize = 40;
-/// online_playlist_cache 的条目上限（每条持有完整歌单视图数据）。
-const MAX_ONLINE_PLAYLIST_CACHE: usize = 16;
 // Remote playback creates a fresh negative TrackId for each activation. Without
 // eviction the metadata, artwork and lyric tracking sets grow for the whole
 // process lifetime despite the bounded stream and image byte caches.
@@ -76,6 +78,7 @@ fn record_artwork_wanted(track_id: TrackId) {
 
 /// FIFO 驱逐 `map`/`order` 直到 `order.len() <= cap`。供按条目计费的缓存
 /// （封面位图、在线歌单视图）复用；`order` 必须与 `map` 的键集同步维护。
+#[cfg(test)]
 fn evict_fifo_map<K: Eq + std::hash::Hash, V>(
     map: &mut HashMap<K, V>,
     order: &mut VecDeque<K>,
@@ -120,7 +123,6 @@ const ONLINE_ASSET_LOOKAHEAD: usize = 2;
 const ONLINE_AUDIO_PRELOAD_DELAY: Duration = Duration::from_millis(500);
 const ONLINE_SEARCH_DEBOUNCE_DELAY: Duration = Duration::from_millis(250);
 /// Coalesces library filter rebuilds while typing; fast typists see one rebuild per pause.
-const LIBRARY_FILTER_DEBOUNCE_DELAY: Duration = Duration::from_millis(150);
 /// Window that batches held-arrow-key repeats into one Seek command.
 const SEEK_KEY_COALESCE_DELAY: Duration = Duration::from_millis(220);
 const STAGE_TRANSITION_DURATION: Duration = Duration::from_millis(220);
@@ -198,6 +200,24 @@ pub struct OnlinePlaylistViewData {
     pub route: crate::plugin::abi::PluginRoute,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SearchScope {
+    #[default]
+    Online,
+    Local,
+    Platform(String),
+}
+
+use crate::online_cache::{CatalogPatch, DiscoveryRefresh, SearchTracks, WarmCatalog, WarmSearch, now_secs, saved_age, SEARCH_FRESHNESS, SEARCH_MAX_AGE};
+
+fn reusable_search(entry: &WarmSearch, query: &str, routes: &[crate::plugin::abi::PluginRoute]) -> bool {
+    entry.query == query
+        && !routes.is_empty()
+        && routes.iter().all(|route| entry.routes.contains(route))
+}
+
+const MAX_WARM_SEARCHES: usize = 8;
+
 #[derive(Clone, Debug)]
 pub(crate) struct OnlinePlaylistQueue {
     pub route: crate::plugin::abi::PluginRoute,
@@ -210,6 +230,7 @@ struct NavigationSnapshot {
     page: AppPage,
     tab: LibraryTab,
     query: String,
+    search_scope: SearchScope,
     workspace: settings_page::SettingsWorkspace,
     home_offset: gpui::Point<gpui::Pixels>,
     playlist: Option<OnlinePlaylistViewData>,
@@ -220,12 +241,16 @@ pub struct MusicApp {
     pub(crate) config_store: ConfigStore,
     pub(crate) config: AppConfig,
     online_cache: crate::online_cache::OnlineCache,
+    startup_online_cache: Option<tokio::sync::oneshot::Receiver<crate::online_cache::OnlineCache>>,
+    startup_cache_loading: bool,
     pub(crate) library: Option<Library>,
     pub(crate) engine: Option<Arc<AudioEngine>>,
     pub(crate) tracks: Vec<Track>,
     library_track_ids: Arc<Vec<TrackId>>,
     pub(crate) track_index_by_id: Arc<HashMap<TrackId, usize>>,
-    pub(crate) output_devices: Vec<crate::audio::OutputDeviceInfo>,
+    pub(crate) output_devices: Option<Vec<crate::audio::OutputDeviceInfo>>,
+    output_devices_requested: bool,
+    pub(crate) startup_reveal: super::startup_reveal::StartupReveal,
     pub(crate) page: AppPage,
     navigation_history: route::BackStack<NavigationSnapshot>,
     pub(crate) library_tab: LibraryTab,
@@ -236,9 +261,6 @@ pub struct MusicApp {
     /// Arrow-key repeat coalescing: the not-yet-flushed seek target and its timer flag.
     pending_seek_target_ms: Option<u64>,
     seek_flush_pending: bool,
-    /// Debounce state for the library filter refresh on search keystrokes.
-    library_filter_generation: u64,
-    library_filter_pending: bool,
     pub(crate) status: String,
     /// Lazily created stack component for transient, non-blocking feedback.
     /// Keeping it optional avoids constructing a UI entity for apps/tests that
@@ -251,6 +273,18 @@ pub struct MusicApp {
     pub(crate) position_ms: u64,
     pub(crate) snapshot: PlayerSnapshot,
     playback_progress: Option<gpui::Entity<player::PlaybackProgress>>,
+    #[cfg(target_os = "android")]
+    mobile_capsule_progress: Option<gpui::Entity<android::MobileCapsuleProgress>>,
+    #[cfg(target_os = "android")]
+    mobile_menu_open: bool,
+    #[cfg(target_os = "android")]
+    mobile_auth_open: bool,
+    #[cfg(target_os = "android")]
+    pub(crate) mobile_auth_password: bool,
+    #[cfg(target_os = "android")]
+    pub(crate) mobile_auth_platform: Option<(String, String)>,
+    #[cfg(target_os = "android")]
+    pub(crate) mobile_auth_platform_menu: bool,
     playback_time: Option<gpui::Entity<player::PlaybackTime>>,
     pub(crate) artworks: HashMap<TrackId, Arc<[u8]>>,
     pub(crate) artwork_palettes: HashMap<TrackId, crate::artwork::ArtworkPalette>,
@@ -372,13 +406,29 @@ pub struct MusicApp {
     last_saved_position_ms: u64,
     last_saved_at: std::time::Instant,
     config_save_dirty: bool,
+    storage_picker_pending: bool,
+    pub(crate) active_cache_root: PathBuf,
     last_config_save_at: std::time::Instant,
     ui_content_revision: u64,
     sessions_restored: bool,
+    pub(crate) home_restoring_provider: Option<String>,
+    home_startup_account: Option<crate::plugin::host::sessions::PluginAccountKey>,
+    pub(crate) home_cache_preview: Option<home::CachedHomePreview>,
+    pub(super) home_sources: Vec<home::PlatformSource>,
+    pub(super) home_source_filter: Option<(String, String)>,
+    pub(super) home_source_menu: bool,
+    pub(super) home_source_menu_epoch: u64,
+    home_sources_revision: u64,
+    pub(super) home_mix_seed: u64,
+    pub(super) home_source_catalogs: Vec<WarmCatalog>,
+    home_source_attempts: HashSet<(String, String, String)>,
+    pub(super) home_source_pending: HashSet<(String, String, String)>,
     pub(crate) has_online_plugins: bool,
     pub(crate) online_authenticated: bool,
     pub(crate) online_daily_tracks: Arc<[crate::plugin::abi::RemoteTrack]>,
     pub(crate) online_playlists: Vec<crate::plugin::abi::CollectionRecommendationItem>,
+    online_playlist_accounts: Vec<crate::plugin::abi::PluginRoute>,
+    online_playlist_sync_generation: u64,
     pub(crate) online_user_playlists: Vec<(
         crate::plugin::abi::PluginRoute,
         crate::plugin::abi::PlaylistDescriptor,
@@ -386,6 +436,8 @@ pub struct MusicApp {
     pub(crate) online_new_tracks: Vec<crate::plugin::abi::RemoteTrack>,
     pub(crate) online_route: Option<crate::plugin::abi::PluginRoute>,
     pub(crate) online_recommendations_loading: bool,
+    pub(crate) online_recommendations_failed: bool,
+    online_recommendation_generation: u64,
     pub(crate) home_carousel_index: usize,
     pub(super) home_carousel_motion: home::CarouselMotion,
     pub(crate) home_feature_hovered: Option<usize>,
@@ -393,15 +445,16 @@ pub struct MusicApp {
     pub(crate) home_carousel_preview: bool,
     pub(crate) home_playlist_index: usize,
     pub(super) home_playlist_motion: home::CarouselMotion,
-    home_feature_previews: HashMap<usize, Vec<crate::plugin::abi::RemoteTrack>>,
-    home_feature_preview_loading: HashSet<usize>,
-    pub(crate) online_search_results: Vec<(
-        crate::plugin::abi::PluginRoute,
-        crate::plugin::abi::RemoteTrack,
-    )>,
+    home_feature_previews: HashMap<home::discovery::PreviewKey, Vec<crate::plugin::abi::RemoteTrack>>,
+    home_feature_preview_loading: HashSet<home::discovery::PreviewKey>,
+    pub(crate) online_search_results: SearchTracks,
+    warm_searches: VecDeque<WarmSearch>,
     pub(crate) online_search_loading: bool,
-    pub(crate) online_search_route: Option<crate::plugin::abi::PluginRoute>,
-    online_search_generation: u64,
+    pub(crate) search_scope: SearchScope,
+    pub(crate) search_scope_dropdown_open: bool,
+    pub(crate) online_search_failed: bool,
+    pub(crate) online_search_failed_providers: HashSet<String>,
+    pub(crate) online_search_generation: u64,
     pub(crate) recent_plays: Vec<TrackId>,
     pub(crate) online_playback_meta: HashMap<
         TrackId,
@@ -437,10 +490,7 @@ pub struct MusicApp {
     online_like_loaded_accounts: HashSet<super::favorite_sync::LikeScope>,
     online_like_loading_accounts: HashSet<super::favorite_sync::LikeScope>,
     online_like_session_generation: u64,
-    pub(crate) online_playlist_cache: HashMap<String, OnlinePlaylistViewData>,
     online_playlist_request_generation: u64,
-    /// online_playlist_cache 的 FIFO 驱逐序，限制会话内的歌单视图缓存深度。
-    online_playlist_cache_order: VecDeque<String>,
     pub(crate) online_track_cache: HashMap<TrackId, Track>,
     pub(crate) online_remote_tracks: HashMap<
         TrackId,
@@ -459,6 +509,8 @@ pub struct MusicApp {
     // queue so a failed cross-playlist request cannot make Next/Previous jump
     // through a song that never started.
     online_playlist_rollback: Option<OnlinePlaylistQueue>,
+    pub(super) service_account_details: super::service_account_details::AccountDetails,
+    pub(super) service_account_switch: super::service_account_switch::AccountSwitch,
     pub(crate) sidebar_created_playlists_collapsed: bool,
     pub(crate) sidebar_collected_playlists_collapsed: bool,
     pub(crate) search_input: Option<Entity<crate::ui::components::input::HostTextInput>>,
@@ -473,10 +525,207 @@ struct HomePageRenderKey {
     scan_in_progress: bool,
     has_online_plugins: bool,
     online_authenticated: bool,
+    restoring_provider: bool,
+    recommendation_state: (bool, bool),
+    source_menu: bool,
+    sources_revision: u64,
     carousel: [usize; 2],
     feature_hovered: Option<usize>,
-    hovered_preview_len: Option<usize>,
     current_track: Option<TrackId>,
+}
+
+fn initial_online_home(
+    services: &[crate::plugin::accounts::PluginServiceSummary],
+    last_route: Option<&crate::plugin::abi::PluginRoute>,
+) -> (bool, Option<(String, crate::plugin::host::sessions::PluginAccountKey)>) {
+    use crate::plugin::accounts::PluginAccountSessionStatus as State;
+    use crate::plugin::host::sessions::PluginAccountKey;
+
+    let mut has_enabled_provider = false;
+    let mut first_restorable = None;
+    for service in services.iter().filter(|service| service.enabled) {
+        has_enabled_provider |= !service.providers.is_empty();
+        for provider in &service.providers {
+            for account in &provider.accounts {
+                if !matches!(account.state, State::PendingValidation | State::Authenticated) {
+                    continue;
+                }
+                let candidate = || (
+                    provider.display_name.clone(),
+                    PluginAccountKey::new(&service.plugin_id, &provider.provider_id, &account.account_id),
+                );
+                if last_route.is_some_and(|route| {
+                    route.plugin_id == service.plugin_id
+                        && route.provider_id == provider.provider_id
+                        && route.account_id == account.account_id
+                }) {
+                    return (true, Some(candidate()));
+                }
+                first_restorable.get_or_insert_with(candidate);
+            }
+        }
+    }
+    (has_enabled_provider, first_restorable)
+}
+
+fn startup_home_snapshot(
+    cache: &crate::online_cache::OnlineCache,
+    route: Option<&crate::plugin::abi::PluginRoute>,
+) -> (
+    bool,
+    Option<String>,
+    Option<crate::plugin::host::sessions::PluginAccountKey>,
+    Option<home::CachedHomePreview>,
+) {
+    let services = if cfg!(test) {
+        Vec::new()
+    } else {
+        crate::plugin::accounts::service_summaries().unwrap_or_default()
+    };
+    let (has_plugins, account) = initial_online_home(&services, route);
+    let (label, key) = account.map(|(label, key)| (Some(label), Some(key))).unwrap_or_default();
+    let preview = route.zip(key.as_ref())
+        .filter(|(route, key)| {
+            route.plugin_id == key.plugin_id
+                && route.provider_id == key.provider_id
+                && route.account_id == key.account_id
+        })
+        .and_then(|(route, _)| cache.catalog_for(route))
+        .and_then(home::CachedHomePreview::from_catalog);
+    (has_plugins, label, key, preview)
+}
+
+fn log_startup_home_snapshot(has_online_plugins: bool, restoring_provider: Option<&str>, cached_home_preview: bool) {
+    tracing::debug!(has_online_plugins, restoring_provider, cached_home_preview, "音栖岛首屏服务状态");
+}
+
+fn log_discovery_failure(section: &str, route: &crate::plugin::abi::PluginRoute, error: &str) {
+    // Plugin errors may contain raw upstream text; log only a category and numeric status.
+    let (category, code) = [
+        ("code=", "platform"),
+        ("HTTP 状态异常: ", "http"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, category)| {
+        let value = error.split_once(prefix)?.1;
+        let end = value.find(|ch: char| !ch.is_ascii_digit() && ch != '-').unwrap_or(value.len());
+        Some((category, Some(value[..end].parse::<i32>().ok()?)))
+    })
+    .unwrap_or_else(|| {
+        let category = if error.contains("DNS") {
+            "dns"
+        } else if error.contains("并发") || error.contains("路由") {
+            "route"
+        } else if error.contains("HTTP") {
+            "transport"
+        } else if error.contains("secret") || error.contains("凭据") {
+            "credential"
+        } else if error.contains("解析") {
+            "response"
+        } else {
+            "plugin"
+        };
+        (category, None)
+    });
+    tracing::warn!(section, provider = %route.provider_id, category, code, "discovery request failed");
+}
+
+async fn fetch_home_catalog(
+    route: &crate::plugin::abi::PluginRoute,
+    refresh: DiscoveryRefresh,
+) -> CatalogPatch {
+    let Some(frontend) = crate::plugin::frontend::global() else {
+        return CatalogPatch::default();
+    };
+    use crate::plugin::abi::{
+        CollectionRecommendationRequest, CollectionRecommendationSurface,
+        MediaCollectionKind, RecommendationRequest, RecommendationSurface, RoutingPolicy,
+    };
+
+    let started = std::time::Instant::now();
+    let policy = RoutingPolicy::default();
+    let daily = RecommendationRequest {
+        surface: RecommendationSurface::DailyMix,
+        limit: 30,
+        seed: None,
+        exclude: vec![],
+    };
+    let home = RecommendationRequest {
+        surface: RecommendationSurface::Home,
+        limit: 12,
+        seed: None,
+        exclude: vec![],
+    };
+    let collections = CollectionRecommendationRequest {
+        kind: MediaCollectionKind::Playlist,
+        surface: CollectionRecommendationSurface::Daily,
+        limit: 8,
+        seed: None,
+        exclude: vec![],
+    };
+
+    let result_tracks = |result: anyhow::Result<crate::plugin::recommendations::PluginRecommendationFanout>| {
+        let data = match result {
+            Ok(data) => data,
+            Err(error) => {
+                log_discovery_failure("tracks", route, &format!("{error:#}"));
+                return None;
+            }
+        };
+        for failure in &data.failures {
+            log_discovery_failure("tracks", route, &failure.error);
+        }
+        if !data.client_ready || data.plan.eligible_routes.is_empty() || !data.task_errors.is_empty() {
+            tracing::warn!(
+                provider = %route.provider_id,
+                ready = data.client_ready,
+                eligible = data.plan.eligible_routes.len(),
+                task_errors = data.task_errors.len(),
+                "discovery track dispatch unavailable"
+            );
+        }
+        if !data.client_ready || data.plan.eligible_routes.is_empty()
+            || !data.failures.is_empty() || !data.task_errors.is_empty()
+        {
+            return None;
+        }
+        Some(data.batches.into_iter().flat_map(|batch| batch.items)
+            .map(|item| item.track).collect::<Vec<_>>())
+    };
+    // A missing/stale section is independent of the other two. Limit this
+    // feature to two calls at once; the transport is still route-budgeted.
+    let tracks = async {
+        let daily_res = if refresh.daily {
+            result_tracks(frontend.recommendations_for_route(&daily, &policy, Some(&route)).await)
+        } else { None };
+        let home_res = if refresh.new {
+            result_tracks(frontend.recommendations_for_route(&home, &policy, Some(&route)).await)
+        } else { None };
+        (daily_res, home_res)
+    };
+    let featured = async {
+        if refresh.featured {
+            match frontend.collection_recommendations(route, &collections).await {
+                Ok(items) => Some(items),
+                Err(error) => {
+                    log_discovery_failure("playlists", route, &format!("{error:#}"));
+                    None
+                }
+            }
+        } else { None }
+    };
+    let ((daily_tracks, new_tracks), playlists) = tokio::join!(tracks, featured);
+    tracing::debug!(
+        target: "yinqidao_plugin_perf",
+        provider = %route.provider_id,
+        elapsed_us = started.elapsed().as_micros() as u64,
+        daily = daily_tracks.as_ref().map(Vec::len),
+        featured = playlists.as_ref().map(Vec::len),
+        new = new_tracks.as_ref().map(Vec::len),
+        "discovery refresh"
+    );
+
+    CatalogPatch { daily: daily_tracks, featured: playlists, new: new_tracks }
 }
 
 fn home_page_render_key(app: &MusicApp) -> HomePageRenderKey {
@@ -488,15 +737,15 @@ fn home_page_render_key(app: &MusicApp) -> HomePageRenderKey {
         scan_in_progress: app.scan_in_progress,
         has_online_plugins: app.has_online_plugins,
         online_authenticated: app.online_authenticated,
+        restoring_provider: app.home_restoring_provider.is_some(),
+        recommendation_state: (app.online_recommendations_loading, app.online_recommendations_failed),
+        source_menu: app.home_source_menu,
+        sources_revision: app.home_sources_revision,
         carousel: [
             app.home_carousel_index,
             app.home_playlist_index,
         ],
         feature_hovered: app.home_feature_hovered,
-        hovered_preview_len: app
-            .home_feature_hovered
-            .and_then(|index| app.feature_preview(index))
-            .map(<[_]>::len),
         current_track: app.snapshot.current_track.as_ref().map(|track| track.id),
     }
 }
@@ -603,20 +852,11 @@ fn online_search_queue_tracks(
     )],
     route: &crate::plugin::abi::PluginRoute,
 ) -> Option<Arc<[crate::plugin::abi::RemoteTrack]>> {
-    if results.len() < 2
-        || !results
-            .iter()
-            .all(|(candidate, _)| same_online_route(candidate, route))
-    {
-        return None;
-    }
-    Some(
-        results
-            .iter()
-            .map(|(_, track)| track.clone())
-            .collect::<Vec<_>>()
-            .into(),
-    )
+    let tracks: Vec<_> = results.iter()
+        .filter(|(candidate, _)| same_online_route(candidate, route))
+        .map(|(_, track)| track.clone())
+        .collect();
+    (tracks.len() >= 2).then(|| tracks.into())
 }
 
 fn same_online_route(
@@ -628,12 +868,11 @@ fn same_online_route(
         && left.account_id == right.account_id
 }
 
-fn stage_ease_in_out_cubic(progress: f32) -> f32 {
-    let progress = progress.clamp(0.0, 1.0);
-    if progress < 0.5 {
-        4.0 * progress * progress * progress
+fn stage_transition_easing(target: f32) -> Easing {
+    if target >= 0.5 {
+        Easing::OutCubic
     } else {
-        1.0 - (-2.0 * progress + 2.0).powi(3) / 2.0
+        Easing::InOutCubic
     }
 }
 
@@ -653,7 +892,7 @@ struct LibraryPageRenderKey {
 
 fn library_page_render_key(app: &MusicApp) -> LibraryPageRenderKey {
     LibraryPageRenderKey {
-        active: app.page == AppPage::Library,
+        active: matches!(app.page, AppPage::Library | AppPage::Search),
         sidebar_collapsed: app.sidebar_collapsed,
         floating_transport: app.config.player_chrome.floating_transport,
         content_revision: app.ui_content_revision,
@@ -673,6 +912,7 @@ struct HomePage {
     /// Rebuild catalog aggregates only after a library content revision.
     /// GPUI layout invalidation of other widgets must not rescan all tracks.
     catalog_cache: Option<((u64, usize), home::HomeLibrarySummary)>,
+    cover_fades: home::CoverFades,
     last_viewport_width: Option<gpui::Pixels>,
     bounds_subscription: Option<Subscription>,
     _subscription: Subscription,
@@ -717,6 +957,7 @@ impl HomePage {
             last_key: initial_key,
             refresh_pending: false,
             catalog_cache: None,
+            cover_fades: Default::default(),
             last_viewport_width: None,
             bounds_subscription: None,
             _subscription: subscription,
@@ -733,6 +974,9 @@ fn sidebar_full_width(viewport_width: f32) -> f32 {
 }
 
 fn sidebar_visible_width(app: &MusicApp, viewport_width: f32, now: std::time::Instant) -> f32 {
+    if cfg!(target_os = "android") {
+        return 0.0;
+    }
     (sidebar_full_width(viewport_width) * app.sidebar_motion.sample(now)).round()
 }
 
@@ -747,8 +991,8 @@ fn header_brand_width(sidebar_width: f32) -> f32 {
 }
 pub(super) const APP_HEADER_HEIGHT: f32 = 56.0;
 // Share one visual axis without growing the title bar or shrinking its drag region.
-const APP_HEADER_TOP_PADDING: f32 = 8.0;
-const APP_HEADER_CAPTION_SIZE: f32 = 30.0;
+pub(super) const APP_HEADER_TOP_PADDING: f32 = 8.0;
+pub(super) const APP_HEADER_CAPTION_SIZE: f32 = 30.0;
 const APP_HEADER_SEARCH_INSET: f32 = 24.0;
 const APP_HEADER_BACK_WIDTH: f32 = 32.0;
 const APP_HEADER_CONTROL_GAP: f32 = 8.0;
@@ -796,7 +1040,7 @@ impl Render for HomePage {
             .1;
         let now = std::time::Instant::now();
         if self.last_key.active && app.sidebar_motion.deadline().is_some_and(|end| now < end) {
-            window.request_invalidation_for(cx.entity_id(), now + Duration::from_millis(16), cx);
+            window.request_animation_frame();
         }
         if self.last_key.active
             && app
@@ -804,14 +1048,18 @@ impl Render for HomePage {
                 .iter()
                 .any(|motion| motion.deadline().is_some_and(|deadline| now < deadline))
         {
-            window.request_invalidation_for(cx.entity_id(), now + Duration::from_millis(16), cx);
+            window.request_animation_frame();
         }
         if self.last_key.active && (app.home_carousel_motion.animates(now) || app.home_playlist_motion.animates(now)) {
-            window.request_invalidation_for(cx.entity_id(), now + Duration::from_millis(16), cx);
+            window.request_animation_frame();
         }
         let viewport_width = f32::from(window.viewport_size().width);
         let page_width = viewport_width - sidebar_visible_width(app, viewport_width, now);
-        home::render(app, &self.parent, cx, catalog, page_width, now)
+        let page = home::render(app, &self.parent, cx, catalog, &self.cover_fades, page_width, now);
+        if self.cover_fades.take_active() && self.last_key.active {
+            window.request_animation_frame();
+        }
+        page
     }
 }
 
@@ -875,7 +1123,8 @@ impl Render for LibraryPage {
         };
         let viewport_width = f32::from(window.viewport_size().width);
         let app = parent.read(cx);
-        let content_width = if matches!(app.library_tab, LibraryTab::Albums | LibraryTab::Artists) {
+        let content_width = if app.page == AppPage::Search
+            || matches!(app.library_tab, LibraryTab::Albums | LibraryTab::Artists | LibraryTab::Recent) {
             let now = std::time::Instant::now();
             let animating = app.sidebar_motion.deadline().is_some_and(|deadline| {
                 if deadline <= now {
@@ -894,7 +1143,7 @@ impl Render for LibraryPage {
         } else {
             viewport_width
         };
-        library_page::render(app, &self.parent, cx, content_width)
+        library_page::render(app, &self.parent, cx.weak_entity(), content_width)
     }
 }
 
@@ -935,6 +1184,8 @@ struct OnlinePlaylistPage {
     parent: WeakEntity<MusicApp>,
     last_key: OnlinePlaylistRenderKey,
     refresh_pending: bool,
+    last_viewport_width: Option<gpui::Pixels>,
+    bounds_subscription: Option<Subscription>,
     _subscription: Subscription,
 }
 
@@ -968,18 +1219,28 @@ impl OnlinePlaylistPage {
             parent: parent.downgrade(),
             last_key: initial_key,
             refresh_pending: false,
+            last_viewport_width: None,
+            bounds_subscription: None,
             _subscription: subscription,
         }
     }
 }
 
 impl Render for OnlinePlaylistPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.last_viewport_width = Some(window.viewport_size().width);
+        if self.bounds_subscription.is_none() {
+            self.bounds_subscription = Some(cx.observe_window_bounds(window, |page, window, cx| {
+                if page.last_key.active && page.last_viewport_width != Some(window.viewport_size().width) {
+                    cx.notify();
+                }
+            }));
+        }
         let Some(parent) = self.parent.upgrade() else {
             return div().into_any_element();
         };
         let app = parent.read(cx);
-        super::online_playlist::render(app, &self.parent, cx)
+        super::online_playlist::render(app, &self.parent, f32::from(window.viewport_size().width), cx)
     }
 }
 
@@ -997,55 +1258,21 @@ impl MusicApp {
     pub fn new(async_ready: bool) -> Self {
         let config_store = ConfigStore::discover()
             .unwrap_or_else(|_| ConfigStore::from_path(PathBuf::from("config.toml")));
-        Self::from_config_store(async_ready, config_store)
+        let base = config_store.path().parent().unwrap_or_else(|| std::path::Path::new("."));
+        let cache_root = config_store.load().unwrap_or_default().storage.active_cache_root(base);
+        Self::from_config_store(async_ready, config_store, cache_root, None)
     }
 
-    pub(crate) fn from_config_store(async_ready: bool, config_store: ConfigStore) -> Self {
+    pub(crate) fn from_config_store(
+        async_ready: bool,
+        config_store: ConfigStore,
+        active_cache_root: PathBuf,
+        mut startup_online_cache: Option<tokio::sync::oneshot::Receiver<crate::online_cache::OnlineCache>>,
+    ) -> Self {
         let config = config_store.load().unwrap_or_default();
-        let online_cache = if cfg!(test) {
-            crate::online_cache::OnlineCache::disabled()
-        } else {
-            config_store
-                .path()
-                .parent()
-                .map(crate::online_cache::OnlineCache::load)
-                .unwrap_or_else(crate::online_cache::OnlineCache::disabled)
-        };
-        let cached_online = online_cache.state();
-        let initial_user_playlists = cached_online
-            .user_playlists
-            .iter()
-            .map(|entry| (entry.route.clone(), entry.playlist.clone()))
-            .collect::<Vec<_>>();
-        let initial_playlist_views = cached_online
-            .playlist_views
-            .iter()
-            .map(|entry| {
-                (
-                    entry.key.clone(),
-                    OnlinePlaylistViewData {
-                        title: entry.view.title.clone(),
-                        subtitle: entry.view.subtitle.clone(),
-                        cover_url: entry.view.cover_url.clone(),
-                        tracks: entry.view.tracks.clone(),
-                        loading: false,
-                        route: entry.view.route.clone(),
-                    },
-                )
-            })
-            .collect::<HashMap<_, _>>();
-        let initial_playlist_view_order = cached_online
-            .playlist_views
-            .iter()
-            .map(|entry| entry.key.clone())
-            .collect::<VecDeque<_>>();
-        let cached_recent = cached_online.recent.clone();
-        let artwork_cache = config_store.path().parent().and_then(|parent| {
-            ArtworkCache::new(parent.join("cache").join("app").join("artwork")).ok()
-        });
-        let playback_cache = config_store.path().parent().and_then(|parent| {
-            PlaybackAssetCache::new(parent.join("cache").join("app").join("playback")).ok()
-        });
+        let cache = active_cache_root.join("app");
+        let artwork_cache = ArtworkCache::new(cache.join("artwork")).ok();
+        let playback_cache = PlaybackAssetCache::new(cache.join("playback")).ok();
         let library = config_store
             .path()
             .parent()
@@ -1067,11 +1294,6 @@ impl MusicApp {
         // register OS media callbacks. On Windows CI these can outlive their
         // test owners and crash the process with STATUS_ACCESS_VIOLATION.
         // AudioEngine has its own dedicated engine tests.
-        let output_devices = if cfg!(test) {
-            Vec::new()
-        } else {
-            AudioEngine::output_devices().unwrap_or_default()
-        };
         let (library_update_tx, library_update_rx) = std::sync::mpsc::channel();
         let (media_event_tx, media_event_rx) = std::sync::mpsc::channel();
         let system_media = if cfg!(test) {
@@ -1223,6 +1445,34 @@ impl MusicApp {
                 }
             }
         }
+        // By now the worker has had the whole native/window/audio preparation
+        // window. If still pending, render without blocking and adopt it later.
+        let online_cache = if let Some(receiver) = &mut startup_online_cache {
+            match receiver.try_recv() {
+                Ok(cache) => {
+                    startup_online_cache = None;
+                    cache
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    crate::online_cache::OnlineCache::disabled()
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    startup_online_cache = None;
+                    crate::online_cache::OnlineCache::disabled()
+                }
+            }
+        } else if cfg!(test) {
+            crate::online_cache::OnlineCache::disabled()
+        } else {
+            config_store.path().parent()
+                .map(crate::online_cache::OnlineCache::load)
+                .unwrap_or_else(crate::online_cache::OnlineCache::disabled)
+        };
+        let cached_online = online_cache.state();
+        let (has_online_plugins, home_restoring_provider, home_startup_account, home_cache_preview) =
+            startup_home_snapshot(&online_cache, cached_online.route.as_ref());
+        log_startup_home_snapshot(has_online_plugins, home_restoring_provider.as_deref(), home_cache_preview.is_some());
+        let cached_recent = cached_online.recent.clone();
         let onboarding = (config.onboarding == crate::settings::OnboardingStatus::Pending)
             .then(super::onboarding::Session::default);
         let mut app = Self {
@@ -1231,12 +1481,16 @@ impl MusicApp {
             config_store,
             config,
             online_cache,
+            startup_online_cache,
+            startup_cache_loading: false,
             library,
             engine,
             tracks,
             library_track_ids,
             track_index_by_id,
-            output_devices,
+            output_devices: cfg!(test).then(Vec::new),
+            output_devices_requested: false,
+            startup_reveal: Default::default(),
             page: AppPage::Home,
             navigation_history: route::BackStack::default(),
             library_tab: LibraryTab::Songs,
@@ -1245,8 +1499,6 @@ impl MusicApp {
             pre_mute_volume: None,
             pending_seek_target_ms: None,
             seek_flush_pending: false,
-            library_filter_generation: 0,
-            library_filter_pending: false,
             status: if async_ready {
                 "异步运行时已就绪".into()
             } else {
@@ -1257,6 +1509,18 @@ impl MusicApp {
             position_ms: initial_position,
             snapshot: initial_snapshot,
             playback_progress: None,
+            #[cfg(target_os = "android")]
+            mobile_capsule_progress: None,
+            #[cfg(target_os = "android")]
+            mobile_menu_open: false,
+            #[cfg(target_os = "android")]
+            mobile_auth_open: false,
+            #[cfg(target_os = "android")]
+            mobile_auth_password: false,
+            #[cfg(target_os = "android")]
+            mobile_auth_platform: None,
+            #[cfg(target_os = "android")]
+            mobile_auth_platform_menu: false,
             playback_time: None,
             artwork_order: initial_artworks.keys().copied().collect(),
             artwork_ready: HashSet::new(),
@@ -1357,17 +1621,38 @@ impl MusicApp {
             last_saved_position_ms: initial_position,
             last_saved_at: std::time::Instant::now(),
             config_save_dirty: false,
+            storage_picker_pending: false,
+            active_cache_root,
             last_config_save_at: std::time::Instant::now() - Duration::from_secs(1),
             ui_content_revision: 0,
             sessions_restored: false,
-            has_online_plugins: false,
+            has_online_plugins,
+            home_restoring_provider,
+            home_startup_account,
+            home_cache_preview,
+            home_sources: Vec::new(),
+            home_source_filter: None,
+            home_source_menu: false,
+            home_source_menu_epoch: 0,
+            home_sources_revision: 0,
+            home_mix_seed: {
+                use std::hash::BuildHasher;
+                std::collections::hash_map::RandomState::new().hash_one("home-discovery")
+            },
+            home_source_catalogs: Vec::new(),
+            home_source_attempts: HashSet::new(),
+            home_source_pending: HashSet::new(),
             online_authenticated: false,
-            online_daily_tracks: cached_online.daily_tracks.clone().into(),
-            online_playlists: cached_online.recommended_playlists.clone(),
-            online_user_playlists: initial_user_playlists,
-            online_new_tracks: cached_online.new_tracks.clone(),
+            online_daily_tracks: Vec::new().into(),
+            online_playlists: Vec::new(),
+            online_user_playlists: Vec::new(),
+            online_playlist_accounts: Vec::new(),
+            online_playlist_sync_generation: 0,
+            online_new_tracks: Vec::new(),
             online_route: cached_online.route.clone(),
             online_recommendations_loading: false,
+            online_recommendations_failed: false,
+            online_recommendation_generation: 0,
             home_carousel_index: 0,
             home_carousel_motion: home::CarouselMotion::default(),
             home_feature_hovered: None,
@@ -1380,8 +1665,12 @@ impl MusicApp {
             home_feature_previews: HashMap::new(),
             home_feature_preview_loading: HashSet::new(),
             online_search_results: Vec::new(),
+            warm_searches: cached_online.searches.clone().into(),
             online_search_loading: false,
-            online_search_route: None,
+            search_scope: SearchScope::Online,
+            search_scope_dropdown_open: false,
+            online_search_failed: false,
+            online_search_failed_providers: HashSet::new(),
             online_search_generation: 0,
             recent_plays: Vec::new(),
             online_playback_meta: initial_online_playback_meta,
@@ -1404,9 +1693,7 @@ impl MusicApp {
             online_like_loading_accounts: HashSet::new(),
             online_like_session_generation: 0,
             toast_stack: None,
-            online_playlist_cache: initial_playlist_views,
             online_playlist_request_generation: 0,
-            online_playlist_cache_order: initial_playlist_view_order,
             online_track_cache: initial_online_cache,
             online_remote_tracks: initial_online_remote_tracks,
             home_page: None,
@@ -1416,6 +1703,8 @@ impl MusicApp {
             active_online_playlist: None,
             online_playlist_queue: restored_online_playlist_queue,
             online_playlist_rollback: None,
+            service_account_details: Default::default(),
+            service_account_switch: Default::default(),
             sidebar_created_playlists_collapsed: false,
             sidebar_collected_playlists_collapsed: false,
             search_input: None,
@@ -1480,6 +1769,9 @@ impl MusicApp {
     }
 
     pub(crate) fn sync_online_service_state(&mut self, cx: &mut Context<Self>) {
+        // The startup snapshot is display-only. Switch to the authoritative
+        // account view at synchronization, never reuse it for another account.
+        self.home_cache_preview = None;
         let has_plugins = self.has_enabled_online_plugins();
         let is_auth = if has_plugins {
             self.check_online_authenticated()
@@ -1487,6 +1779,72 @@ impl MusicApp {
             false
         };
         let was_authenticated = self.online_authenticated;
+        if let Ok(services) = crate::plugin::accounts::service_summaries() {
+            use crate::plugin::accounts::PluginAccountSessionStatus as State;
+            let mut allowed = Vec::new();
+            let mut verified = Vec::new();
+            let mut playlist_verified = Vec::new();
+            let mut known = Vec::new();
+            for service in &services {
+                for provider in &service.providers {
+                    for account in &provider.accounts {
+                        let route = crate::plugin::abi::PluginRoute {
+                            plugin_id: service.plugin_id.clone(),
+                            provider_id: provider.provider_id.clone(),
+                            account_id: account.account_id.clone(),
+                            priority: account.priority,
+                            is_default: account.is_default,
+                        };
+                        if account.state != State::LoggedOut {
+                            known.push(route.clone());
+                        }
+                        if !service.enabled {
+                            continue;
+                        }
+                        if account.state == State::Authenticated {
+                            verified.push(route.clone());
+                            if account.capabilities.contains(&crate::plugin::abi::PluginCapability::Playlists) {
+                                playlist_verified.push(route.clone());
+                            }
+                        }
+                        if matches!(account.state, State::Authenticated | State::PendingValidation) {
+                            allowed.push(route);
+                        }
+                    }
+                }
+            }
+            self.online_cache.retain_accounts(&allowed);
+            let permitted = |route: &crate::plugin::abi::PluginRoute| {
+                allowed.iter().any(|candidate| same_online_route(candidate, route))
+            };
+            for entry in self.navigation_history.iter_mut() {
+                if entry.playlist.as_ref().is_some_and(|data| !permitted(&data.route)) {
+                    entry.playlist = None;
+                }
+            }
+            if self.active_online_playlist.as_ref().is_some_and(|data| !permitted(&data.route)) {
+                self.active_online_playlist = None;
+                self.online_playlist_request_generation = self.online_playlist_request_generation.wrapping_add(1);
+                self.online_playlist_view_revision = self.online_playlist_view_revision.wrapping_add(1);
+            }
+            self.warm_searches.retain(|entry| entry.routes.iter().all(|route| {
+                allowed.iter().any(|candidate| same_online_route(candidate, route))
+            }));
+            let active = self.online_route.as_ref().and_then(|route| verified.iter()
+                .find(|candidate| same_online_route(candidate, route)).cloned());
+            if active.is_none() || self.online_daily_tracks.is_empty() {
+                self.online_route = active.or_else(|| verified.first().cloned());
+                let catalog = self.online_route.as_ref().and_then(|route| self.online_cache.catalog_for(route));
+                self.apply_warm_catalog(catalog);
+            }
+            self.sync_home_sources(&services);
+            self.online_cache.retain_saved_playlist_accounts(&known);
+            if self.online_playlist_accounts != playlist_verified {
+                self.online_playlist_accounts = playlist_verified;
+                self.online_user_playlists = self.online_cache.saved_playlists(&self.online_playlist_accounts);
+                self.refresh_saved_online_playlists(false, cx);
+            }
+        }
         self.online_like_session_generation = self.online_like_session_generation.wrapping_add(1);
         self.online_like_loaded_accounts.clear();
         self.online_like_loading_accounts.clear();
@@ -1502,7 +1860,6 @@ impl MusicApp {
         if was_authenticated && !is_auth {
             self.cancel_online_preload_tasks();
             self.online_audio_cache.clear();
-            self.online_cache.clear();
         }
 
         if !has_plugins {
@@ -1520,6 +1877,14 @@ impl MusicApp {
                 self.show_page(AppPage::Library, cx);
             }
         }
+        if self.page == AppPage::Search {
+            self.trigger_online_search(self.search.clone(), cx);
+        } else {
+            self.online_search_generation = self.online_search_generation.wrapping_add(1);
+        }
+        if self.page == AppPage::Home && is_auth {
+            self.refresh_home_other_sources(cx);
+        }
         self.bump_ui_content_revision();
         cx.notify();
     }
@@ -1531,6 +1896,11 @@ impl MusicApp {
     ) {
         if matches!(modal, super::components::modal::GlobalModal::TrackInfo) {
             self.track_info_scroll = gpui::ScrollHandle::new();
+        }
+        #[cfg(target_os = "android")]
+        if matches!(modal, super::components::modal::GlobalModal::ServiceAuth) {
+            self.open_mobile_auth(cx);
+            return;
         }
         self.active_modal = Some(modal);
         cx.notify();
@@ -1670,7 +2040,7 @@ impl MusicApp {
         }
         let linear = now.saturating_duration_since(started_at).as_secs_f32()
             / self.stage_transition_duration.as_secs_f32();
-        let eased = stage_ease_in_out_cubic(linear);
+        let eased = stage_transition_easing(self.stage_transition_to).sample(linear);
         self.stage_transition_from + (self.stage_transition_to - self.stage_transition_from) * eased
     }
 
@@ -1750,9 +2120,9 @@ impl MusicApp {
 
         self.stage_progress = self.stage_transition_to;
         self.stage_animating = false;
-        self.stage_transition_started_at = None;
         self.stage_transition_start_armed = false;
         if self.stage_progress <= 0.001 {
+            self.stage_transition_started_at = None;
             self.finalize_stage_close_route(cx);
         }
     }
@@ -2494,6 +2864,7 @@ impl MusicApp {
             page,
             tab: self.library_tab,
             query: self.search.clone(),
+            search_scope: self.search_scope.clone(),
             workspace: settings_page::workspace(),
             home_offset: self.home_scroll.offset(),
             playlist: (page == AppPage::OnlinePlaylist)
@@ -2504,6 +2875,14 @@ impl MusicApp {
     }
 
     fn display_base_page(&mut self, page: AppPage, cx: &mut Context<Self>) {
+        if self.base_page() == AppPage::Search && page != AppPage::Search {
+            self.search_scope_dropdown_open = false;
+            self.online_search_generation = self.online_search_generation.wrapping_add(1);
+            self.online_search_loading = false;
+        }
+        if page != AppPage::Home {
+            self.home_source_menu = false;
+        }
         self.previous_page = page;
         self.page = page;
         if self.stage_open || self.stage_animating {
@@ -2511,6 +2890,111 @@ impl MusicApp {
         }
         route::navigate_to(cx, page);
         cx.notify();
+    }
+
+    pub(super) fn toggle_home_sources(&mut self, cx: &mut Context<Self>) {
+        self.home_source_menu = !self.home_source_menu;
+        if self.home_source_menu {
+            self.home_source_menu_epoch = self.home_source_menu_epoch.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_home_source(&mut self, filter: Option<(String, String)>, cx: &mut Context<Self>) {
+        self.home_source_menu = false;
+        if self.home_source_filter != filter {
+            self.home_source_filter = filter;
+            self.home_carousel_index = 0;
+            self.home_carousel_motion = home::CarouselMotion::default();
+            self.home_playlist_index = 0;
+            self.home_playlist_motion = home::CarouselMotion::default();
+            self.set_home_feature_hover(None);
+            self.home_feature_motion = std::array::from_fn(|_| {
+                theme::SampledMotion::new(theme::DURATION_FACE, theme::ease_out_cubic, false)
+            });
+            self.home_sources_revision = self.home_sources_revision.wrapping_add(1);
+            self.home_scroll.set_offset(gpui::Point::default());
+        }
+        self.refresh_home_other_sources(cx);
+        cx.notify();
+    }
+
+    fn sync_home_sources(&mut self, services: &[crate::plugin::accounts::PluginServiceSummary]) {
+        let sources = home::platform_sources(services, self.online_route.as_ref());
+        if self.home_sources != sources {
+            self.home_sources = sources;
+            if self.home_sources.len() < 2 {
+                self.home_source_filter = None;
+                self.home_source_menu = false;
+            }
+            let valid = self.home_sources.iter().map(|source| home::route_identity(&source.route)).collect::<HashSet<_>>();
+            self.home_source_attempts.retain(|key| valid.contains(key));
+            self.home_source_pending.retain(|key| valid.contains(key));
+            self.home_source_catalogs.retain(|catalog| valid.contains(&home::route_identity(&catalog.route)));
+            if self.home_source_filter.as_ref().is_some_and(|filter|
+                !self.home_sources.iter().any(|source| &source.key() == filter))
+            {
+                self.home_source_filter = None;
+            }
+            self.home_sources_revision = self.home_sources_revision.wrapping_add(1);
+        }
+    }
+
+    fn refresh_home_other_sources(&mut self, cx: &mut Context<Self>) {
+        // Only one account per provider belongs in the discovery feed. Display the
+        // exact cached scope and load secondary feeds without changing the playback route.
+        let mut queue = Vec::new();
+        for source in &self.home_sources {
+            let route = &source.route;
+            if self.online_route.as_ref().is_some_and(|primary| same_online_route(primary, route)) {
+                continue;
+            }
+            let key = home::route_identity(route);
+            if !self.home_source_attempts.insert(key.clone()) {
+                continue;
+            }
+            let cached = self.online_cache.catalog_for(route);
+            let refresh = DiscoveryRefresh::for_catalog(cached.as_ref(), false);
+            if let Some(cached) = cached {
+                self.home_source_catalogs.retain(|old| !same_online_route(&old.route, route));
+                self.home_source_catalogs.push(cached);
+            }
+            if refresh.any() {
+                self.home_source_pending.insert(key);
+                queue.push((route.clone(), refresh));
+            }
+            self.home_sources_revision = self.home_sources_revision.wrapping_add(1);
+        }
+        if queue.is_empty() {
+            return;
+        }
+        let task = Tokio::spawn_result(cx, async move {
+            let mut results = Vec::with_capacity(queue.len());
+            for (route, refresh) in queue {
+                let patch = fetch_home_catalog(&route, refresh).await;
+                results.push((route, patch));
+            }
+            Ok::<_, anyhow::Error>(results)
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(results) = task.await {
+                let _ = this.update(cx, |app, cx| {
+                    for (route, patch) in results {
+                        if !app.home_source_pending.remove(&home::route_identity(&route))
+                            || !app.home_sources.iter().any(|source| same_online_route(&source.route, &route))
+                        {
+                            continue;
+                        }
+                        if let Some((catalog, _)) = app.online_cache.update_catalog(&route, patch) {
+                            app.home_source_catalogs.retain(|old| !same_online_route(&old.route, &route));
+                            app.home_source_catalogs.push(catalog);
+                        }
+                    }
+                    app.home_sources_revision = app.home_sources_revision.wrapping_add(1);
+                    cx.notify();
+                });
+            }
+        }).detach();
     }
 
     pub(crate) fn show_page(&mut self, page: AppPage, cx: &mut Context<Self>) {
@@ -2521,7 +3005,11 @@ impl MusicApp {
         if self.base_page() != page {
             self.remember_navigation();
         }
+        self.home_source_menu = false;
         self.display_base_page(page, cx);
+        if page == AppPage::Home && self.online_authenticated {
+            self.refresh_home_other_sources(cx);
+        }
     }
 
     pub(crate) fn show_settings_workspace(
@@ -2529,6 +3017,11 @@ impl MusicApp {
         workspace: settings_page::SettingsWorkspace,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "android")]
+        if workspace == settings_page::SettingsWorkspace::Authentication {
+            self.open_mobile_auth(cx);
+            return;
+        }
         if self.base_page() != AppPage::Settings || settings_page::workspace() != workspace {
             self.remember_navigation();
         }
@@ -2549,8 +3042,9 @@ impl MusicApp {
         if previous.page == AppPage::Home {
             self.home_scroll.set_offset(previous.home_offset);
         }
-        let query_changed = self.search != previous.query;
         self.search = previous.query;
+        self.search_scope = previous.search_scope;
+        self.search_scope_dropdown_open = false;
         if let Some(input) = &self.search_input {
             input.update(cx, |input, cx| input.set_value(self.search.clone(), cx));
         }
@@ -2571,7 +3065,7 @@ impl MusicApp {
             self.online_playlist_view_revision = self.online_playlist_view_revision.wrapping_add(1);
         }
         self.display_base_page(previous.page, cx);
-        if query_changed {
+        if previous.page == AppPage::Search {
             self.trigger_online_search(self.search.clone(), cx);
         }
         self.notify_library_surface(cx);
@@ -2613,6 +3107,7 @@ impl MusicApp {
         self.begin_stage_transition(false, cx);
         crate::audio::visualizer::set_enabled(false);
         crate::audio::visualizer::set_fluid_enabled(false);
+        crate::audio::visualizer::set_mechanical_enabled(false);
         self.stage_last_mouse_pos = None;
         self.stage_suppress_wake_until = None;
         cx.notify();
@@ -2633,8 +3128,9 @@ impl MusicApp {
 
     pub(crate) fn toggle_stage_translation(&mut self, cx: &mut Context<Self>) {
         self.config.stage.lyrics.show_translation = !self.config.stage.lyrics.show_translation;
-        // The capsule is rendered by StagePlayerView. Let the parent render
-        // synchronize it after this child's input dispatch has unwound.
+        // Update the lyric entity now; let the parent render refresh its capsule
+        // after this child's input dispatch has unwound.
+        stage_lyrics::sync_if_created(self, cx);
         self.stage_last_user_activity = std::time::Instant::now();
         self.save_config();
         cx.notify();
@@ -2656,6 +3152,18 @@ impl MusicApp {
     ) {
         self.config.stage.lyrics.motion = motion;
         self.update_stage_settings(cx);
+    }
+
+    pub(crate) fn toggle_stage_lyric_effect(
+        &mut self,
+        effect: crate::settings::StageLyricEffect,
+        cx: &mut Context<Self>,
+    ) {
+        self.config.stage.lyrics.effects.toggle(effect);
+        stage_lyrics::sync_if_created(self, cx);
+        self.stage_last_user_activity = std::time::Instant::now();
+        self.save_config();
+        cx.notify();
     }
 
     pub(crate) fn toggle_floating_transport(&mut self, cx: &mut Context<Self>) {
@@ -3007,10 +3515,9 @@ impl MusicApp {
         None
     }
 
-    /// 在线歌单视图缓存写入：FIFO 上限驱逐，防止会话内无界增长。
-    fn cache_online_playlist_view(&mut self, key: String, data: OnlinePlaylistViewData) {
+    fn cache_online_playlist_view(&self, key: String, data: &OnlinePlaylistViewData) {
         self.online_cache.cache_playlist_view(
-            key.clone(),
+            key,
             crate::online_cache::CachedPlaylistView {
                 title: data.title.clone(),
                 subtitle: data.subtitle.clone(),
@@ -3018,15 +3525,6 @@ impl MusicApp {
                 tracks: data.tracks.clone(),
                 route: data.route.clone(),
             },
-        );
-        if !self.online_playlist_cache.contains_key(&key) {
-            self.online_playlist_cache_order.push_back(key.clone());
-        }
-        self.online_playlist_cache.insert(key, data);
-        evict_fifo_map(
-            &mut self.online_playlist_cache,
-            &mut self.online_playlist_cache_order,
-            MAX_ONLINE_PLAYLIST_CACHE,
         );
     }
 
@@ -3305,7 +3803,7 @@ impl MusicApp {
         self.snapshot.state = PlaybackState::Stopped;
         self.snapshot.position_ms = 0;
         self.position_ms = 0;
-        self.config.position_ms = 0;
+        self.set_persistent_position(0);
         app_ui_events::emit_music(
             cx,
             app_ui_events::AppUiEvent::PlaybackStateChanged(PlaybackState::Stopped),
@@ -3336,7 +3834,7 @@ impl MusicApp {
         self.seeking = false;
         self.snapshot.position_ms = 0;
         self.position_ms = 0;
-        self.config.position_ms = 0;
+        self.set_persistent_position(0);
     }
 
     pub(crate) fn record_recent_play(&mut self, track: &Track) {
@@ -3927,7 +4425,7 @@ impl MusicApp {
                     (self.snapshot.position_ms as i64 + delta_ms).clamp(0, duration.max(0)) as u64;
                 self.snapshot.position_ms = next;
                 self.position_ms = next;
-                self.config.position_ms = next;
+                self.set_persistent_position(next);
                 self.send(PlayerCommand::Seek(Duration::from_millis(next)));
                 self.pending_seek_target_ms = Some(next);
                 self.schedule_seek_flush(cx);
@@ -3939,7 +4437,7 @@ impl MusicApp {
                 self.pending_seek_target_ms = Some(next);
                 self.snapshot.position_ms = next;
                 self.position_ms = next;
-                self.config.position_ms = next;
+                self.set_persistent_position(next);
                 self.notify_transport_position_surfaces(cx);
             }
         }
@@ -4047,7 +4545,8 @@ impl MusicApp {
             .as_ref()
             .map_or(0, |track| track.id);
         let palette = self.artwork_palettes.get(&track_id).cloned();
-        let stage_visible = self.stage_open || self.stage_progress > 0.001;
+        let stage_visible = (self.stage_open || self.stage_progress > 0.001)
+            && self.config.stage.background == crate::settings::StageBackground::Fluid;
         let dynamic = self.config.dynamic_blur;
         let blur_radius = self.config.blur_radius;
         let fluid_color = self.config.stage.fluid_color;
@@ -4064,6 +4563,23 @@ impl MusicApp {
                 cx,
             );
         });
+    }
+
+    pub(crate) fn set_stage_background(
+        &mut self,
+        background: crate::settings::StageBackground,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.stage.background != background {
+            self.config.stage.background = background;
+            if background == crate::settings::StageBackground::Mechanical {
+                crate::audio::visualizer::set_fluid_enabled(false);
+                crate::audio::visualizer::set_enabled(false);
+            } else {
+                crate::audio::visualizer::set_mechanical_enabled(false);
+            }
+            self.update_stage_settings(cx);
+        }
     }
 
     pub(crate) fn toggle_blur(&mut self, cx: &mut Context<Self>) {
@@ -4095,6 +4611,28 @@ impl MusicApp {
 
     pub(crate) fn adjust_blur_radius(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.set_blur_radius(self.config.blur_radius + delta, cx);
+    }
+
+    fn request_output_devices(&mut self, cx: &mut Context<Self>) {
+        if self.output_devices.is_some() || self.output_devices_requested {
+            return;
+        }
+        self.output_devices_requested = true;
+        let task = Tokio::spawn_result(cx, async {
+            tokio::task::spawn_blocking(AudioEngine::output_devices).await?
+        });
+        cx.spawn(async move |this, cx| {
+            let devices = task.await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "音频输出设备列表读取失败");
+                Vec::new()
+            });
+            let _ = this.update(cx, |app, cx| {
+                app.output_devices = Some(devices);
+                app.output_devices_requested = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn set_output_device(&mut self, device: String, cx: &mut Context<Self>) {
@@ -4153,6 +4691,111 @@ impl MusicApp {
         .detach();
     }
 
+    pub(crate) fn storage_directory(&self, kind: crate::settings::StorageDirectory) -> PathBuf {
+        use crate::settings::StorageDirectory;
+        let base = self.config_store.path().parent().unwrap_or_else(|| std::path::Path::new("."));
+        match kind {
+            StorageDirectory::Downloads => self.config.storage.download_root(base),
+            StorageDirectory::Cache => self.config.storage.cache_root(base),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn choose_storage_directory(
+        &mut self, _: crate::settings::StorageDirectory, cx: &mut Context<Self>,
+    ) {
+        self.status = "Android 使用应用私有目录管理缓存和下载".into();
+        cx.notify();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn choose_storage_directory(
+        &mut self,
+        kind: crate::settings::StorageDirectory,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::settings::{StorageDirectory, StorageSettings};
+        if self.storage_picker_pending {
+            return;
+        }
+        self.storage_picker_pending = true;
+        let current = self.storage_directory(kind);
+        let dialog_home = current.clone();
+        let default_cache = self.config_store.path().parent()
+            .unwrap_or_else(|| std::path::Path::new(".")).join("cache");
+        let task = Tokio::spawn_result(cx, async move {
+            let initial = tokio::task::spawn_blocking(move || {
+                if dialog_home.is_dir() {
+                    Some(dialog_home)
+                } else {
+                    dialog_home.parent().filter(|parent| parent.is_dir()).map(std::path::Path::to_owned)
+                }
+            }).await?;
+            let mut dialog = rfd::AsyncFileDialog::new();
+            if let Some(initial) = initial {
+                dialog = dialog.set_directory(initial);
+            }
+            let Some(folder) = dialog.pick_folder().await else {
+                return Ok(None);
+            };
+            let folder = folder.path().to_path_buf();
+            let selected = tokio::task::spawn_blocking({
+                let default_cache = default_cache.clone();
+                move || StorageSettings::resolve_selection(kind, folder, &default_cache)
+            }).await??;
+            Ok(Some((selected, default_cache)))
+        });
+        cx.spawn(async move |this, cx| {
+            let selected = task.await;
+            let _ = this.update(cx, |app, cx| match selected {
+                Ok(Some((path, default_cache))) if path != current => {
+                    let previous = app.config.storage.clone();
+                    app.config.storage.set_directory(kind, path, &default_cache);
+                    let store = app.config_store.clone();
+                    let config = app.config_save_snapshot();
+                    let ticket = store.reserve_write();
+                    let task = Tokio::spawn_result(cx, async move {
+                        tokio::task::spawn_blocking(move || store.save_reserved(&config, ticket)).await?
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let saved = task.await;
+                        let _ = this.update(cx, |app, cx| {
+                            app.storage_picker_pending = false;
+                            if let Err(error) = saved {
+                                app.config.storage = previous;
+                                app.save_config();
+                                app.show_toast(ToastKind::Error,
+                                    crate::i18n::text("storage-save-error", "目录更改未保存"),
+                                    format!("{error:#}"), cx);
+                                return;
+                            }
+                            let message = match kind {
+                                StorageDirectory::Downloads => crate::i18n::text("storage-download-saved", "已保存下载目录。"),
+                                StorageDirectory::Cache if app.storage_directory(kind) != app.active_cache_root => crate::i18n::text("storage-cache-restart", "重启后启用新缓存目录，旧文件不会移动或删除。"),
+                                StorageDirectory::Cache => crate::i18n::text("storage-cache-saved", "当前缓存目录已保存。"),
+                            };
+                            app.show_toast(ToastKind::Success,
+                                crate::i18n::text("storage-saved", "目录已保存"), message, cx);
+                        });
+                    }).detach();
+                }
+                Ok(_) => app.storage_picker_pending = false,
+                Err(error) => {
+                    app.storage_picker_pending = false;
+                    app.show_toast(ToastKind::Error,
+                        crate::i18n::text("storage-folder-error", "无法使用该目录"),
+                        format!("{error:#}"), cx);
+                }
+            });
+        }).detach();
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        self.choose_audio_files(cx);
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn choose_folder(&mut self, cx: &mut Context<Self>) {
         if self.scan_in_progress {
             return;
@@ -4235,7 +4878,8 @@ impl MusicApp {
         self.scan_in_progress = true;
         self.last_scan = None;
         self.status = if english { "Choose audio files…" } else { "等待选择音频文件…" }.into();
-        let task = Tokio::spawn_result(cx, super::local_import::pick_audio_files(library));
+        let import = super::local_import::pick_audio_files(cx, library);
+        let task = Tokio::spawn_result(cx, import);
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -4255,10 +4899,22 @@ impl MusicApp {
                         }
                         this.apply_scan(report, cx);
                         this.status = status;
+                        if cfg!(target_os = "android") {
+                            let kind = if this.last_scan.as_ref().is_some_and(|scan| scan.failed > 0) {
+                                ToastKind::Error
+                            } else {
+                                ToastKind::Success
+                            };
+                            this.show_toast(kind, crate::i18n::text("mobile-import-audio", "导入歌曲"), this.status.clone(), cx);
+                        }
                     }
                     Ok(None) => this.status = if english { "File selection canceled" } else { "已取消选择文件" }.into(),
                     Err(error) => {
                         this.status = if english { format!("Import failed: {error:#}") } else { format!("导入失败：{error:#}") };
+                        if cfg!(target_os = "android") {
+                            this.show_toast(ToastKind::Error,
+                                crate::i18n::text("mobile-import-audio", "导入歌曲"), this.status.clone(), cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -4296,21 +4952,6 @@ impl MusicApp {
         })
         .detach();
         cx.notify();
-    }
-
-    pub(crate) fn update_search(&mut self, key: &str, cx: &mut Context<Self>) {
-        if key == "backspace" {
-            self.search.pop();
-        } else if key.len() == 1 && !key.chars().next().is_some_and(char::is_control) {
-            self.search.push_str(key);
-        }
-        let query = self.search.clone();
-        self.trigger_online_search(query, cx);
-        if self.page == AppPage::Library && self.library_page.is_some() {
-            self.notify_library_surface(cx);
-        } else {
-            cx.notify();
-        }
     }
 
     fn apply_scan(&mut self, report: ScanReport, cx: &mut Context<MusicApp>) {
@@ -4419,18 +5060,41 @@ impl MusicApp {
         }
     }
 
-    fn flush_config_save(&mut self) {
-        let store = self.config_store.clone();
+    fn uses_persistent_track(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if self.snapshot.current_track.as_ref().is_some_and(|track| android::is_external_audio(track.id)) {
+            return false;
+        }
+        true
+    }
+
+    fn set_persistent_position(&mut self, position_ms: u64) {
+        if self.uses_persistent_track() {
+            self.config.position_ms = position_ms;
+        }
+    }
+
+    fn config_save_snapshot(&self) -> crate::settings::AppConfig {
         let mut config = self.config.clone();
+        if !self.uses_persistent_track() {
+            return config;
+        }
         config.position_ms = self.position_ms;
         if let Some(track) = &self.snapshot.current_track {
             config.current_track = Some(track.id);
             config.last_played_track = Some(crate::settings::SavedTrackInfo::from(track));
         }
+        config
+    }
+
+    fn flush_config_save(&mut self) {
+        let store = self.config_store.clone();
+        let config = self.config_save_snapshot();
+        let ticket = store.reserve_write();
         self.config_save_dirty = false;
         self.last_config_save_at = std::time::Instant::now();
         let _ = crate::runtime::spawn_blocking(move || {
-            let _ = store.save(&config);
+            let _ = store.save_reserved(&config, ticket);
         });
     }
 
@@ -4450,32 +5114,131 @@ impl MusicApp {
     }
 
     fn ensure_plugin_sessions_restored(&mut self, cx: &mut Context<Self>) {
+        if self.startup_cache_loading {
+            return;
+        }
+        if let Some(receiver) = self.startup_online_cache.take() {
+            self.startup_cache_loading = true;
+            cx.spawn(async move |this, cx| {
+                let loaded = receiver.await;
+                let _ = this.update(cx, |app, cx| {
+                    app.startup_cache_loading = false;
+                    if let Ok(cache) = loaded {
+                        cache.merge_recent_during_startup(app.online_cache.state().recent);
+                        let data = cache.state();
+                        app.online_cache = cache;
+                        app.hydrate_recent_cache(data.recent);
+                        // A manual login/route change while reading the cache
+                        // takes priority over the last-run preference.
+                        if !app.online_authenticated && !app.home_carousel_preview {
+                            let (has_plugins, label, account, preview) =
+                                startup_home_snapshot(&app.online_cache, data.route.as_ref());
+                            app.has_online_plugins = has_plugins;
+                            app.online_route = data.route;
+                            app.warm_searches = data.searches.into();
+                            app.home_restoring_provider = label;
+                            app.home_startup_account = account;
+                            app.home_cache_preview = preview;
+                            log_startup_home_snapshot(has_plugins, app.home_restoring_provider.as_deref(), app.home_cache_preview.is_some());
+                        }
+                        app.bump_ui_content_revision();
+                        cx.notify();
+                    }
+                    app.ensure_plugin_sessions_restored(cx);
+                });
+            }).detach();
+            return;
+        }
         if self.sessions_restored || self.home_carousel_preview {
             return;
         }
         self.sessions_restored = true;
-        let task = Tokio::spawn_result(cx, async move {
-            if let Some(frontend) = crate::plugin::frontend::global() {
-                let results = frontend.restore_all_pending_accounts().await;
-                let restored = results
-                    .iter()
-                    .filter(|(_, res)| matches!(res, Ok(true)))
-                    .count();
-                Ok(restored)
-            } else {
-                Ok(0)
+
+        if let Some(preview) = &self.home_cache_preview {
+            let urls = preview.cover_urls();
+            if !urls.is_empty() {
+                let warm = Tokio::spawn_result(cx, async move {
+                    Ok(tokio::task::spawn_blocking(move || {
+                        urls.iter().filter(|url| super::image_cache::load_disk_cached(url).is_some()).count()
+                    }).await?)
+                });
+                cx.spawn(async move |this, cx| {
+                    if warm.await.unwrap_or(0) > 0 {
+                        let _ = this.update(cx, |app, cx| {
+                            app.bump_ui_content_revision();
+                            cx.notify();
+                        });
+                    }
+                }).detach();
             }
+        }
+        let preferred = self.home_startup_account.take();
+        let mut waiting_for_preferred = preferred.is_some();
+        let (send, mut recv) = tokio::sync::mpsc::channel(4);
+        let startup = Tokio::spawn_result(cx, async move {
+            if let Some(frontend) = crate::plugin::frontend::global() {
+                frontend.restore_startup_accounts(preferred, send).await;
+            }
+            Ok(())
         });
         cx.spawn(async move |this, cx| {
-            let _ = task.await;
+            let elapsed = std::time::Instant::now();
+            let mut any_validated = false;
+            let mut home_published = false;
+            let mut unpublished_success = false;
+            while let Some(outcome) = recv.recv().await {
+                if outcome.preferred {
+                    waiting_for_preferred = false;
+                    if !outcome.validated && !home_published {
+                        let _ = this.update(cx, |app, cx| {
+                            if app.home_cache_preview.take().is_some() {
+                                app.bump_ui_content_revision();
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+                any_validated |= outcome.validated;
+                unpublished_success |= outcome.validated;
+                if !home_published && !waiting_for_preferred && any_validated {
+                    let updated = this.update(cx, |app, cx| {
+                        if app.home_carousel_preview {
+                            return false;
+                        }
+                        app.home_restoring_provider = None;
+                        app.sync_online_service_state(cx);
+                        if app.online_authenticated {
+                            tracing::debug!(
+                                target: "yinqidao_plugin_perf",
+                                elapsed_ms = elapsed.elapsed().as_millis() as u64,
+                                "startup home account ready"
+                            );
+                            app.refresh_online_recommendations(cx);
+                        }
+                        app.online_authenticated
+                    });
+                    let Ok(published) = updated else { return };
+                    home_published = published;
+                    unpublished_success = false;
+                }
+            }
+            let _ = startup.await;
             let _ = this.update(cx, |app, cx| {
                 if app.home_carousel_preview {
                     return;
                 }
-                app.sync_online_service_state(cx);
-                if app.online_authenticated {
-                    app.refresh_online_recommendations(cx);
+                if !home_published || unpublished_success {
+                    app.home_restoring_provider = None;
+                    app.sync_online_service_state(cx);
+                    if !home_published && app.online_authenticated {
+                        app.refresh_online_recommendations(cx);
+                    }
                 }
+                tracing::debug!(
+                    authenticated = app.online_authenticated,
+                    elapsed_ms = elapsed.elapsed().as_millis() as u64,
+                    "音栖岛首屏会话恢复结束"
+                );
             });
         })
         .detach();
@@ -5091,7 +5854,7 @@ impl MusicApp {
     }
 
     pub(crate) fn notify_library_surface(&mut self, cx: &mut Context<Self>) {
-        if self.page == AppPage::Library
+        if matches!(self.page, AppPage::Library | AppPage::Search)
             && let Some(page) = self.library_page.clone()
         {
             page.update(cx, |_, page_cx| page_cx.notify());
@@ -5104,7 +5867,7 @@ impl MusicApp {
         }
         match self.page {
             AppPage::Home => self.notify_home_surface(cx),
-            AppPage::Library => self.notify_library_surface(cx),
+            AppPage::Library | AppPage::Search => self.notify_library_surface(cx),
             AppPage::OnlinePlaylist => self.notify_online_playlist_surface(cx),
             _ => {}
         }
@@ -5173,6 +5936,7 @@ impl MusicApp {
         self.notify_online_playlist_surface(cx);
     }
 
+
     pub(crate) fn load_and_show_online_playlist(
         &mut self,
         route: crate::plugin::abi::PluginRoute,
@@ -5182,117 +5946,162 @@ impl MusicApp {
         cover_url: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        // Collection IDs can collide across plugins, accounts and collection kinds.
-        let cache_key = format!(
-            "collection:{}:{}:{}:{:?}:{}",
-            route.plugin_id,
-            route.provider_id,
-            route.account_id,
-            collection.kind,
-            collection.source_id
+        let cache_key = crate::online_cache::scoped_playlist_key(
+            "collection",
+            &route,
+            &format!("{:?}:{}", collection.kind, collection.source_id),
         );
-        if let Some(cached) = self.online_playlist_cache.get(&cache_key).cloned() {
-            self.show_online_playlist_detail(cached, cx);
-            return;
-        }
-
-        self.show_online_playlist_detail(
-            OnlinePlaylistViewData {
-                title: title.clone(),
-                subtitle: subtitle.clone(),
-                cover_url: cover_url.clone(),
-                tracks: Vec::new(),
-                loading: true,
-                route: route.clone(),
+        let placeholder = OnlinePlaylistViewData {
+            title,
+            subtitle,
+            cover_url,
+            tracks: Vec::new(),
+            loading: true,
+            route,
+        };
+        let mut fresh = placeholder.clone();
+        self.load_cached_online_playlist(
+            cache_key,
+            placeholder,
+            async move {
+                let frontend = crate::plugin::frontend::global()
+                    .ok_or_else(|| anyhow!("plugin frontend unavailable"))?;
+                fresh.tracks = frontend
+                    .collection_tracks(&fresh.route, &collection, 0, 100)
+                    .await?;
+                fresh.loading = false;
+                Ok(fresh)
             },
             cx,
         );
+    }
 
-        let request_generation = self.online_playlist_request_generation;
-        let c_key = cache_key.clone();
-        let c_title = title.clone();
-        let c_subtitle = subtitle.clone();
-        let c_cover = cover_url.clone();
-        let task = Tokio::spawn_result(cx, async move {
-            let frontend =
-                crate::plugin::frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
-            let tracks = frontend
-                .collection_tracks(&route, &collection, 0, 100)
-                .await?;
-            Ok((route, tracks))
-        });
-
-        cx.spawn(async move |this, cx| match task.await {
-            Ok((route, tracks)) => {
-                let _ = this.update(cx, |app, cx| {
-                    let view_data = OnlinePlaylistViewData {
-                        title: c_title,
-                        subtitle: c_subtitle,
-                        cover_url: c_cover,
-                        tracks,
-                        loading: false,
-                        route,
-                    };
-                    Self::prefetch_online_playlist_images(&view_data, cx);
-                    app.cache_online_playlist_view(c_key, view_data.clone());
-                    for entry in app.navigation_history.iter_mut() {
-                        if entry.page == AppPage::OnlinePlaylist && entry.playlist_request == request_generation {
-                            entry.playlist = Some(view_data.clone());
+    fn load_cached_online_playlist(
+        &mut self,
+        cache_key: String,
+        placeholder: OnlinePlaylistViewData,
+        fetch: impl Future<Output = Result<OnlinePlaylistViewData>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let route = placeholder.route.clone();
+        self.show_online_playlist_detail(placeholder, cx);
+        let generation = self.online_playlist_request_generation;
+        let reader = self.online_cache.playlist_views();
+        cx.spawn(async move |this, cx| -> Result<()> {
+            if let Some(reader) = reader {
+                let key = cache_key.clone();
+                let cached = Tokio::spawn_result(cx, async move {
+                    tokio::task::spawn_blocking(move || reader.read(&key, &route)).await?
+                })
+                .await;
+                match cached {
+                    Ok(Some((view, fresh))) => {
+                        let still_active = this.update(cx, |app, cx| {
+                            app.apply_online_playlist_result(
+                                generation,
+                                OnlinePlaylistViewData {
+                                    title: view.title,
+                                    subtitle: view.subtitle,
+                                    cover_url: view.cover_url,
+                                    tracks: view.tracks,
+                                    loading: false,
+                                    route: view.route,
+                                },
+                                cx,
+                            )
+                        })?;
+                        if fresh || !still_active {
+                            return Ok(());
                         }
                     }
-                    if app.online_playlist_request_generation == request_generation
-                        && app.active_online_playlist.as_ref().is_some_and(|active| {
-                            active.title == view_data.title
-                                && same_online_route(&active.route, &view_data.route)
-                        })
-                    {
-                        app.focus_online_playlist_on_current(&view_data);
-                        app.active_online_playlist = Some(view_data);
-                        app.online_playlist_view_revision =
-                            app.online_playlist_view_revision.wrapping_add(1);
-                    }
-                    app.notify_online_playlist_surface(cx);
-                });
+                    Err(error) => tracing::debug!(%error, "在线歌单缓存不可用"),
+                    Ok(None) => {}
+                }
             }
-            Err(err) => {
-                let _ = this.update(cx, |app, cx| {
-                    if app.online_playlist_request_generation != request_generation {
-                        return;
-                    }
-                    if let Some(data) = &mut app.active_online_playlist {
-                        data.loading = false;
-                    }
-                    app.status = format!("加载歌单失败：{err:#}");
-                    app.notify_online_playlist_surface(cx);
-                });
+            if !this.update(cx, |app, _| {
+                app.online_playlist_request_generation == generation
+            })? {
+                return Ok(());
             }
+            let result = Tokio::spawn_result(cx, fetch).await;
+            this.update(cx, |app, cx| {
+                if app.online_playlist_request_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(data) => {
+                        app.cache_online_playlist_view(cache_key, &data);
+                        app.apply_online_playlist_result(generation, data, cx);
+                    }
+                    Err(error) => {
+                        if let Some(data) = &mut app.active_online_playlist {
+                            data.loading = false;
+                        }
+                        app.status = format!("加载歌单失败：{error:#}");
+                        app.notify_online_playlist_surface(cx);
+                    }
+                }
+            })?;
+            Ok(())
         })
         .detach();
     }
 
-    pub(crate) fn show_daily_recommendations_playlist(&mut self, cx: &mut Context<Self>) {
-        let route = self
-            .online_route
-            .clone()
-            .unwrap_or_else(|| crate::ui::home::fallback_online_route(self));
-        let tracks = self.online_daily_tracks.clone();
-        let cover_url = tracks.first().and_then(|t| t.cover_url.clone());
-        let loading =
-            self.online_recommendations_loading || (tracks.is_empty() && self.online_authenticated);
+    fn apply_online_playlist_result(
+        &mut self,
+        generation: u64,
+        data: OnlinePlaylistViewData,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.online_playlist_request_generation != generation {
+            return false;
+        }
+        if self.active_online_playlist.as_ref().is_some_and(|active| {
+            !active.loading
+                && active.title == data.title
+                && active.subtitle == data.subtitle
+                && active.cover_url == data.cover_url
+                && active.tracks == data.tracks
+                && same_online_route(&active.route, &data.route)
+        }) {
+            return true;
+        }
+        for entry in self.navigation_history.iter_mut() {
+            if entry.page == AppPage::OnlinePlaylist && entry.playlist_request == generation {
+                entry.playlist = Some(data.clone());
+            }
+        }
+        Self::prefetch_online_playlist_images(&data, cx);
+        if self
+            .active_online_playlist
+            .as_ref()
+            .is_some_and(|active| active.loading && active.tracks.is_empty())
+        {
+            self.focus_online_playlist_on_current(&data);
+        }
+        self.active_online_playlist = Some(data);
+        self.online_playlist_view_revision = self.online_playlist_view_revision.wrapping_add(1);
+        self.notify_online_playlist_surface(cx);
+        true
+    }
+
+    fn show_daily_recommendations_playlist(
+        &mut self,
+        route: crate::plugin::abi::PluginRoute,
+        tracks: &[crate::plugin::abi::RemoteTrack],
+        cx: &mut Context<Self>,
+    ) {
         self.show_online_playlist_detail(
             OnlinePlaylistViewData {
-                title: crate::i18n::text("ui-daily-mix-b6e237","每日歌曲推荐").into(),
-                subtitle: crate::i18n::text("ui-made-for-your-taste-and-updated-daily-at-6-0-b718d3","根据你的音乐口味生成，每日 6:00 更新").into(),
-                cover_url,
+                title: crate::i18n::text("ui-daily-mix-b6e237", "每日歌曲推荐").into(),
+                subtitle: String::new(),
+                cover_url: tracks.first().and_then(|track| track.cover_url.clone()),
                 tracks: tracks.to_vec(),
-                loading,
+                loading: false,
                 route,
             },
             cx,
         );
-        if self.online_daily_tracks.is_empty() && self.online_authenticated {
-            self.refresh_online_recommendations(cx);
-        }
     }
 
     pub(crate) fn load_and_show_user_favorite_playlist(&mut self, cx: &mut Context<Self>) {
@@ -5372,84 +6181,72 @@ impl MusicApp {
 
     pub(crate) fn load_and_show_cloud_library(&mut self, cx: &mut Context<Self>) {
         if !self.online_authenticated {
-            self.status = crate::i18n::text("ui-sign-in-to-netease-to-view-your-cloud-librar-b4c751", "请先登录网易云音乐以查看云盘").into();
+            self.status = crate::i18n::text(
+                "ui-sign-in-to-netease-to-view-your-cloud-librar-b4c751",
+                "请先登录网易云音乐以查看云盘",
+            )
+            .into();
             self.open_modal(super::components::modal::GlobalModal::ServiceAuth, cx);
             return;
         }
-
-        let cache_key = "netease_cloud_library".to_string();
-        if let Some(cached) = self.online_playlist_cache.get(&cache_key).cloned() {
-            self.show_online_playlist_detail(cached, cx);
+        let Some(route) = crate::plugin::frontend::global()
+            .and_then(|frontend| {
+                frontend
+                    .plan(
+                        crate::plugin::abi::ServiceKind::CloudLibrary,
+                        &Default::default(),
+                    )
+                    .ok()
+            })
+            .and_then(|plan| {
+                self.online_route
+                    .as_ref()
+                    .and_then(|selected| {
+                        plan.eligible_routes
+                            .iter()
+                            .find(|route| same_online_route(route, selected))
+                            .cloned()
+                    })
+                    .or_else(|| plan.eligible_routes.into_iter().next())
+            })
+        else {
+            self.status = crate::i18n::text(
+                "ui-sign-in-to-netease-to-view-your-cloud-librar-b4c751",
+                "请先登录网易云音乐以查看云盘",
+            )
+            .into();
+            cx.notify();
             return;
-        }
-
-        let route = self
-            .online_route
-            .clone()
-            .unwrap_or_else(|| crate::ui::home::fallback_online_route(self));
-
-        self.show_online_playlist_detail(
-            OnlinePlaylistViewData {
-                title: crate::i18n::text("ui-my-music-cloud-6abf4a","我的音乐网盘").into(),
-                subtitle: crate::i18n::text("ui-netease-cloud-music-cloud-tracks-e1683b","网易云音乐云盘曲目").into(),
-                cover_url: None,
-                tracks: Vec::new(),
-                loading: true,
-                route: route.clone(),
+        };
+        let cache_key = crate::online_cache::scoped_playlist_key("cloud", &route, "library");
+        let placeholder = OnlinePlaylistViewData {
+            title: crate::i18n::text("ui-my-music-cloud-6abf4a", "我的音乐网盘").into(),
+            subtitle: crate::i18n::text(
+                "ui-netease-cloud-music-cloud-tracks-e1683b",
+                "网易云音乐云盘曲目",
+            )
+            .into(),
+            cover_url: None,
+            tracks: Vec::new(),
+            loading: true,
+            route,
+        };
+        let mut fresh = placeholder.clone();
+        self.load_cached_online_playlist(
+            cache_key,
+            placeholder,
+            async move {
+                let frontend = crate::plugin::frontend::global()
+                    .ok_or_else(|| anyhow!("plugin frontend unavailable"))?;
+                fresh.tracks = frontend
+                    .cloud_library_for_route(&fresh.route, 0, 100)
+                    .await?;
+                fresh.subtitle = format!("共收录 {} 首云盘曲目", fresh.tracks.len());
+                fresh.loading = false;
+                Ok(fresh)
             },
             cx,
         );
-
-        let task = Tokio::spawn_result(cx, async move {
-            let frontend =
-                crate::plugin::frontend::global().ok_or_else(|| anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
-            let fanout = frontend
-                .cloud_library(0, 100, &crate::plugin::abi::RoutingPolicy::default())
-                .await?;
-            let mut all_tracks = Vec::new();
-            let mut final_route = route;
-            for batch in fanout.batches {
-                final_route = batch.route;
-                all_tracks.extend(batch.tracks);
-            }
-            Ok((final_route, all_tracks))
-        });
-
-        cx.spawn(async move |this, cx| match task.await {
-            Ok((route, tracks)) => {
-                let _ = this.update(cx, |app, cx| {
-                    let view_data = OnlinePlaylistViewData {
-                        title: crate::i18n::text("ui-my-music-cloud-6abf4a","我的音乐网盘").into(),
-                        subtitle: format!("共收录 {} 首云盘曲目", tracks.len()),
-                        cover_url: None,
-                        tracks,
-                        loading: false,
-                        route,
-                    };
-                    Self::prefetch_online_playlist_images(&view_data, cx);
-                    app.cache_online_playlist_view(
-                        "netease_cloud_library".to_string(),
-                        view_data.clone(),
-                    );
-                    if let Some(data) = &mut app.active_online_playlist {
-                        if data.title == crate::i18n::text("ui-my-music-cloud-6abf4a","我的音乐网盘") {
-                            *data = view_data;
-                        }
-                    }
-                    cx.notify();
-                });
-            }
-            Err(err) => {
-                let _ = this.update(cx, |app, cx| {
-                    if let Some(data) = &mut app.active_online_playlist {
-                        data.loading = false;
-                    }
-                    app.status = format!("加载云盘失败：{err:#}");
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
     }
 
     pub(crate) fn play_online_playlist_track(
@@ -5468,13 +6265,13 @@ impl MusicApp {
     /// track and Next/Previous had no surrounding context to advance into.
     pub(crate) fn play_online_search_result(
         &mut self,
-        index: usize,
         route: crate::plugin::abi::PluginRoute,
         track: crate::plugin::abi::RemoteTrack,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tracks) = online_search_queue_tracks(&self.online_search_results, &route) {
-            let index = index.min(tracks.len().saturating_sub(1));
+        if let Some(tracks) = online_search_queue_tracks(&self.online_search_results, &route)
+            && let Some(index) = tracks.iter().position(|candidate| candidate.source == track.source)
+        {
             self.play_online_playlist_track_shared(route, crate::i18n::text("ui-online-search-87a211","在线搜索").into(), tracks, index, cx);
         } else {
             self.play_online_remote_track(route, track, cx);
@@ -5535,7 +6332,7 @@ impl MusicApp {
             ContextMenuAction, ContextMenuData, ContextMenuItem, ContextMenuTarget,
         };
         let items = match &target {
-            ContextMenuTarget::DailyRecommendations | ContextMenuTarget::OnlinePlaylist { .. } => {
+            ContextMenuTarget::DailyRecommendations { .. } | ContextMenuTarget::OnlinePlaylist { .. } => {
                 vec![
                     ContextMenuItem {
                         label: crate::i18n::text("ui-view-list-92d68e","查看列表").into(),
@@ -5607,8 +6404,8 @@ impl MusicApp {
     ) {
         use super::components::modal::{ContextMenuAction, ContextMenuTarget};
         match (action, target) {
-            (ContextMenuAction::ViewList, ContextMenuTarget::DailyRecommendations) => {
-                self.show_daily_recommendations_playlist(cx);
+            (ContextMenuAction::ViewList, ContextMenuTarget::DailyRecommendations { route, tracks }) => {
+                self.show_daily_recommendations_playlist(route.clone(), tracks, cx);
             }
             (
                 ContextMenuAction::ViewList,
@@ -5629,22 +6426,14 @@ impl MusicApp {
                     cx,
                 );
             }
-            (ContextMenuAction::Play, ContextMenuTarget::DailyRecommendations) => {
-                if !self.online_daily_tracks.is_empty() {
-                    let route = self
-                        .online_route
-                        .clone()
-                        .unwrap_or_else(|| crate::ui::home::fallback_online_route(self));
-                    self.play_online_playlist_track_shared(
-                        route,
-                        crate::i18n::text("ui-daily-mix-b6e237","每日歌曲推荐").into(),
-                        Arc::clone(&self.online_daily_tracks),
-                        0,
-                        cx,
-                    );
-                } else {
-                    self.refresh_online_recommendations(cx);
-                }
+            (ContextMenuAction::Play, ContextMenuTarget::DailyRecommendations { route, tracks }) => {
+                self.play_online_playlist_track_shared(
+                    route.clone(),
+                    crate::i18n::text("ui-daily-mix-b6e237", "每日歌曲推荐").into(),
+                    tracks.clone(),
+                    0,
+                    cx,
+                );
             }
             (
                 ContextMenuAction::Play,
@@ -5665,15 +6454,10 @@ impl MusicApp {
             (ContextMenuAction::Play, ContextMenuTarget::OnlineTrack { route, track }) => {
                 self.play_online_remote_track(route.clone(), track.clone(), cx);
             }
-            (ContextMenuAction::PlayNext, ContextMenuTarget::DailyRecommendations) => {
-                let route = self
-                    .online_route
-                    .clone()
-                    .unwrap_or_else(|| crate::ui::home::fallback_online_route(self));
-                let daily_tracks = self.online_daily_tracks.clone();
+            (ContextMenuAction::PlayNext, ContextMenuTarget::DailyRecommendations { route, tracks }) => {
                 let mut added_ids = Vec::new();
-                for t in daily_tracks.iter() {
-                    let prepared = self.ensure_track_for_remote(&route, t);
+                for t in tracks.iter() {
+                    let prepared = self.ensure_track_for_remote(route, t);
                     added_ids.push(prepared.id);
                 }
                 for id in added_ids.into_iter().rev() {
@@ -5682,14 +6466,9 @@ impl MusicApp {
                 self.status = "已将每日推荐添加到下一首播放".into();
                 cx.notify();
             }
-            (ContextMenuAction::AddToQueue, ContextMenuTarget::DailyRecommendations) => {
-                let route = self
-                    .online_route
-                    .clone()
-                    .unwrap_or_else(|| crate::ui::home::fallback_online_route(self));
-                let daily_tracks = self.online_daily_tracks.clone();
-                for t in daily_tracks.iter() {
-                    let prepared = self.ensure_track_for_remote(&route, t);
+            (ContextMenuAction::AddToQueue, ContextMenuTarget::DailyRecommendations { route, tracks }) => {
+                for t in tracks.iter() {
+                    let prepared = self.ensure_track_for_remote(route, t);
                     self.add_to_queue(prepared.id, cx);
                 }
                 self.status = "已将每日推荐添加到播放清单".into();
@@ -5775,20 +6554,18 @@ impl MusicApp {
                 self.status = format!("已将《{}》添加到播放清单", track.title);
                 cx.notify();
             }
-            (ContextMenuAction::DownloadAll, ContextMenuTarget::DailyRecommendations) => {
-                self.status = "每日推荐已加入离线下载队列".into();
-                cx.notify();
-            }
-            (ContextMenuAction::DownloadAll, ContextMenuTarget::OnlinePlaylist { title, .. }) => {
-                self.status = format!("歌单《{title}》已加入离线下载队列");
-                cx.notify();
-            }
-            (ContextMenuAction::DownloadAll, ContextMenuTarget::OnlineTrack { track, .. }) => {
-                self.status = format!("《{}》已加入离线下载队列", track.title);
-                cx.notify();
-            }
+            (ContextMenuAction::DownloadAll, _) => self.report_download_unavailable(cx),
             _ => {}
         }
+    }
+
+    pub(crate) fn report_download_unavailable(&mut self, cx: &mut Context<Self>) {
+        self.show_toast(
+            ToastKind::Info,
+            crate::i18n::text("storage-download-unavailable", "暂不支持下载"),
+            crate::i18n::text("storage-download-unavailable-detail", "此来源没有提供可保存的下载文件。在线播放缓存不会导出到下载目录。"),
+            cx,
+        );
     }
 
     pub(crate) fn ensure_search_input(
@@ -5803,34 +6580,16 @@ impl MusicApp {
         let parent_commit = parent.clone();
         let commit: crate::ui::components::input::HostTextInputCommitHandler =
             std::rc::Rc::new(move |val: String, _window, cx| {
-                if let Some(parent) = parent_commit.upgrade() {
-                    parent.update(cx, |this, cx| {
-                        this.apply_search_query(val, cx);
-                    });
-                }
+                // Enter runs inside the input entity's update. Applying the query
+                // can set the input value; defer until GPUI releases that entity.
+                let parent = parent_commit.clone();
+                cx.defer(move |cx| {
+                    let _ = parent.update(cx, |this, cx| this.apply_search_query(val, cx));
+                });
             });
         let on_change: crate::ui::components::input::HostTextInputCommitHandler =
             std::rc::Rc::new(move |val: String, _window, cx| {
-                if let Some(parent) = parent.upgrade() {
-                    parent.update(cx, |this, cx| {
-                        let input_changed = this.search != val;
-                        let open_search = !val.trim().is_empty() && this.base_page() != AppPage::Library;
-                        if open_search {
-                            this.remember_navigation();
-                            this.library_tab = LibraryTab::Songs;
-                        }
-                        this.search = val.clone();
-                        if open_search {
-                            this.display_base_page(AppPage::Library, cx);
-                        }
-                        this.trigger_online_search(val, cx);
-                        // The O(n) library filter runs on the LibraryPage render; debounce it so
-                        // fast typists do not rebuild the whole filtered list per keystroke.
-                        if input_changed {
-                            this.schedule_library_filter_refresh(cx);
-                        }
-                    });
-                }
+                let _ = parent.update(cx, |this, cx| this.set_search_query(val, cx));
             });
         let initial_val = self.search.clone();
         let input = cx.new(move |cx| {
@@ -5858,23 +6617,57 @@ impl MusicApp {
             .retain(|existing| !existing.eq_ignore_ascii_case(query));
         self.config.search_history.insert(0, query.to_string());
         self.config.search_history.truncate(20);
+        for entry in self.warm_searches.iter().filter(|entry| entry.query == query) {
+            self.online_cache.remember_search(entry.clone());
+        }
         self.save_config();
     }
 
-    pub(crate) fn apply_search_query(&mut self, query: String, cx: &mut Context<Self>) {
-        let open_search = self.base_page() != AppPage::Library;
+    fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        let open_search = self.base_page() != AppPage::Search && !query.trim().is_empty();
+        let changed = self.search != query;
         if open_search {
             self.remember_navigation();
-            self.library_tab = LibraryTab::Songs;
+            self.search_scope = SearchScope::Online;
         }
         self.search = query.clone();
+        if open_search {
+            self.display_base_page(AppPage::Search, cx);
+        }
+        if changed || open_search {
+            self.trigger_online_search(query, cx);
+        }
+    }
+
+    pub(crate) fn apply_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        let retry = self.page == AppPage::Search && self.search == query && !self.online_search_loading
+            && (self.online_search_failed || !self.online_search_failed_providers.is_empty());
+        self.set_search_query(query.clone(), cx);
+        if retry {
+            self.trigger_online_search(query.clone(), cx);
+        }
         if let Some(input) = &self.search_input {
-            input.update(cx, |input, cx| input.set_value(query.clone(), cx));
+            input.update(cx, |input, cx| {
+                if input.value() != query {
+                    input.set_value(query.clone(), cx);
+                }
+            });
         }
         self.remember_search(&query);
-        self.trigger_online_search(query, cx);
-        if open_search {
-            self.display_base_page(AppPage::Library, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_search_scope_menu(&mut self, cx: &mut Context<Self>) {
+        self.search_scope_dropdown_open = !self.search_scope_dropdown_open;
+        self.notify_library_surface(cx);
+    }
+
+    pub(crate) fn select_search_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
+        let changed = self.search_scope != scope;
+        self.search_scope = scope;
+        self.search_scope_dropdown_open = false;
+        if changed {
+            self.trigger_online_search(self.search.clone(), cx);
         } else {
             self.notify_library_surface(cx);
         }
@@ -5882,25 +6675,26 @@ impl MusicApp {
 
     pub(crate) fn clear_search_history(&mut self, cx: &mut Context<Self>) {
         self.config.search_history.clear();
+        self.online_cache.clear_searches();
+        self.warm_searches.clear();
+        self.online_search_generation = self.online_search_generation.wrapping_add(1);
+        self.online_search_loading = false;
         self.save_config();
         cx.notify();
     }
 
     pub(crate) fn clear_search(&mut self, cx: &mut Context<Self>) {
-        self.search.clear();
+        if self.base_page() == AppPage::Search && self.navigation_history.has_previous() {
+            self.navigate_back(cx);
+            return;
+        }
+        self.set_search_query(String::new(), cx);
         self.search_active = false;
-        self.online_search_results.clear();
-        self.online_search_loading = false;
+        self.search_scope_dropdown_open = false;
         if let Some(input) = &self.search_input {
-            input.update(cx, |this, cx| {
-                this.set_value("", cx);
-            });
+            input.update(cx, |this, cx| this.set_value("", cx));
         }
-        if self.page == AppPage::Library {
-            self.notify_library_surface(cx);
-        } else {
-            cx.notify();
-        }
+        cx.notify();
     }
 
     /// Whether a text input (search box, plugin fields) currently holds window focus. Global
@@ -5910,6 +6704,19 @@ impl MusicApp {
             let handle = input.read(cx).focus_handle(cx);
             handle.contains_focused(window, cx)
         })
+    }
+
+    fn apply_warm_catalog(&mut self, catalog: Option<WarmCatalog>) {
+        if let Some(catalog) = catalog {
+            self.online_daily_tracks = catalog.daily_tracks.into();
+            self.online_playlists = catalog.recommended_playlists;
+            self.online_new_tracks = catalog.new_tracks;
+            tracing::debug!(target: "yinqidao_plugin_perf", "discovery cache hit");
+        } else {
+            self.online_daily_tracks = Vec::new().into();
+            self.online_playlists.clear();
+            self.online_new_tracks.clear();
+        }
     }
 
     pub(crate) fn switch_online_route(
@@ -5925,11 +6732,17 @@ impl MusicApp {
             return;
         }
         self.online_route = Some(route.clone());
-        self.online_cache.select_route(route);
-        self.online_daily_tracks = Vec::new().into();
-        self.online_playlists.clear();
-        self.online_user_playlists.clear();
-        self.online_new_tracks.clear();
+        if let Ok(services) = crate::plugin::accounts::service_summaries() {
+            self.sync_home_sources(&services);
+        }
+        if self.page == AppPage::Home {
+            self.refresh_home_other_sources(cx);
+        }
+        self.online_recommendation_generation = self.online_recommendation_generation.wrapping_add(1);
+        let catalog = self.online_cache.select_route(route);
+        let fresh = catalog.as_ref().is_some_and(WarmCatalog::is_fresh);
+        self.apply_warm_catalog(catalog);
+        self.bump_ui_content_revision();
         self.home_carousel_index = 0;
         self.home_carousel_motion = home::CarouselMotion::default();
         self.home_playlist_index = 0;
@@ -5941,7 +6754,9 @@ impl MusicApp {
         if self.page == AppPage::OnlinePlaylist {
             self.show_page(AppPage::Home, cx);
         }
-        self.refresh_online_recommendations(cx);
+        if !fresh {
+            self.refresh_online_recommendations(cx);
+        }
         cx.notify();
     }
 
@@ -5964,30 +6779,36 @@ impl MusicApp {
 
     pub(crate) fn ensure_feature_preview(
         &mut self,
-        index: usize,
         route: crate::plugin::abi::PluginRoute,
         collection: crate::plugin::abi::MediaCollectionRef,
         cx: &mut Context<Self>,
     ) {
-        if self.home_feature_previews.contains_key(&index)
-            || !self.home_feature_preview_loading.insert(index)
+        let key = home::discovery::preview_key(&route, &collection);
+        if self.home_feature_previews.contains_key(&key)
+            || !self.home_feature_preview_loading.insert(key.clone())
         {
             return;
         }
+        let generation = self.online_recommendation_generation;
         let task = Tokio::spawn_result(cx, async move {
             let frontend = crate::plugin::frontend::global()
                 .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("ui-plugin-frontend-is-not-initialized-134bdd", "插件前端尚未初始化")))?;
             let tracks = frontend
                 .collection_tracks(&route, &collection, 0, 3)
                 .await?;
-            Ok((index, tracks))
+            Ok(tracks)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |app, cx| {
-                app.home_feature_preview_loading.remove(&index);
-                if let Ok((index, tracks)) = result {
-                    app.home_feature_previews.insert(index, tracks);
+                if app.online_recommendation_generation != generation { return; }
+                app.home_feature_preview_loading.remove(&key);
+                if let Ok(tracks) = result {
+                    if app.home_feature_previews.len() >= 24 {
+                        app.home_feature_previews.clear();
+                    }
+                    app.home_feature_previews.insert(key, tracks);
+                    app.home_sources_revision = app.home_sources_revision.wrapping_add(1);
                     cx.notify();
                 }
             });
@@ -5997,16 +6818,80 @@ impl MusicApp {
 
     pub(crate) fn feature_preview(
         &self,
-        index: usize,
+        route: &crate::plugin::abi::PluginRoute,
+        collection: &crate::plugin::abi::MediaCollectionRef,
     ) -> Option<&[crate::plugin::abi::RemoteTrack]> {
-        self.home_feature_previews.get(&index).map(Vec::as_slice)
+        self.home_feature_previews.get(&home::discovery::preview_key(route, collection)).map(Vec::as_slice)
+    }
+
+    pub(crate) fn refresh_saved_online_playlists(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.online_playlist_sync_generation = self.online_playlist_sync_generation.wrapping_add(1);
+        let generation = self.online_playlist_sync_generation;
+        let stale = if force {
+            self.online_playlist_accounts.clone()
+        } else {
+            self.online_cache.stale_playlist_accounts(&self.online_playlist_accounts)
+        };
+        if stale.is_empty() {
+            return;
+        }
+        let task = Tokio::spawn_result(cx, async move {
+            let frontend = crate::plugin::frontend::global()
+                .ok_or_else(|| anyhow::anyhow!("plugin frontend unavailable"))?;
+            frontend.playlists_for_routes(&Default::default(), Some(&stale)).await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else { return; };
+            let _ = this.update(cx, |app, cx| {
+                if app.online_playlist_sync_generation != generation {
+                    return;
+                }
+                tracing::debug!(
+                    target: "yinqidao_plugin_perf",
+                    successful_accounts = result.batches.len(),
+                    failed_accounts = result.failures.len(),
+                    task_errors = result.task_errors.len(),
+                    "saved playlists sync"
+                );
+                // Each successful account commits independently. A network/validation failure
+                // produces no batch; it never becomes an authoritative empty index.
+                let snapshots = result.batches.into_iter().filter(|batch| {
+                    app.online_playlist_accounts.iter().any(|route| same_online_route(route, &batch.route))
+                }).map(|batch| (batch.route, batch.playlists)).collect();
+                if !app.online_cache.replace_saved_playlists(snapshots) {
+                    return;
+                }
+                app.online_user_playlists = app.online_cache.saved_playlists(&app.online_playlist_accounts);
+                app.bump_ui_content_revision();
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(crate) fn refresh_after_service_auth(&mut self, cx: &mut Context<Self>) {
+        // Older discovery requests belong to the pre-login session and must not win the race.
+        self.online_recommendation_generation = self.online_recommendation_generation.wrapping_add(1);
+        self.online_recommendations_loading = false;
+        self.sync_online_service_state(cx);
+        self.refresh_discovery(true, cx);
     }
 
     pub(crate) fn refresh_online_recommendations(&mut self, cx: &mut Context<Self>) {
+        self.refresh_discovery(false, cx);
+    }
+
+    pub(crate) fn refresh_discovery(&mut self, force: bool, cx: &mut Context<Self>) {
+        if force {
+            self.online_recommendations_failed = false;
+        }
+        if force && self.page == AppPage::Home {
+            self.home_source_attempts.retain(|key| self.home_source_pending.contains(key));
+            self.refresh_home_other_sources(cx);
+        }
         if !self.online_authenticated {
+            self.online_recommendation_generation = self.online_recommendation_generation.wrapping_add(1);
             self.online_daily_tracks = Vec::new().into();
             self.online_playlists.clear();
-            self.online_user_playlists.clear();
             self.online_new_tracks.clear();
             self.online_route = None;
             self.online_recommendations_loading = false;
@@ -6016,14 +6901,19 @@ impl MusicApp {
         if self.online_recommendations_loading {
             return;
         }
-        self.online_recommendations_loading = true;
-        self.home_carousel_index = 0;
-        self.home_carousel_motion = home::CarouselMotion::default();
-        self.home_playlist_index = 0;
-        self.home_playlist_motion = home::CarouselMotion::default();
-        self.home_feature_previews.clear();
-        self.home_feature_preview_loading.clear();
         let preferred_route = self.online_route.clone();
+        let cached = preferred_route.as_ref().and_then(|route| self.online_cache.catalog_for(route));
+        let refresh = DiscoveryRefresh::for_catalog(cached.as_ref(), force);
+        if !refresh.any() {
+            if let Some(active) = &mut self.active_online_playlist {
+                active.loading = false;
+            }
+            return;
+        }
+        self.online_recommendations_failed = false;
+        self.online_recommendations_loading = true;
+        self.online_recommendation_generation = self.online_recommendation_generation.wrapping_add(1);
+        let generation = self.online_recommendation_generation;
         cx.notify();
 
         let task = Tokio::spawn_result(cx, async move {
@@ -6035,108 +6925,73 @@ impl MusicApp {
                 &crate::plugin::abi::RoutingPolicy::default(),
             )?;
             if plan.eligible_routes.is_empty() {
+                tracing::warn!(rejected = plan.rejected.len(), "discovery has no eligible recommendation route");
                 return Ok(None);
             }
-            let route = preferred_route
-                .filter(|preferred| {
-                    plan.eligible_routes
-                        .iter()
-                        .any(|candidate| same_online_route(candidate, preferred))
-                })
-                .unwrap_or_else(|| plan.eligible_routes[0].clone());
-
-            // 1. 每日推荐歌曲
-            let daily_mix_res = frontend
-                .recommendations(
-                    &crate::plugin::abi::RecommendationRequest {
-                        surface: crate::plugin::abi::RecommendationSurface::DailyMix,
-                        limit: 30,
-                        seed: None,
-                        exclude: vec![],
-                    },
-                    &crate::plugin::abi::RoutingPolicy::default(),
-                )
-                .await;
-            let daily_tracks = daily_mix_res
-                .ok()
-                .and_then(|fanout| {
-                    fanout
-                        .batches
-                        .into_iter()
-                        .find(|batch| same_online_route(&batch.route, &route))
-                })
-                .map(|b| b.items.into_iter().map(|i| i.track).collect::<Vec<_>>())
-                .unwrap_or_default();
-
-            // 2. 每日推荐歌单
-            let playlists_res = frontend
-                .collection_recommendations(
-                    &route,
-                    &crate::plugin::abi::CollectionRecommendationRequest {
-                        kind: crate::plugin::abi::MediaCollectionKind::Playlist,
-                        surface: crate::plugin::abi::CollectionRecommendationSurface::Daily,
-                        limit: 8,
-                        seed: None,
-                        exclude: vec![],
-                    },
-                )
-                .await;
-            let playlists = playlists_res.unwrap_or_default();
-
-            // 3. 个性推荐新歌
-            let home_rec_res = frontend
-                .recommendations(
-                    &crate::plugin::abi::RecommendationRequest {
-                        surface: crate::plugin::abi::RecommendationSurface::Home,
-                        limit: 12,
-                        seed: None,
-                        exclude: vec![],
-                    },
-                    &crate::plugin::abi::RoutingPolicy::default(),
-                )
-                .await;
-            let new_tracks = home_rec_res
-                .ok()
-                .and_then(|fanout| {
-                    fanout
-                        .batches
-                        .into_iter()
-                        .find(|batch| same_online_route(&batch.route, &route))
-                })
-                .map(|b| b.items.into_iter().map(|i| i.track).collect::<Vec<_>>())
-                .unwrap_or_default();
-
-            // 4. 用户自建与收藏歌单（用于侧边栏渲染）
-            let user_pl_res = frontend
-                .playlists(&crate::plugin::abi::RoutingPolicy::default())
-                .await;
-            let mut user_playlists = Vec::new();
-            if let Ok(fanout) = user_pl_res {
-                for batch in fanout
-                    .batches
-                    .into_iter()
-                    .filter(|batch| same_online_route(&batch.route, &route))
-                {
-                    for pl in batch.playlists {
-                        user_playlists.push((batch.route.clone(), pl));
-                    }
+            let expected = preferred_route.clone();
+            let route = match preferred_route {
+                Some(preferred) => {
+                    let Some(route) = plan.eligible_routes.iter()
+                        .find(|candidate| same_online_route(candidate, &preferred))
+                    else {
+                        // A transient provider failure must not flip the user's selected platform.
+                        return Ok(None);
+                    };
+                    route.clone()
                 }
-            }
+                None => plan.eligible_routes[0].clone(),
+            };
 
-            Ok(Some((
-                route,
-                daily_tracks,
-                playlists,
-                new_tracks,
-                user_playlists,
-            )))
+            let refresh = if expected.as_ref().is_some_and(|expected| same_online_route(expected, &route)) {
+                refresh
+            } else {
+                DiscoveryRefresh::for_catalog(None, true)
+            };
+            let requested = (refresh.daily, refresh.featured, refresh.new);
+            let patch = fetch_home_catalog(&route, refresh).await;
+            let failed = (requested.0 && patch.daily.is_none())
+                || (requested.1 && patch.featured.is_none())
+                || (requested.2 && patch.new.is_none());
+            Ok(Some((route, patch, failed)))
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(Some((route, daily_tracks, playlists, new_tracks, user_playlists))) =
-                task.await
-            {
+            if let Ok(Some((route, patch, failed))) = task.await {
                 let _ = this.update(cx, |app, cx| {
+                    if app.online_recommendation_generation != generation { return; }
+                    app.online_recommendations_loading = false;
+                    app.online_recommendations_failed = failed;
+                    let Some((catalog, changed)) = app.online_cache.update_catalog(&route, patch) else {
+                        app.notify_home_surface(cx);
+                        if let Some(active) = &mut app.active_online_playlist {
+                            active.loading = false;
+                        }
+                        cx.notify();
+                        return;
+                    };
+                    let route_changed = !app.online_route.as_ref()
+                        .is_some_and(|current| same_online_route(current, &route));
+                    if !changed && !route_changed {
+                        app.notify_home_surface(cx);
+                        if let Some(active) = &mut app.active_online_playlist {
+                            active.loading = false;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    let daily_tracks = catalog.daily_tracks;
+                    let playlists = catalog.recommended_playlists;
+                    let new_tracks = catalog.new_tracks;
+                    if route_changed {
+                        app.online_cache.select_route(route.clone());
+                    }
+                    // Only changed sources invalidate their derived carousel/preview data.
+                    if app.online_daily_tracks.as_ref() != daily_tracks.as_slice()
+                        || app.online_playlists != playlists || app.online_new_tracks != new_tracks
+                    {
+                        app.home_feature_previews.clear();
+                        app.home_feature_preview_loading.clear();
+                    }
                     // Discover feature cards paint these covers on the first screen; warm them
                     // before the bulk daily-track list so the small prefetch budget (8 URLs)
                     // always covers the hero row (cards use daily[0..2], playlists[0..1],
@@ -6171,25 +7026,17 @@ impl MusicApp {
                             urls.push(u.clone());
                         }
                     }
-                    for (_, pl) in &user_playlists {
+                    for (_, pl) in &app.online_user_playlists {
                         if let Some(u) = &pl.cover_url {
                             urls.push(u.clone());
                         }
                     }
                     crate::ui::image_cache::prefetch_urls(urls, cx);
 
-                    app.online_cache.set_catalog(
-                        route.clone(),
-                        daily_tracks.clone(),
-                        playlists.clone(),
-                        new_tracks.clone(),
-                        user_playlists.clone(),
-                    );
                     app.online_route = Some(route);
                     app.online_daily_tracks = daily_tracks.into();
                     app.online_playlists = playlists;
                     app.online_new_tracks = new_tracks;
-                    app.online_user_playlists = user_playlists;
                     app.online_recommendations_loading = false;
                     if let Some(active_pl) = &mut app.active_online_playlist {
                         if active_pl.title == crate::i18n::text("ui-daily-mix-b6e237","每日歌曲推荐") {
@@ -6206,7 +7053,10 @@ impl MusicApp {
                 });
             } else {
                 let _ = this.update(cx, |app, cx| {
+                    if app.online_recommendation_generation != generation { return; }
                     app.online_recommendations_loading = false;
+                    app.online_recommendations_failed = true;
+                    app.notify_home_surface(cx);
                     if let Some(active_pl) = &mut app.active_online_playlist {
                         active_pl.loading = false;
                     }
@@ -6217,128 +7067,115 @@ impl MusicApp {
         .detach();
     }
 
-    /// Debounces the O(n) library filter rebuild while the user types (one rebuild per pause).
-    fn schedule_library_filter_refresh(&mut self, cx: &mut Context<Self>) {
-        self.library_filter_generation = self.library_filter_generation.wrapping_add(1);
-        let generation = self.library_filter_generation;
-        if self.library_filter_pending {
-            return;
-        }
-        self.library_filter_pending = true;
-        cx.spawn(async move |this, cx| -> Result<()> {
-            Timer::after(LIBRARY_FILTER_DEBOUNCE_DELAY).await;
-            this.update(cx, |this, cx| {
-                this.library_filter_pending = false;
-                if this.library_filter_generation == generation {
-                    this.notify_library_surface(cx);
-                }
-            })?;
-            Ok(())
-        })
-        .detach();
-    }
-
     pub(crate) fn trigger_online_search(&mut self, query: String, cx: &mut Context<Self>) {
         self.online_search_generation = self.online_search_generation.wrapping_add(1);
         let generation = self.online_search_generation;
-
-        if !self.has_online_plugins {
-            self.online_search_results.clear();
-            self.online_search_loading = false;
-            self.online_search_route = None;
-            self.notify_library_surface(cx);
-            return;
-        }
-
+        self.online_search_results.clear();
+        self.online_search_failed = false;
+        self.online_search_failed_providers.clear();
         let trimmed = query.trim().to_string();
-        if trimmed.is_empty() {
-            self.online_search_results.clear();
-            self.online_search_loading = false;
-            self.online_search_route = None;
-            self.notify_library_surface(cx);
+        let platform = match &self.search_scope {
+            SearchScope::Platform(provider) => Some(provider.clone()),
+            _ => None,
+        };
+        self.online_search_loading = self.search_scope != SearchScope::Local
+            && self.has_online_plugins && !trimmed.is_empty();
+        if self.online_search_loading {
+            self.warm_searches.retain(|entry| saved_age(entry.fetched_at_secs).is_some_and(|age| age < SEARCH_MAX_AGE));
+            if let Some(mut plan) = crate::plugin::frontend::global().and_then(|frontend| {
+                frontend.plan(crate::plugin::abi::ServiceKind::Search, &Default::default()).ok()
+            }) {
+                if let Some(provider) = platform.as_deref() {
+                    plan.eligible_routes.retain(|route| route.provider_id == provider);
+                }
+                if !plan.eligible_routes.is_empty()
+                    && let Some(index) = self.warm_searches.iter().position(|entry| {
+                        reusable_search(entry, &trimmed, &plan.eligible_routes)
+                    })
+                    && let Some(entry) = self.warm_searches.remove(index)
+                {
+                    self.online_search_results = entry.tracks.iter()
+                        .filter(|(route, _)| plan.eligible_routes.contains(route))
+                        .cloned().collect();
+                    self.online_search_loading = !saved_age(entry.fetched_at_secs).is_some_and(|age| age < SEARCH_FRESHNESS);
+                    self.warm_searches.push_front(entry);
+                    tracing::debug!(
+                        target: "yinqidao_plugin_perf",
+                        refresh = self.online_search_loading,
+                        "search cache hit"
+                    );
+                }
+            }
+        }
+        self.notify_library_surface(cx);
+        if !self.online_search_loading {
             return;
         }
-
-        self.online_search_loading = true;
-        self.notify_library_surface(cx);
 
         cx.spawn(async move |this, cx| -> Result<()> {
             Timer::after(ONLINE_SEARCH_DEBOUNCE_DELAY).await;
-
-            let is_current =
-                this.update(cx, |app, _cx| app.online_search_generation == generation)?;
-            if !is_current {
+            if !this.update(cx, |app, _| app.online_search_generation == generation)? {
                 return Ok(());
             }
-
             let task = Tokio::spawn_result(cx, async move {
-                let Some(frontend) = crate::plugin::frontend::global() else {
-                    return Ok(None);
-                };
-                let plan = frontend.plan(
-                    crate::plugin::abi::ServiceKind::Search,
-                    &crate::plugin::abi::RoutingPolicy::default(),
-                )?;
-                if plan.eligible_routes.is_empty() {
-                    return Ok(None);
-                }
-                let route = plan.eligible_routes[0].clone();
-                let search_res = frontend
-                    .search(&trimmed, 30, &crate::plugin::abi::RoutingPolicy::default())
-                    .await?;
-                // Retain the exact provider/account route for every search hit.
-                // A merged result must never use the first batch's route for all songs.
-                let tracks = search_res
-                    .batches
-                    .into_iter()
-                    .flat_map(|batch| {
-                        let route = batch.route;
-                        batch
-                            .tracks
-                            .into_iter()
-                            .map(move |track| (route.clone(), track))
-                    })
-                    .collect::<Vec<_>>();
-                Ok(Some((route, tracks)))
+                let frontend = crate::plugin::frontend::global()
+                    .ok_or_else(|| anyhow::anyhow!("search frontend unavailable"))?;
+                let result = frontend.search_in_provider(
+                    &trimmed, 30, &crate::plugin::abi::RoutingPolicy::default(), platform.as_deref(),
+                ).await?;
+                let unavailable = !result.client_ready || result.plan.eligible_routes.is_empty() || !result.task_errors.is_empty();
+                let routes = result.plan.eligible_routes;
+                let failures: HashSet<_> = result.failures.into_iter()
+                    .map(|failure| failure.route.provider_id)
+                    .collect();
+                let tracks: Vec<_> = result.batches.into_iter().flat_map(|batch| {
+                    let route = batch.route;
+                    batch.tracks.into_iter().map(move |track| (route.clone(), track))
+                }).collect();
+                Ok((tracks, failures, unavailable, routes))
             });
-
             let result = task.await;
             this.update(cx, |app, cx| {
                 if app.online_search_generation != generation {
                     return;
                 }
-
+                app.online_search_loading = false;
                 match result {
-                    Ok(Some((route, tracks))) => {
-                        let urls = tracks
-                            .iter()
-                            .filter_map(|(_, track)| track.cover_url.clone())
-                            .collect();
-                        crate::ui::image_cache::prefetch_urls(urls, cx);
-                        let like_routes: Vec<_> =
-                            tracks.iter().map(|(route, _)| route.clone()).collect();
-                        app.online_search_route = Some(route);
-                        app.online_search_results = tracks;
-                        let mut seen = HashSet::new();
-                        for route in like_routes {
-                            if seen.insert(super::favorite_sync::scope(&route)) {
-                                app.refresh_online_likes_for_route(route, false, cx);
+                    Ok((tracks, failures, unavailable, routes)) => {
+                        if !unavailable && failures.is_empty() {
+                            let query = app.search.trim().to_string();
+                            app.warm_searches.retain(|item| item.query != query || item.routes != routes);
+                            let entry = WarmSearch {
+                                query, routes, tracks: tracks.clone(), fetched_at_secs: now_secs(),
+                            };
+                            if app.config.search_history.iter().any(|item| item.eq_ignore_ascii_case(&entry.query)) {
+                                app.online_cache.remember_search(entry.clone());
                             }
+                            app.warm_searches.push_front(entry);
+                            app.warm_searches.truncate(MAX_WARM_SEARCHES);
+                        }
+                        let mut seen = HashSet::new();
+                        let like_routes: Vec<_> = tracks.iter().map(|(route, _)| route.clone())
+                            .filter(|route| seen.insert(super::favorite_sync::scope(route)))
+                            .collect();
+                        if (!unavailable && failures.is_empty()) || !tracks.is_empty() || app.online_search_results.is_empty() {
+                            app.online_search_results = tracks;
+                        }
+                        app.online_search_failed_providers = failures;
+                        app.online_search_failed = unavailable;
+                        for route in like_routes {
+                            app.refresh_online_likes_for_route(route, false, cx);
                         }
                     }
-                    _ => {
-                        app.online_search_route = None;
-                        app.online_search_results.clear();
-                    }
+                    Err(_) => app.online_search_failed = true,
                 }
-                app.online_search_loading = false;
                 app.notify_library_surface(cx);
             })?;
             Ok(())
-        })
-        .detach();
+        }).detach();
     }
 
+    #[cfg(not(target_os = "android"))]
     fn start_background_work(&mut self, cx: &mut Context<Self>) {
         if self.background_started {
             return;
@@ -6489,6 +7326,9 @@ impl MusicApp {
     }
 
     fn sync_immersive_after_visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if !visible {
+            crate::audio::visualizer::set_mechanical_enabled(false);
+        }
         let Some(fluid) = self.fluid_background.clone() else {
             return;
         };
@@ -6517,7 +7357,8 @@ impl MusicApp {
         let palette = self.artwork_palettes.get(&track_id).cloned();
         // Keep the ambient field alive for as long as the Stage occupies any
         // visible progress, including drawer motion and a paused transport.
-        let stage_visible = self.stage_open || self.stage_progress > 0.001;
+        let stage_visible = (self.stage_open || self.stage_progress > 0.001)
+            && self.config.stage.background == crate::settings::StageBackground::Fluid;
         let playing = self.snapshot.state == PlaybackState::Playing;
         fluid.update(cx, |view, cx| {
             view.sync(
@@ -6555,7 +7396,8 @@ impl MusicApp {
                 .as_ref()
                 .map_or(0, |track| track.id);
             let palette = self.artwork_palettes.get(&track_id).cloned();
-            let stage_visible = self.stage_open || self.stage_progress > 0.001;
+            let stage_visible = (self.stage_open || self.stage_progress > 0.001)
+                && self.config.stage.background == crate::settings::StageBackground::Fluid;
             fluid.update(cx, |view, cx| {
                 view.sync(
                     track_id,
@@ -6586,6 +7428,10 @@ impl MusicApp {
     }
 
     fn notify_transport_position_surfaces(&mut self, cx: &mut Context<MusicApp>) {
+        #[cfg(target_os = "android")]
+        if let Some(progress) = &self.mobile_capsule_progress {
+            progress.update(cx, |_, cx| cx.notify());
+        }
         if let Some(progress) = self.playback_progress.clone() {
             progress.update(cx, |_, cx| cx.notify());
         }
@@ -6666,9 +7512,12 @@ impl MusicApp {
             || queue_changed
             || previous_error.as_deref() != self.snapshot.error.as_deref();
 
+        let persistent_track = self.uses_persistent_track();
         if self.drag_target.is_none() {
             self.position_ms = self.snapshot.position_ms;
-            self.config.position_ms = self.position_ms;
+            if persistent_track {
+                self.config.position_ms = self.position_ms;
+            }
         }
 
         if let Some(ratio) = self.pending_volume_ratio
@@ -6677,7 +7526,7 @@ impl MusicApp {
             self.pending_volume_ratio = None;
         }
 
-        if self.snapshot.current_track.is_some() {
+        if persistent_track && self.snapshot.current_track.is_some() {
             self.config.current_track = self.snapshot.current_track.as_ref().map(|track| track.id);
         }
 
@@ -6759,10 +7608,11 @@ impl MusicApp {
             self.snapshot.duration_ms = duration_ms;
             if self.drag_target.is_none() {
                 self.position_ms = position_ms;
-                self.config.position_ms = position_ms;
+                self.set_persistent_position(position_ms);
             }
 
             if state == PlaybackState::Playing
+                && self.uses_persistent_track()
                 && self.last_saved_at.elapsed() >= Duration::from_secs(3)
             {
                 let diff = (self.position_ms as i64 - self.last_saved_position_ms as i64).abs();
@@ -6792,7 +7642,8 @@ impl MusicApp {
     }
 
     fn ensure_system_media_async(&mut self, cx: &mut Context<MusicApp>) {
-        if self.system_media.is_some()
+        if cfg!(target_os = "android")
+            || self.system_media.is_some()
             || self.system_media_init_in_flight
             || self.system_media_update_in_flight
             || self.system_media_init_attempts >= 10
@@ -6836,7 +7687,12 @@ impl MusicApp {
         let state = self.snapshot.state;
         let position_ms = self.snapshot.position_ms;
         let track_id = track.as_ref().map(|track| track.id);
+        #[cfg(target_os = "android")]
+        let media_art = track_id.and_then(|id| self.artworks.get(&id).cloned());
         let metadata_fingerprint = crate::media_controls::metadata_fingerprint(track.as_ref());
+        #[cfg(target_os = "android")]
+        let metadata_fingerprint = metadata_fingerprint
+            ^ media_art.as_ref().map_or(0, |cover| cover.as_ptr() as u64);
         let position_sec = position_ms / 1000;
         let needs_update = self.system_media_sync_dirty
             || self.last_system_media_track_id != track_id
@@ -6857,6 +7713,8 @@ impl MusicApp {
 
         let task = Tokio::spawn_result(cx, async move {
             tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "android")]
+                bridge.set_artwork(media_art);
                 let metadata_synced = bridge.update_metadata(track.as_ref());
                 let playback_synced = bridge.update_playback(state, position_ms);
                 (bridge, metadata_synced && playback_synced)
@@ -6876,6 +7734,10 @@ impl MusicApp {
                             crate::media_controls::metadata_fingerprint(
                                 this.snapshot.current_track.as_ref(),
                             );
+                        #[cfg(target_os = "android")]
+                        let current_metadata_fingerprint = current_metadata_fingerprint
+                            ^ current_track_id.and_then(|id| this.artworks.get(&id))
+                                .map_or(0, |cover| cover.as_ptr() as u64);
                         let current_position_sec = this.snapshot.position_ms / 1000;
                         this.system_media_sync_dirty = this.system_media_sync_dirty
                             || !sync_ok
@@ -7206,6 +8068,7 @@ impl MusicApp {
         self.volume_dragging = false;
         self.sync_transport_surfaces(cx);
         if was_progress {
+            stage_lyrics::cancel_scrub_if_created(self.snapshot.position_ms, cx);
             stage_lyrics::sync_if_created(self, cx);
         }
     }
@@ -7220,7 +8083,8 @@ impl MusicApp {
         if self.send(PlayerCommand::Seek(Duration::from_millis(clamped))) {
             self.snapshot.position_ms = clamped;
             self.position_ms = clamped;
-            self.config.position_ms = clamped;
+            self.set_persistent_position(clamped);
+            stage_lyrics::commit_seek_if_created(clamped, cx);
         }
         // Even a rejected seek must close the preview phase in retained
         // transport, lyric and clock views. A committed seek also rebases
@@ -7621,6 +8485,7 @@ impl Render for MusicApp {
                 },
             ));
         }
+        #[cfg(not(target_os = "android"))]
         self.start_background_work(cx);
         self.start_runtime_events(cx);
         self.ensure_plugin_sessions_restored(cx);
@@ -7630,13 +8495,27 @@ impl Render for MusicApp {
                 this.sync_appearance(window, cx);
             }));
         }
+        super::startup_reveal::observe(self, window, cx);
         if self.onboarding.is_some() {
-            return super::onboarding::render(self, window, cx);
+            let content = div()
+                .size_full()
+                .relative()
+                .child(super::onboarding::render(self, window, cx))
+                .into_any_element();
+            #[cfg(target_os = "android")]
+            let content = android_inset_content(content, window, cx);
+            return content;
+        }
+
+        #[cfg(target_os = "android")]
+        if self.mobile_auth_open {
+            let content = self.mobile_auth_screen(cx);
+            return android_inset_content(content, window, cx);
         }
 
         let now = std::time::Instant::now();
         if self.sidebar_motion.deadline().is_some_and(|end| now < end) {
-            window.request_invalidation_for(cx.entity_id(), now + Duration::from_millis(16), cx);
+            window.request_animation_frame();
         }
         self.finish_stage_transition_if_due(now, cx);
         self.schedule_stage_transition_deadline(window, cx);
@@ -7707,14 +8586,15 @@ impl Render for MusicApp {
             let _ = stage_controls::titlebar_view(self, cx);
         }
 
-        let is_idle = self.stage_open
+        let is_idle = !cfg!(target_os = "android") && self.stage_open
             && self.active_modal.is_none()
             && self.stage_last_user_activity.elapsed() >= stage_chrome::IDLE_TIMEOUT
             && !self.seeking
             && !self.volume_dragging
             && !self.stage_controls_hovered;
 
-        if self.stage_open
+        if !cfg!(target_os = "android")
+            && self.stage_open
             && self.stage_suppress_wake_until.is_none()
             && !is_idle
             && !self.seeking
@@ -7741,7 +8621,8 @@ impl Render for MusicApp {
             let fluid_palette = self.artwork_palettes.get(&fluid_track_id).cloned();
             // Keep the ambient field alive whenever any Stage progress is
             // visible. Transport state and drawer motion must not freeze it.
-            let fluid_active = self.stage_open || self.stage_progress > 0.001;
+            let fluid_active = (self.stage_open || self.stage_progress > 0.001)
+                && self.config.stage.background == crate::settings::StageBackground::Fluid;
             let fluid_dynamic = self.config.dynamic_blur;
             fluid_background.update(cx, |view, cx| {
                 view.sync(
@@ -7762,6 +8643,42 @@ impl Render for MusicApp {
 
         let stage_fully_covering =
             self.stage_open && self.stage_progress >= 0.999 && !self.stage_animating;
+        #[cfg(target_os = "android")]
+        {
+            crate::android::set_stage_system_bar(
+                stage_fully_covering,
+                self.stage_suppress_wake_until.is_some() && self.active_modal.is_none(),
+            );
+            super::touch_feedback::surface(if self.stage_open
+                || self.stage_animating
+                || self.mobile_menu_open
+                || self.active_modal.is_some()
+                || self.mobile_auth_is_open()
+            {
+                None
+            } else {
+                Some(self.queue_drawer_open || self.queue_drawer_motion.deadline().is_some())
+            });
+            use super::touch_seek::Surface as SeekSurface;
+            let seek_surface = if self.active_modal.is_some()
+                || self.mobile_menu_open || self.mobile_auth_is_open()
+                || self.queue_drawer_open || self.queue_drawer_motion.deadline().is_some()
+            {
+                None
+            } else if stage_fully_covering {
+                Some(SeekSurface::Stage)
+            } else if !self.stage_open && !self.stage_animating {
+                Some(SeekSurface::Capsule)
+            } else {
+                None
+            };
+            super::touch_seek::surface(seek_surface);
+            crate::android::set_home_pan_gate(
+                self.page == AppPage::Home && !self.stage_open && !self.stage_animating
+                    && !self.mobile_menu_open && !self.queue_drawer_open
+                    && self.active_modal.is_none() && !self.mobile_auth_is_open(),
+            );
+        }
 
         // Once the immersive Stage fully covers the window, do not even synchronize/build the
         // hidden application shell. This removes sidebar/online-playlist/mini-player work from
@@ -7771,6 +8688,7 @@ impl Render for MusicApp {
             // redraw. Never expose the light Home canvas under a fully open stage.
             div().size_full().bg(theme::STAGE_BG).into_any_element()
         } else {
+            #[cfg(not(target_os = "android"))]
             let (playback_progress, playback_time) = self.ensure_playback_progress(cx);
             let main_page = match self.page {
                 AppPage::Player => {
@@ -7796,12 +8714,30 @@ impl Render for MusicApp {
             let search_width = header_search_width(viewport_width, brand_width);
             let content = match main_page {
                 AppPage::Home => home_page.clone().into_any_element(),
-                AppPage::Library => library_page.into_any_element(),
+                AppPage::Library | AppPage::Search => library_page.into_any_element(),
                 AppPage::Player => home_page.into_any_element(),
-                AppPage::Settings => settings_page::render(self, cx),
+                AppPage::Settings => {
+                    self.request_output_devices(cx);
+                    settings_page::render(self, cx)
+                },
                 AppPage::OnlinePlaylist => online_playlist_page.into_any_element(),
             };
 
+            #[cfg(target_os = "android")]
+            let header = self.mobile_header(cx).into_any_element();
+            #[cfg(target_os = "android")]
+            let mobile_menu = self.mobile_menu_open.then(|| self.mobile_menu(window, cx));
+            #[cfg(not(target_os = "android"))]
+            let header = self.app_header(search_input, window, sidebar_width, search_width, cx).into_any_element();
+            #[cfg(target_os = "android")]
+            let transport = (!self.stage_open && !self.stage_animating).then(|| {
+                let backdrop = matches!(main_page, AppPage::Home | AppPage::OnlinePlaylist);
+                self.mobile_transport(backdrop, window, cx).into_any_element()
+            });
+            #[cfg(not(target_os = "android"))]
+            let transport = player::mini_player(
+                self, cx, viewport_width, playback_progress, playback_time,
+            ).into_any_element();
             div()
                 .id("music-app-base-shell")
                 .size_full()
@@ -7813,7 +8749,13 @@ impl Render for MusicApp {
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
                     let modifiers = event.keystroke.modifiers;
-                    if key == "escape" && this.queue_drawer_open {
+                    if key == "escape" && this.home_source_menu {
+                        cx.stop_propagation();
+                        this.toggle_home_sources(cx);
+                    } else if key == "escape" && this.search_scope_dropdown_open {
+                        cx.stop_propagation();
+                        this.toggle_search_scope_menu(cx);
+                    } else if key == "escape" && this.queue_drawer_open {
                         cx.stop_propagation();
                         this.begin_queue_drawer_transition(false, cx);
                     } else if this.acoustid_key_active {
@@ -7823,6 +8765,11 @@ impl Render for MusicApp {
                         this.navigate_back(cx);
                     } else if modifiers.control && key.eq_ignore_ascii_case("f") {
                         this.search_active = true;
+                        if this.base_page() != AppPage::Search {
+                            this.remember_navigation();
+                            this.display_base_page(AppPage::Search, cx);
+                            this.trigger_online_search(this.search.clone(), cx);
+                        }
                         if let Some(input) = &this.search_input {
                             let handle = input.read(cx).focus_handle(cx);
                             window.focus(&handle, cx);
@@ -7839,12 +8786,18 @@ impl Render for MusicApp {
                         this.seek_relative(10_000, cx);
                     }
                 }))
-                .child(self.app_header(search_input, window, sidebar_width, search_width, cx))
+                .child({
+                    #[cfg(target_os = "android")]
+                    { div().flex_none().pt(px(android_safe_bars(cx).0)).child(header) }
+                    #[cfg(not(target_os = "android"))]
+                    { header }
+                })
                 .child(
                     div()
                         .flex()
                         .flex_1()
                         .min_h(px(0.0))
+                        .when(cfg!(target_os = "android"), |body| body.pb(px(android_safe_bars(cx).1)))
                         .children((sidebar_width > 0.0).then(|| {
                             div()
                                 .w(px(sidebar_width))
@@ -7862,17 +8815,26 @@ impl Render for MusicApp {
                                 .min_w(px(0.0))
                                 .h_full()
                                 .overflow_hidden()
+                                .when(cfg!(target_os = "android")
+                                    && !matches!(main_page, AppPage::Home | AppPage::OnlinePlaylist), |page| {
+                                    page.pb(px(super::control_glass::MOBILE_CAPSULE_RESERVE))
+                                })
                                 .child(content),
                         ),
                 )
-                .child(player::mini_player(
-                    self,
-                    cx,
-                    f32::from(window.viewport_size().width),
-                    playback_progress,
-                    playback_time,
-                ))
-                .children(show_search_history.then(|| {
+                .children({
+                    #[cfg(target_os = "android")]
+                    { transport }
+                    #[cfg(not(target_os = "android"))]
+                    { Some(transport) }
+                })
+                .children({
+                    #[cfg(target_os = "android")]
+                    { mobile_menu }
+                    #[cfg(not(target_os = "android"))]
+                    { None::<gpui::AnyElement> }
+                })
+                .children((!cfg!(target_os = "android") && show_search_history).then(|| {
                     div()
                         .absolute()
                         .top(px(APP_HEADER_HEIGHT - 4.0))
@@ -7905,9 +8867,13 @@ impl Render for MusicApp {
                 stage_position(self.stage_transition_from),
                 stage_position(self.stage_transition_to),
             );
+            #[cfg(target_os = "android")]
+            let stage_titlebar_top = cx.global::<crate::android::ContentInsets>().stage_top;
+            #[cfg(not(target_os = "android"))]
+            let stage_titlebar_top = 0.0;
             let stage_titlebar = div()
                 .w_full()
-                .h(px(38.0))
+                .h(px(APP_HEADER_HEIGHT))
                 .child(AnyView::from(stage_controls::titlebar_view(self, cx)));
 
             let stage_layer = div()
@@ -7956,7 +8922,7 @@ impl Render for MusicApp {
                 .child(
                     div()
                         .absolute()
-                        .top(px(0.0))
+                        .top(px(stage_titlebar_top))
                         .left(px(0.0))
                         .right(px(0.0))
                         .child(stage_titlebar),
@@ -7980,49 +8946,65 @@ impl Render for MusicApp {
                                 }),
                             )
                     }),
-                )
-                .composite_layer();
+                );
 
-            let stage_surface = if self.stage_animating {
-                if self.stage_transition_started_at.is_some() {
-                    // The drawer enters fast and settles without bounce. Closing
-                    // keeps the symmetric ease so the reverse motion is calm.
-                    let easing = if self.stage_transition_to >= 0.5 {
-                        Easing::OutCubic
-                    } else {
-                        Easing::InOutCubic
-                    };
+            if cfg!(target_os = "android") {
+                // Translate the native scene directly; do not capture the full Stage
+                // (including the animated background) into a second display-sized texture.
+                let id = ElementId::NamedInteger(
+                    SharedString::new_static("mobile-stage-drawer-motion"),
+                    self.stage_transition_epoch,
+                );
+                let surface = if self.stage_transition_started_at.is_some() {
                     let animation = Animation::from_spec(
-                        AnimationSpec::new(self.stage_transition_duration).ease(easing),
+                        AnimationSpec::new(self.stage_transition_duration)
+                            .ease(stage_transition_easing(self.stage_transition_to)),
                     )
                     .with_property(motion);
                     stage_layer
-                        .with_animation(
-                            ElementId::NamedInteger(
-                                SharedString::new_static("stage-drawer-transition"),
-                                self.stage_transition_epoch,
-                            ),
-                            animation,
-                            |element, _| element,
-                        )
+                        .with_visual_animation(id, animation)
+                        .expect("mobile stage translation uses the presentation lane")
+                        .into_any_element()
+                } else if self.stage_animating {
+                    stage_layer
+                        .with_stable_sampled_animation(id, motion, 0.0, false)
                         .into_any_element()
                 } else {
-                    stage_layer
-                        .with_stable_sampled_animation(
-                            ElementId::NamedInteger(
-                                SharedString::new_static("stage-drawer-sampled"),
-                                self.stage_transition_epoch,
-                            ),
-                            motion,
-                            0.0,
-                            false,
-                        )
-                        .into_any_element()
-                }
+                    stage_layer.into_any_element()
+                };
+                Some(surface)
             } else {
-                stage_layer.into_any_element()
+            let stage_layer = stage_layer.composite_layer();
+            // Keep the same element identity above the Stage from the first
+            // sample through the fully open state. Removing the animation
+            // wrapper at 220 ms remounts the lyric descendants and restarts
+            // their longer stagger. The completed scene track rests at 0 px.
+            let id = ElementId::NamedInteger(
+                SharedString::new_static("stage-drawer-motion"),
+                self.stage_transition_epoch,
+            );
+            let stage_surface = if self.stage_transition_started_at.is_some() {
+                let easing = stage_transition_easing(self.stage_transition_to);
+                let animation = Animation::from_spec(
+                    AnimationSpec::new(self.stage_transition_duration).ease(easing),
+                )
+                .with_property(motion);
+                stage_layer
+                    .with_visual_animation(id, animation)
+                    .expect("stage drawer translation uses the presentation lane")
+                    .into_any_element()
+            } else {
+                stage_layer
+                    .with_stable_sampled_animation(
+                        id,
+                        motion,
+                        if self.stage_animating { 0.0 } else { 1.0 },
+                        false,
+                    )
+                    .into_any_element()
             };
             Some(stage_surface)
+            }
         } else {
             None
         };
@@ -8055,8 +9037,7 @@ impl Render for MusicApp {
                 )
             });
         let global_modal = super::components::modal::render(self, cx);
-
-        div()
+        let content = div()
             .id("music-app-root")
             .size_full()
             .relative()
@@ -8081,8 +9062,34 @@ impl Render for MusicApp {
                     .child(AnyView::from(stack.clone()))
                     .into_any_element()
             }))
-            .into_any_element()
+            .into_any_element();
+        #[cfg(target_os = "android")]
+        let content = android_inset_content(content, window, cx);
+        content
     }
+}
+
+pub(super) fn android_safe_bars(_cx: &App) -> (f32, f32) {
+    #[cfg(target_os = "android")]
+    {
+        let safe = _cx.global::<crate::android::ContentInsets>();
+        (safe.stage_top, safe.stage_bottom)
+    }
+    #[cfg(not(target_os = "android"))]
+    (0.0, 0.0)
+}
+
+#[cfg(target_os = "android")]
+fn android_inset_content(content: gpui::AnyElement, window: &Window, cx: &App) -> gpui::AnyElement {
+    let keyboard = cx.try_global::<crate::android::ContentInsets>()
+        .map_or(0.0, |insets| insets.keyboard_bottom);
+    if keyboard == 0.0 {
+        return content;
+    }
+    let height = (f32::from(window.viewport_size().height) - keyboard).max(1.0);
+    div().size_full().bg(theme::bg_canvas()).child(
+        div().relative().w_full().h(px(height)).child(content),
+    ).into_any_element()
 }
 
 const SIDEBAR_HOVER_GROUP: &str = "music-app-sidebar-hover";
@@ -8256,7 +9263,7 @@ fn search_history_dropdown(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::
         .bg(theme::bg_card())
         .border_1()
         .border_color(theme::border_card())
-        .shadow_sm()
+        .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_sm())
         .flex()
         .flex_col()
         .gap_2()
@@ -8807,23 +9814,15 @@ fn sidebar(app: &MusicApp, width: f32, cx: &mut Context<MusicApp>) -> impl IntoE
                                         );
                                     }),
                                 ))
-                                .children(app.has_online_plugins.then(|| {
-                                    sidebar_item(
-                                        crate::i18n::text("ui-music-services-08702c","音乐服务"),
-                                        icon!(cloud),
-                                        app.page == AppPage::Settings
-                                            && (settings_page::workspace()
-                                                == settings_page::SettingsWorkspace::Authentication
-                                                || settings_page::workspace()
-                                                    == settings_page::SettingsWorkspace::Services),
-                                        cx.listener(|this, _, _, cx| {
-                                            this.show_settings_workspace(
-                                                settings_page::SettingsWorkspace::Authentication,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                }))
+                                .child(sidebar_item(
+                                    crate::i18n::text("service-page-title", "账号管理"),
+                                    icon!(cloud),
+                                    app.page == AppPage::Settings
+                                        && settings_page::workspace() == settings_page::SettingsWorkspace::Services,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.show_settings_workspace(settings_page::SettingsWorkspace::Services, cx);
+                                    }),
+                                ))
                                 .child(sidebar_item(
                                     crate::i18n::text("ui-preferences-57907a","偏好设置"),
                                     icon!(settings),
@@ -9463,9 +10462,13 @@ mod tests {
     #[test]
     fn stage_transition_is_short_and_bounded() {
         assert_eq!(STAGE_TRANSITION_DURATION, Duration::from_millis(220));
-        assert_eq!(stage_ease_in_out_cubic(0.0), 0.0);
-        assert!((stage_ease_in_out_cubic(0.5) - 0.5).abs() < f32::EPSILON);
-        assert_eq!(stage_ease_in_out_cubic(1.0), 1.0);
+        for target in [0.0, 1.0] {
+            let easing = stage_transition_easing(target);
+            assert_eq!(easing.sample(0.0), 0.0);
+            assert_eq!(easing.sample(1.0), 1.0);
+        }
+        assert_eq!(stage_transition_easing(0.0).sample(0.5), 0.5);
+        assert_eq!(stage_transition_easing(1.0).sample(0.5), 0.875);
     }
 
     #[test]
@@ -9898,7 +10901,21 @@ mod transport_queue_tests {
     }
 
     #[test]
-    fn search_results_form_a_queue_only_for_one_same_route() {
+    fn warm_search_accepts_a_subset_but_never_a_different_account() {
+        let qq = test_route("io.yinqidao.qqmusic", "account-a");
+        let netease = test_route("io.yinqidao.netease", "account-b");
+        let different = test_route("io.yinqidao.qqmusic", "account-c");
+        let entry = WarmSearch {
+            query: "兰花草".into(), routes: vec![netease.clone(), qq.clone()],
+            tracks: Vec::new(), fetched_at_secs: now_secs(),
+        };
+        assert!(reusable_search(&entry, "兰花草", &[qq]));
+        assert!(!reusable_search(&entry, "兰花草", &[different]));
+        assert!(!reusable_search(&entry, "other", &[netease]));
+    }
+
+    #[test]
+    fn mixed_search_results_queue_only_tracks_for_the_clicked_route() {
         let route = test_route("io.yinqidao.netease", "account-a");
         let multi = vec![
             (route.clone(), test_remote("1")),
@@ -9913,7 +10930,8 @@ mod transport_queue_tests {
 
         let mut mixed = multi;
         mixed[1].0 = test_route("io.yinqidao.qqmusic", "account-b");
-        assert!(online_search_queue_tracks(&mixed, &route).is_none());
+        let queue = online_search_queue_tracks(&mixed, &route).expect("filtered queue");
+        assert_eq!(queue.iter().map(|track| track.title.as_str()).collect::<Vec<_>>(), ["track-1", "track-3"]);
         assert!(online_search_queue_tracks(&mixed, &mixed[1].0).is_none());
     }
 

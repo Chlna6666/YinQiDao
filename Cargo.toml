@@ -12,6 +12,7 @@ resolver = "2"
 members = [
     ".",
     "crates/lucide-gpui",
+    "crates/yinqidao-android-host",
     "crates/audio-simd",
     "crates/audio-spatial",
     "crates/audio-codec-core",
@@ -20,11 +21,12 @@ members = [
 ]
 
 [workspace.dependencies]
-gpui = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "565afb556b1ba42f6753c460ad67dca84895c117", default-features = false }
-gpui_platform = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "565afb556b1ba42f6753c460ad67dca84895c117" }
-gpui_tokio = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "565afb556b1ba42f6753c460ad67dca84895c117" }
+gpui = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1", default-features = false }
+gpui_platform = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1" }
+gpui_tokio = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1" }
 
 [dependencies]
+unicode-segmentation = "1.13"
 anyhow = "1"
 base64 = "0.22"
 cpal = "0.16"
@@ -44,10 +46,8 @@ image = { version = "0.25", default-features = false, features = [
     "webp",
 ] }
 lofty = "0.22"
-mimalloc = { version = "0.1.52", default-features = false }
 notify = "8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rfd = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies"] }
 ringbuf = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rusty-chromaprint = "0.3"
@@ -82,20 +82,27 @@ yinqidao-codec-avs3 = { path = "crates/audio-codec-avs3" }
 
 gpui_platform = { workspace = true }
 gpui_tokio = { workspace = true }
-egpui = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "63a5ae799f6e8b2b29fa62f75eae5e3b30b87fdf", default-features = false, features = ["desktop"] }
+egpui = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1", default-features = false, features = ["desktop"] }
 # Native BMCBL renderer-extension and retained 3D scene interfaces.
-gpui_3d = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "565afb556b1ba42f6753c460ad67dca84895c117", default-features = false, features = [
+gpui_3d = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1", default-features = false, features = [
     "gpui-sidecar",
 ] }
-gfx-core = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "565afb556b1ba42f6753c460ad67dca84895c117" }
-souvlaki = "0.8.3"
+gfx-core = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1" }
 gpui-router = "0.3.0"
 rayon = "1.10"
 qrcode = { version = "0.14.1", default-features = false }
 
 [build-dependencies]
 # Compile YinQiDao WGSL to DXBC/SPIR-V/MSL/GLSL at build time.
-gfx-shader-build = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "565afb556b1ba42f6753c460ad67dca84895c117" }
+gfx-shader-build = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1" }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+rfd = "0.17"
+souvlaki = "0.8.3"
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui = { workspace = true, features = ["nova-gfx-vulkan", "nova-gfx-opengl"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
@@ -122,8 +129,8 @@ gpui = { workspace = true, features = [
 # The GPUI branch patches gpu-allocator (DX12 detailed report) in-tree;
 # consume it from the same revision instead of keeping a local vendor copy.
 [patch.crates-io]
-gpu-allocator = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "565afb556b1ba42f6753c460ad67dca84895c117" }
-gpui = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "565afb556b1ba42f6753c460ad67dca84895c117" }
+gpu-allocator = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1" }
+gpui = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1" }
 
 [lints.rust]
 unsafe_code = "warn"
@@ -149,3 +156,7 @@ debug = 0
 opt-level = 3
 debug = 2
 panic = "unwind"
+
+[profile.android-dev]
+inherits = "dev"
+debug = "line-tables-only"

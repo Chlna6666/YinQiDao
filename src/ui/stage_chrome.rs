@@ -26,7 +26,8 @@ pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[inline]
 fn idle_hidden(app: &MusicApp) -> bool {
-    app.stage_open
+    !cfg!(target_os = "android")
+        && app.stage_open
         && app.stage_last_user_activity.elapsed() >= IDLE_TIMEOUT
         && !app.seeking
         && !app.volume_dragging

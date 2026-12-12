@@ -51,7 +51,12 @@ pub fn install_panic_diagnostics(base_dir: &Path) {
     }));
 }
 
-pub fn init_logging(config: &LogConfig, base_dir: &Path) -> Option<WorkerGuard> {
+pub struct LogGuards {
+    _console: WorkerGuard,
+    _file: Option<WorkerGuard>,
+}
+
+pub fn init_logging(config: &LogConfig, base_dir: &Path) -> LogGuards {
     let level_str = match config.level.to_lowercase().as_str() {
         // “debug” means application diagnostics, not every dependency's internal compiler/driver
         // trace. Keep third-party crates at a sane baseline so Naga/WGPU shader overload dumps do
@@ -88,7 +93,10 @@ pub fn init_logging(config: &LogConfig, base_dir: &Path) -> Option<WorkerGuard> 
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
 
+    // A slow terminal must not block the UI, audio or GPU owner thread.
+    let (console, console_guard) = tracing_appender::non_blocking(std::io::stdout());
     let stdout_layer = tracing_subscriber::fmt::layer()
+        .with_writer(console)
         .with_target(false)
         .with_thread_names(true)
         .with_ansi(true);
@@ -101,7 +109,10 @@ pub fn init_logging(config: &LogConfig, base_dir: &Path) -> Option<WorkerGuard> 
                 .with(filter)
                 .with(stdout_layer);
             let _ = subscriber.try_init();
-            return None;
+            return LogGuards {
+                _console: console_guard,
+                _file: None,
+            };
         }
 
         let file_appender = tracing_appender::rolling::daily(&logs_dir, "yinqidao.log");
@@ -119,12 +130,18 @@ pub fn init_logging(config: &LogConfig, base_dir: &Path) -> Option<WorkerGuard> 
             .with(file_layer);
 
         let _ = subscriber.try_init();
-        Some(guard)
+        LogGuards {
+            _console: console_guard,
+            _file: Some(guard),
+        }
     } else {
         let subscriber = tracing_subscriber::registry()
             .with(filter)
             .with(stdout_layer);
         let _ = subscriber.try_init();
-        None
+        LogGuards {
+            _console: console_guard,
+            _file: None,
+        }
     }
 }

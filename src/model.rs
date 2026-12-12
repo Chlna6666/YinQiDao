@@ -328,6 +328,7 @@ pub enum AppPage {
     #[default]
     Home,
     Library,
+    Search,
     Player,
     Settings,
     OnlinePlaylist,
@@ -338,6 +339,7 @@ impl AppPage {
         match self {
             Self::Home => "/",
             Self::Library => "/library",
+            Self::Search => "/search",
             Self::Player => "/player",
             Self::Settings => "/settings",
             Self::OnlinePlaylist => "/online-playlist",
@@ -348,6 +350,7 @@ impl AppPage {
         match path {
             "/player" => Self::Player,
             "/library" => Self::Library,
+            "/search" => Self::Search,
             "/settings" => Self::Settings,
             "/online-playlist" => Self::OnlinePlaylist,
             _ => Self::Home,

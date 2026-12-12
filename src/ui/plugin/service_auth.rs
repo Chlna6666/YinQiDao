@@ -49,6 +49,10 @@ impl SensitiveValue {
         Self(value.into_bytes())
     }
 
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or_default().trim()
+    }
+
     fn into_string(mut self) -> Result<String> {
         let bytes = std::mem::take(&mut self.0);
         String::from_utf8(bytes).map_err(|_| anyhow!("认证输入不是有效 UTF-8"))
@@ -72,6 +76,8 @@ struct AuthWorkspaceState {
     options_loading: bool,
     options_loaded: bool,
     options_request_id: u64,
+    sms_last_request: Option<std::time::Instant>,
+    sms_request_id: Option<u64>,
     options: Arc<Vec<AuthProviderOption>>,
     flow_busy: bool,
     flow_request_id: u64,
@@ -90,6 +96,8 @@ impl Default for AuthWorkspaceState {
             options_loading: false,
             options_loaded: false,
             options_request_id: 0,
+            sms_last_request: None,
+            sms_request_id: None,
             options: Arc::new(Vec::new()),
             flow_busy: false,
             flow_request_id: 0,
@@ -121,6 +129,15 @@ struct AuthInputKey {
     flow_id: u64,
     field_id: String,
 }
+
+#[cfg(target_os = "android")]
+#[path = "service_auth_mobile.rs"]
+mod mobile;
+#[cfg(target_os = "android")]
+pub(crate) use mobile::{mobile_auth_has_step, render_mobile_auth};
+
+const NETEASE_SMS_FIELD: &str = "send_sms";
+const SMS_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 
 static AUTH_STATE: OnceLock<Mutex<AuthWorkspaceState>> = OnceLock::new();
 
@@ -696,6 +713,8 @@ fn provider_list(
                 )),
                 if option.plugin_id == "io.yinqidao.qqmusic" && method == AuthMethod::QrCode {
                     crate::i18n::text("ui-sign-in-with-qq-qr-code-18b086","QQ 扫码登录")
+                } else if option.plugin_id == "io.yinqidao.netease" && method == AuthMethod::CustomForm {
+                    crate::i18n::text("ui-auth-netease-phone", "手机号登录")
                 } else {
                     auth_method_label(method)
                 },
@@ -910,10 +929,13 @@ fn complete_begin(
                 None
             };
             state.status = match flow.challenge.kind {
+                AuthChallengeKind::Form if cfg!(target_os = "android") => String::new(),
                 AuthChallengeKind::Form => crate::i18n::text("ui-enter-each-sign-in-field-and-press-enter-to-b64fd4", "认证表单已就绪；逐项输入并按 Enter 确认。").into(),
                 AuthChallengeKind::QrCode => {
                     if flow.plugin_id == "io.yinqidao.qqmusic" {
                         crate::i18n::text("ui-scan-with-qq-and-confirm-on-your-phone-059e7d", "二维码已就绪，请使用手机 QQ 扫码并在手机上确认。").into()
+                    } else if flow.plugin_id == "io.yinqidao.netease" {
+                        crate::i18n::text("ui-auth-netease-qr-pc", "用网易云 App 扫码并确认。网易云授权页可能显示「电脑端登录」。").into()
                     } else {
                         crate::i18n::text("ui-scan-the-qr-code-with-the-music-service-app-4244f0", "二维码已就绪，请使用对应的音乐 App 扫码登录。").into()
                     }
@@ -923,7 +945,12 @@ fn complete_begin(
             state.active_flow = Some(flow);
         }
         Err(error) => {
-            state.status = format!("创建认证 challenge 失败：{error:#}");
+            let error = format!("{error:#}");
+            state.status = if auth_dns_blocked(&error) {
+                auth_dns_hint().into()
+            } else {
+                format!("创建认证 challenge 失败：{error}")
+            };
         }
     }
     drop(state);
@@ -970,7 +997,7 @@ fn challenge_card(
                                 .rounded_xl()
                                 .border_1()
                                 .border_color(theme::border_card())
-                                .shadow_sm()
+                                .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_sm())
                                 .child(
                                     img(EncodedImageBytes::new(ImageFormat::Png, png))
                                         .render_to_bounds()
@@ -1054,13 +1081,34 @@ fn challenge_card(
                         .child("表单已提交。若 Provider 仍返回 Pending，请使用“检查状态”；敏感字段已从 Host 暂存缓冲移除。"),
                 );
             } else {
-                for field in flow.challenge.fields.iter().cloned() {
+                for field in flow.challenge.fields.iter().filter(|field| {
+                    !is_netease_phone_form(&flow) || field.key != NETEASE_SMS_FIELD
+                }).cloned() {
                     content = content.child(form_field_row(flow_id, field, committed_fields, view));
                 }
             }
         }
     }
 
+    let phone_form = is_netease_phone_form(&flow);
+    let sms_button = (phone_form && !form_submitted
+        && flow.challenge.fields.iter().any(|field| field.key == NETEASE_SMS_FIELD)).then(|| {
+        let (label, cooldown) = sms_button_state();
+        action_button(
+            SharedString::from(format!("plugin-auth-sms-{flow_id}")),
+            label,
+            busy || cooldown,
+            cx.listener(move |_, _, _, cx| request_netease_sms(flow_id, cx)),
+        )
+    });
+    let submit_button = (phone_form && !form_submitted).then(|| {
+        action_button(
+            SharedString::from(format!("plugin-auth-submit-{flow_id}")),
+            crate::i18n::text("ui-auth-submit-phone", "登录"),
+            busy,
+            cx.listener(move |_, _, _, cx| submit_netease_phone_form(flow_id, cx)),
+        )
+    });
     let can_poll = flow.challenge.kind != AuthChallengeKind::Form || form_submitted;
     let poll_button = can_poll.then(|| {
         action_button(
@@ -1119,6 +1167,8 @@ fn challenge_card(
                 .flex()
                 .flex_wrap()
                 .gap_2()
+                .children(sms_button)
+                .children(submit_button)
                 .children(poll_button)
                 .child(action_button(
                     SharedString::from(format!("plugin-auth-cancel-{flow_id}")),
@@ -1141,8 +1191,35 @@ fn form_field_row(
         field_id: field.key.clone(),
     };
     if let Some(input) = active_input(&key) {
-        return div()
-            .flex()
+        let row = div();
+        #[cfg(target_os = "android")]
+        let row = {
+            let editor = input.clone();
+            let notify = view.clone();
+            row.relative().child(
+                gpui::canvas(
+                    move |bounds, window, cx| {
+                        if !cx.try_global::<crate::android::ContentInsets>()
+                            .is_some_and(|inset| inset.keyboard_bottom > 0.0)
+                            || !editor.read(cx).focus_handle(cx).is_focused(window)
+                        {
+                            return;
+                        }
+                        if let Some((scroll, offset)) = cx
+                            .global::<crate::android::AuthImeScroll>()
+                            .reveal(editor.entity_id(), bounds)
+                        {
+                            cx.defer(move |cx| {
+                                scroll.set_offset(offset);
+                                let _ = notify.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                ).absolute().inset_0(),
+            )
+        };
+        return row.flex()
             .flex_col()
             .gap_1()
             .child(
@@ -1151,13 +1228,15 @@ fn form_field_row(
                     .text_color(theme::text_secondary())
                     .child(field.value),
             )
-            .child(input)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_tertiary())
-                    .child(crate::i18n::text("ui-sensitive-field-press-enter-to-confirm-065317", "敏感输入 · 按 Enter 确认此字段")),
-            )
+            .child(input.clone())
+            .child(action_button(
+                SharedString::from(format!("plugin-auth-confirm-{flow_id}-{}", field.key)),
+                crate::i18n::text("ui-auth-confirm-field", "确认输入"),
+                false,
+                move |_, window, cx| {
+                    input.update(cx, |input, cx| input.confirm(window, cx));
+                },
+            ))
             .into_any_element();
     }
 
@@ -1312,7 +1391,7 @@ fn commit_form_value(
             .fields
             .iter()
             .all(|field| state.form_values.contains_key(&field.key));
-        if complete && !state.flow_busy {
+        if complete && !is_netease_phone_form(&flow) && !state.flow_busy {
             let mut values = Vec::with_capacity(flow.challenge.fields.len());
             for field in &flow.challenge.fields {
                 let Some(value) = state.form_values.remove(&field.key) else {
@@ -1340,6 +1419,300 @@ fn commit_form_value(
     if let Some(values) = submission {
         submit_form(flow_id, request_id, values, cx);
     }
+}
+
+fn is_netease_phone_form(flow: &PluginAuthFlowSnapshot) -> bool {
+    flow.plugin_id == "io.yinqidao.netease"
+        && flow.provider_id == "netease"
+        && flow.challenge.challenge_id == "phone-login-v1"
+        && flow.challenge.kind == AuthChallengeKind::Form
+}
+
+fn netease_phone_valid(phone: &str) -> bool {
+    phone.len() == 11 && phone.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn phone_form_ready(phone: &str, password: &str, code: &str, guest: &str) -> bool {
+    guest.eq_ignore_ascii_case("true")
+        || (netease_phone_valid(phone) && (password.is_empty() != code.is_empty()))
+}
+
+fn netease_sms_values(fields: &[KeyValue], phone: &str) -> Vec<KeyValue> {
+    fields
+        .iter()
+        .map(|field| KeyValue {
+            value: match field.key.as_str() {
+                "phone" => phone.to_owned(),
+                NETEASE_SMS_FIELD => "true".into(),
+                _ => String::new(),
+            },
+            key: field.key.clone(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn netease_sms_request_contains_no_other_credentials() {
+    let fields: Vec<_> = ["phone", "send_sms", "password", "captcha", "anonymous"]
+        .into_iter()
+        .map(|key| KeyValue { key: key.into(), value: "sensitive".into() })
+        .collect();
+    let values = netease_sms_values(&fields, "13800000000");
+    assert_eq!(values[0].value, "13800000000");
+    assert_eq!(values[1].value, "true");
+    assert!(values[2..].iter().all(|value| value.value.is_empty()));
+}
+
+fn sms_remaining(last: Option<std::time::Instant>, now: std::time::Instant) -> usize {
+    let Some(last) = last else { return 0 };
+    let remaining = SMS_RETRY_DELAY.saturating_sub(now.saturating_duration_since(last));
+    remaining.as_secs() as usize + usize::from(remaining.subsec_nanos() > 0)
+}
+
+#[test]
+fn sms_countdown_rounds_up_and_stops_at_the_deadline() {
+    use std::time::{Duration, Instant};
+    let sent = Instant::now();
+    assert_eq!(sms_remaining(None, sent), 0);
+    assert_eq!(sms_remaining(Some(sent), sent), 60);
+    assert_eq!(sms_remaining(Some(sent), sent + Duration::from_millis(59_999)), 1);
+    assert_eq!(sms_remaining(Some(sent), sent + SMS_RETRY_DELAY), 0);
+}
+
+fn sms_button_state() -> (SharedString, bool) {
+    let t = crate::i18n::text;
+    if let Ok(state) = state().lock() {
+        if state.flow_busy && state.sms_request_id == Some(state.flow_request_id) {
+            return (t("ui-auth-sending-sms", "正在请求验证码…").into(), true);
+        }
+        let count = sms_remaining(state.sms_last_request, std::time::Instant::now());
+        if count > 0 {
+            let label = crate::i18n::count("ui-auth-sms-countdown", count, || {
+                format!("{count} 秒后重发")
+            });
+            return (label.into(), true);
+        }
+    }
+    (t("ui-auth-send-sms", "发送验证码").into(), false)
+}
+
+fn tick_sms_button(start: std::time::Instant, cx: &mut Context<MusicApp>) {
+    cx.spawn(async move |this, cx| {
+        loop {
+            gpui::Timer::after(std::time::Duration::from_secs(1)).await;
+            if !this.update(cx, |_, cx| {
+                let Ok(state) = state().lock() else { return false };
+                if state.sms_last_request != Some(start) {
+                    return false;
+                }
+                let visible = state.active_flow.as_ref().is_some_and(is_netease_phone_form);
+                let pending = sms_remaining(Some(start), std::time::Instant::now()) > 0;
+                drop(state);
+                if visible {
+                    cx.notify();
+                }
+                pending
+            }).unwrap_or(false) {
+                break;
+            }
+        }
+    }).detach();
+}
+
+fn auth_dns_blocked(error: &str) -> bool {
+    error.contains("插件 HTTP DNS 解析结果没有可访问的公网地址:")
+}
+
+fn auth_dns_hint() -> &'static str {
+    crate::i18n::text(
+        "ui-auth-dns-blocked",
+        "登录请求未发出：平台域名没有解析到公网地址。如果开了代理 Fake-IP，请让平台域名使用真实 DNS 后重试。",
+    )
+}
+
+fn netease_network_risk(error: &str) -> bool {
+    error.contains("网易云 API 错误 code=") && sms_service_code(error) == Some(-462)
+}
+
+fn netease_risk_message() -> &'static str {
+    crate::i18n::text(
+        "ui-auth-netease-risk",
+        "已连接网易云，但平台因网络环境拒绝本次登录（-462）。请稍后再试，或先确认官方 App 能正常登录。",
+    )
+}
+
+fn sms_service_code(error: &str) -> Option<i64> {
+    for prefix in ["网易云 API 错误 code=", "网易云 HTTP 状态异常: "] {
+        if let Some((_, tail)) = error.split_once(prefix) {
+            let (sign, digits) = if let Some(rest) = tail.strip_prefix('-') {
+                (-1_i64, rest)
+            } else {
+                (1_i64, tail)
+            };
+            return digits.split(|c: char| !c.is_ascii_digit())
+                .next()?.parse::<i64>().ok().map(|code| sign * code);
+        }
+    }
+    None
+}
+
+#[test]
+fn sms_diagnostics_only_extract_the_service_code() {
+    assert_eq!(sms_service_code("插件 auth_submit 业务错误: 网易云 API 错误 code=429: message"), Some(429));
+    assert_eq!(sms_service_code("unexpected error 123456"), None);
+    assert!(netease_network_risk("网易云 API 错误 code=-462: 风险"));
+    assert!(!netease_network_risk("网易云 HTTP 状态异常: 462"));
+    assert!(auth_dns_blocked("插件 HTTP DNS 解析结果没有可访问的公网地址: example.net"));
+    assert!(!auth_dns_blocked("网易云 HTTP 状态异常: 403"));
+}
+
+fn request_netease_sms(flow_id: u64, cx: &mut Context<MusicApp>) {
+    let Some(frontend) = frontend::global() else {
+        if let Ok(mut state) = state().lock() {
+            state.status = crate::i18n::text("ui-auth-sms-unavailable", "登录服务还未就绪，请稍后再试。").into();
+        }
+        cx.notify();
+        return;
+    };
+    let (request_id, start, mut values) = {
+        let Ok(mut state) = state().lock() else { return };
+        let Some(flow) = state.active_flow.as_ref().cloned() else { return };
+        if state.flow_busy || state.form_submitted || flow.flow_id != flow_id
+            || !is_netease_phone_form(&flow)
+            || !flow.challenge.fields.iter().any(|field| field.key == NETEASE_SMS_FIELD)
+        {
+            return;
+        }
+
+        let phone = state.form_values.get("phone").map_or("", SensitiveValue::text);
+        let now = std::time::Instant::now();
+        if !netease_phone_valid(phone) {
+            state.status = crate::i18n::text("ui-auth-sms-phone-invalid", "请先输入并确认 11 位手机号。").into();
+            drop(state);
+            cx.notify();
+            return;
+        }
+        if sms_remaining(state.sms_last_request, now) > 0 {
+            state.status = crate::i18n::text("ui-auth-sms-retry", "验证码请求间隔至少 60 秒。").into();
+            drop(state);
+            cx.notify();
+            return;
+        }
+        let values = netease_sms_values(&flow.challenge.fields, phone);
+        state.sms_last_request = Some(now);
+        state.flow_busy = true;
+        state.flow_request_id = state.flow_request_id.wrapping_add(1);
+        state.sms_request_id = Some(state.flow_request_id);
+        state.status = crate::i18n::text("ui-auth-sending-sms", "正在请求验证码…").into();
+        (state.flow_request_id, now, values)
+    };
+    cx.notify();
+    tick_sms_button(start, cx);
+    let task = Tokio::spawn_result(cx, async move {
+        let result = frontend.auth_flow_submit(flow_id, &values).await;
+        wipe_submission(&mut values);
+        result
+    });
+    cx.spawn(async move |this, cx| -> Result<()> {
+        let result = task.await;
+        this.update(cx, |_app, cx| {
+            let Ok(mut state) = state().lock() else { return };
+            if state.flow_request_id != request_id
+                || state.active_flow.as_ref().is_none_or(|flow| flow.flow_id != flow_id)
+            {
+                return;
+            }
+            state.flow_busy = false;
+            state.sms_request_id = None;
+            let t = crate::i18n::text;
+            state.status = match result {
+                Ok(AuthPollResult::Pending) => {
+                    state.form_values.remove("captcha");
+                    t("ui-auth-sms-requested", "网易云已接受请求。收到短信后，填写验证码并登录。").into()
+                }
+                Err(error) => {
+                    let summary = t("ui-auth-sms-request-failed", "未能确认验证码请求，请稍后重试或使用扫码登录。");
+                    // Do not display or log the raw provider error; it may contain account data.
+                    let error = format!("{error:#}");
+                    if auth_dns_blocked(&error) {
+                        // The host blocked the request before sending; allow retry after DNS is fixed.
+                        state.sms_last_request = None;
+                        auth_dns_hint().into()
+                    } else if netease_network_risk(&error) {
+                        netease_risk_message().into()
+                    } else if let Some(code) = sms_service_code(&error) {
+                        format!("{summary} ({code})")
+                    } else {
+                        summary.into()
+                    }
+                }
+                Ok(_) => t("ui-auth-sms-request-failed", "未能确认验证码请求，请稍后重试或使用扫码登录。").into(),
+            };
+            drop(state);
+            cx.notify();
+        })?;
+        Ok(())
+    }).detach();
+}
+
+fn submit_netease_phone_form(flow_id: u64, cx: &mut Context<MusicApp>) {
+    let (request_id, values) = {
+        let Ok(mut state) = state().lock() else { return };
+        let Some(flow) = state.active_flow.as_ref().cloned() else { return };
+        if state.flow_busy || state.form_submitted || flow.flow_id != flow_id || !is_netease_phone_form(&flow) {
+            return;
+        }
+        let value = |key: &str| state.form_values.get(key).map_or("", SensitiveValue::text);
+        if !phone_form_ready(value("phone"), value("password"), value("captcha"), value("anonymous")) {
+            state.status = if !netease_phone_valid(value("phone")) {
+                crate::i18n::text("ui-auth-sms-phone-invalid", "请输入 11 位手机号。")
+            } else {
+                crate::i18n::text("ui-auth-phone-needs-credential", "请填入密码或短信验证码，二选一。")
+            }.into();
+            drop(state);
+            cx.notify();
+            return;
+        }
+
+        // Keep the plugin challenge's exact field set. Optional fields go over
+        // the existing ABI as empty strings, never as fabricated credentials.
+        let mut values = Vec::with_capacity(flow.challenge.fields.len());
+        for field in &flow.challenge.fields {
+            let value = match state.form_values.remove(&field.key) {
+                Some(value) => match value.into_string() {
+                    Ok(value) => value,
+                    Err(_) => {
+                        wipe_submission(&mut values);
+                        return;
+                    }
+                },
+                None => String::new(),
+            };
+            values.push(KeyValue { key: field.key.clone(), value });
+        }
+        state.flow_busy = true;
+        state.form_submitted = true;
+        state.flow_request_id = state.flow_request_id.wrapping_add(1);
+        state.status = crate::i18n::text("ui-submitting-the-sign-in-form-79fdb0", "正在提交登录…").into();
+        (state.flow_request_id, values)
+    };
+    clear_flow_inputs_except_phone(flow_id, cfg!(target_os = "android"));
+    cx.notify();
+    submit_form(flow_id, request_id, values, cx);
+}
+
+#[cfg(test)]
+#[test]
+fn netease_phone_form_accepts_one_credential_without_optional_fields() {
+    assert!(phone_form_ready("13800000000", "password", "", ""));
+    assert!(phone_form_ready("13800000000", "", "123456", ""));
+    assert!(phone_form_ready("", "", "", "true"));
+    assert!(!phone_form_ready("", "password", "", ""));
+    assert!(!phone_form_ready("13800000000", "", "", ""));
+    assert!(!phone_form_ready("13800000000", "password", "123456", ""));
+    assert!(!phone_form_ready("1380000000", "", "123456", ""));
+    assert!(!phone_form_ready("1380000000x", "password", "", ""));
 }
 
 fn submit_form(
@@ -1425,6 +1798,8 @@ fn complete_flow_result(
     }
     state.flow_busy = false;
     let is_authenticated = matches!(&result, Ok(AuthPollResult::Authenticated(_)));
+    let keep_phone = cfg!(target_os = "android") && submitted_form && result.is_err()
+        && state.active_flow.as_ref().is_some_and(is_netease_phone_form);
 
     match result {
         Ok(AuthPollResult::Pending) => {
@@ -1478,14 +1853,30 @@ fn complete_flow_result(
             if submitted_form {
                 state.form_submitted = false;
             }
-            state.status = format!("认证操作失败：{error:#}");
+            let detail = format!("{error:#}");
+            state.status = if netease_network_risk(&detail) {
+                netease_risk_message().into()
+            } else if auth_dns_blocked(&detail) {
+                auth_dns_hint().into()
+            } else {
+                format!("认证操作失败：{detail}")
+            };
         }
     }
-    clear_flow_inputs(flow_id);
+    #[cfg(target_os = "android")]
+    let returned_from_mobile_auth = is_authenticated && app.mobile_auth_is_open();
+    #[cfg(target_os = "android")]
+    if returned_from_mobile_auth {
+        state.authenticated_account = None;
+    }
+    drop(state);
+    clear_flow_inputs_except_phone(flow_id, keep_phone);
     if is_authenticated {
-        app.online_authenticated = true;
-        app.refresh_online_recommendations(cx);
-        app.bump_ui_content_revision();
+        #[cfg(target_os = "android")]
+        if returned_from_mobile_auth {
+            app.finish_mobile_auth(cx);
+        }
+        app.refresh_after_service_auth(cx);
     }
     if terminal {
         app.close_modal(cx);
@@ -1609,8 +2000,13 @@ fn wipe_submission(values: &mut [KeyValue]) {
 }
 
 fn clear_flow_inputs(flow_id: u64) {
+    clear_flow_inputs_except_phone(flow_id, false);
+}
+
+fn clear_flow_inputs_except_phone(flow_id: u64, keep_phone: bool) {
+    // On Android retries, retain only the phone editor in memory; never retain the password or SMS code.
     AUTH_INPUTS.with(|inputs| {
-        inputs.borrow_mut().retain(|key, _| key.flow_id != flow_id);
+        inputs.borrow_mut().retain(|key, _| key.flow_id != flow_id || (keep_phone && key.field_id == "phone"));
     });
 }
 
@@ -1639,7 +2035,7 @@ fn info_block(label: &'static str, value: String) -> gpui::AnyElement {
 
 fn action_button<F>(
     id: SharedString,
-    label: &'static str,
+    label: impl Into<SharedString>,
     disabled: bool,
     on_press: F,
 ) -> gpui::AnyElement
@@ -1660,7 +2056,7 @@ where
         } else {
             theme::text_primary()
         })
-        .child(label);
+        .child(label.into());
     if disabled {
         button.opacity(0.45).into_any_element()
     } else {

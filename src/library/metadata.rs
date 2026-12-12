@@ -7,7 +7,7 @@ use crate::model::Track;
 
 use super::normalize_path;
 
-pub(super) fn read_track(path: &Path) -> Result<Track> {
+pub(crate) fn read_track(path: &Path) -> Result<Track> {
     let tagged = lofty::read_from_path(path)
         .with_context(|| format!("读取音频元数据失败: {}", path.display()))?;
     let properties = tagged.properties();

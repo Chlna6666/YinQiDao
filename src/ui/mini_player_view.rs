@@ -906,7 +906,7 @@ impl Render for MiniPlayerView {
                                     .bg(theme::bg_card())
                                     .border_1()
                                     .border_color(theme::border_card())
-                                    .shadow_md()
+                                    .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_md())
                                     .child(cached_playback_time(self.playback_time.clone())),
                             ),
                     ),
@@ -977,7 +977,7 @@ impl Render for MiniPlayerView {
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::border_card())
-                    .shadow_lg()
+                    .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_lg())
                     .p_2()
                     .flex()
                     .flex_col()

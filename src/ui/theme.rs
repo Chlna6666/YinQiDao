@@ -13,6 +13,10 @@ use gpui::{Easing, Hsla, Rgba, Styled, Svg, Transition, TransitionProperty, hsla
 // Appearance is process-wide by design: all GPUI app windows share one setting.
 static DARK: AtomicBool = AtomicBool::new(false);
 
+// Android GPUI can draw hard rectangular bands around blurred box shadows.
+// Keep existing borders and dim overlays; desktop depth is unchanged.
+pub(crate) const BOX_SHADOWS_ENABLED: bool = !cfg!(target_os = "android");
+
 pub fn set_dark(dark: bool) -> bool {
     DARK.swap(dark, Ordering::Relaxed) != dark
 }
@@ -107,7 +111,11 @@ pub const TRAFFIC_LIGHT_GREEN: Rgba = rgb(0x27_c9_3f);
 
 /// 页面基准底色
 pub fn bg_canvas() -> Rgba {
-    color(0xf5_f5_f7, 0x14_15_18)
+    rgb(bg_canvas_rgb())
+}
+
+pub(crate) fn bg_canvas_rgb() -> u32 {
+    if is_dark() { 0x14_15_18 } else { 0xf5_f5_f7 }
 }
 pub fn bg_canvas_alt() -> Rgba {
     color(0xf0_f0_f3, 0x19_1a_1f)
@@ -120,7 +128,11 @@ pub fn bg_sidebar() -> Rgba {
 
 /// 高层级卡片与面板
 pub fn bg_card() -> Rgba {
-    color(0xff_ff_ff, 0x23_24_2a)
+    rgb(bg_card_rgb())
+}
+
+pub(crate) fn bg_card_rgb() -> u32 {
+    if is_dark() { 0x23_24_2a } else { 0xff_ff_ff }
 }
 
 /// 叠放提示的卡片与后层洗色（Toast stack fan-out）。
@@ -191,7 +203,8 @@ pub const TEXT_WHITE: Rgba = rgb(0xff_ff_ff);
 // ============================================================================
 
 /// 沉浸舞台基准底色（统一 0x0e0f16，收敛 0x0c0f14/0x101318 等漂移值）
-pub const STAGE_BG: Rgba = rgb(0x0e0f16);
+pub(crate) const STAGE_BG_RGB: u32 = 0x0e0f16;
+pub const STAGE_BG: Rgba = rgb(STAGE_BG_RGB);
 /// 更深一层的下沉表面（调试窗背景、舞台内嵌面板）
 pub const STAGE_BG_SUNKEN: Rgba = rgb(0x070a0e);
 /// 浮于舞台之上的面板（调试窗卡片）

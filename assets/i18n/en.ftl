@@ -251,6 +251,21 @@ ui-retry-b8784c = Retry
 ui-right-14ab1f = Right
 ui-rose-a6664d = Rose
 ui-saved-playlists-006d22 = Saved playlists
+storage-folders-title = Storage folders
+storage-folders-hint = Manage the locations for downloads and streaming cache
+storage-download-folder = Download folder
+storage-cache-folder = Cache folder
+storage-change-folder = Change folder
+storage-cache-hint = Stores covers, lyrics and streaming cache. Existing cache files are not moved.
+storage-cache-active = Active folder:
+storage-cache-restart = Restart to use the new cache folder. Existing files will not be moved or deleted.
+storage-download-saved = The download folder was saved.
+storage-cache-saved = The current cache folder was saved.
+storage-saved = Folder saved
+storage-save-error = Could not save the folder change
+storage-folder-error = Could not use this folder
+storage-download-unavailable = Download unavailable
+storage-download-unavailable-detail = This source does not provide downloadable files. The streaming cache is not exported to the download folder.
 ui-scan-complete-cb460f = Scan complete
 ui-scanning-music-folders-b5c4cd = Scanning music folders…
 ui-search-44ce7a = Search
@@ -720,3 +735,168 @@ on-plugin-retry = Check plugins again
 on-first-run = First-run setup
 ui-minimize-22ce00 = Minimize
 ui-close-b3c8e6 = Close
+
+stage-lyric-drawer-entry = Drawer catch-up
+stage-lyric-drawer-entry-description = Stagger lyrics into the current line when the drawer opens.
+stage-lyric-line-follow = Smooth line following
+stage-lyric-line-follow-description = Scroll smoothly between lines; when off, focus still follows playback.
+stage-lyric-latin-word = Latin word motion
+stage-lyric-latin-word-description = Lift the active Latin word as a unit when letter motion does not apply.
+stage-lyric-auto-emphasis = Auto-detect sustained notes
+stage-lyric-auto-emphasis-description = Use authored timings to add subtle scale and glow to sustained notes.
+stage-lyric-latin-float = Letter and digit lift
+stage-lyric-latin-float-description = Ease letters and digits up in sequence and hold them until the next lyric line.
+stage-lyric-frontier-wave = Elastic highlight edge
+stage-lyric-frontier-wave-description = Vary the highlight edge speed without reversing or crossing the word end.
+stage-lyric-frontier-glow = Sweep glow
+stage-lyric-frontier-glow-description = A soft highlight follows the singing, independent of the elastic edge or tail glow.
+stage-lyric-cjk-lift = CJK character lift
+stage-lyric-cjk-lift-description = Lift timed CJK characters one by one and hold them until the active line changes.
+stage-lyric-tail-glow = Last-word tail glow
+stage-lyric-tail-glow-description = Fade in whole-word glow during a sustained last word, then release it.
+stage-lyric-motion-custom = Custom
+stage-lyric-motion-description = Reduced motion pauses these effects while keeping synchronized lyrics and translations.
+
+stage-background-mode = Background type
+stage-background-fluid = Fluid
+stage-background-mechanical = Mechanical Array 3D
+stage-background-mechanical-note = Columns rise and fall; bass controls lift height. Pause freezes the scene. No blur or gradient.
+
+stage-lyrics-blur-rows = Surrounding lyric blur rows
+stage-lyrics-blur-rows-description = Set how many surrounding lyric rows are blurred. Set to 0 to turn blur off.
+
+search-page-title = Search
+search-scope-label = Search in
+search-scope-local = Local library
+search-scope-online = All online platforms
+search-page-empty-query = Enter a song, artist, or album
+search-page-loading = Searching…
+search-page-unavailable = This platform is unavailable. Try again or change the search scope.
+search-page-no-results = No matching tracks
+
+chart-usage-title = Cache usage
+chart-usage-total = Total cache
+chart-usage-refresh = Refresh
+chart-usage-scanning = Measuring…
+chart-usage-images = Online covers
+chart-usage-artwork = Local covers
+chart-usage-metadata = Lyrics and playback data
+chart-usage-streams = Streamed audio
+chart-usage-note = Counts rebuildable caches in the active folder, not downloaded music.
+chart-usage-partial = Some folders could not be measured. Only readable caches are shown.
+
+settings-audio-device-loading = Detecting audio outputs…
+
+home-restoring-provider = Restoring your { $provider } session…
+
+home-cached-provider = { $provider } · Last recommendations
+
+sidebar-service-signed-in = Signed in
+sidebar-service-restoring = Verifying
+sidebar-service-expired = Sign in again
+sidebar-service-signed-out = Signed out
+sidebar-service-switching = Switching account…
+sidebar-service-error = Account status unavailable
+sidebar-service-add-to-start = Sign in to use music services
+sidebar-service-no-plugin = No music plugins enabled
+sidebar-service-switch-error = Switch failed. The current account was not changed.
+sidebar-service-manage = Manage accounts
+sidebar-service-default = Default account
+sidebar-service-use-account = Use account
+
+service-page-description = Switch or manage music accounts here without interrupting playback.
+service-page-empty = No music platforms yet. Add one from Plugins.
+service-page-no-accounts = No accounts added
+service-page-active = In use
+
+service-page-title = Account management
+
+service-profile-loading = Loading account details…
+service-profile-failed = Unable to load details. Select this account again to retry.
+service-profile-unavailable = Not provided
+service-profile-non-member = Not a member
+service-profile-qq-green = Green Diamond
+service-profile-qq-deluxe = Deluxe Green Diamond
+service-profile-qq-svip = Super VIP
+service-profile-vip = VIP
+service-profile-account-level = Account level
+service-profile-membership = Membership
+service-profile-vip-level = Membership level
+service-profile-expires = Membership expires
+service-profile-listens = Tracks listened
+service-profile-playlists = Playlists
+service-profile-followers = Followers
+service-profile-following = Following
+service-profile-title = Account details
+service-profile-select = Select an account to see its level and membership.
+
+home-source-all = All
+home-source-subtitle = Discover recommendations and your local music
+home-source-loading = Loading recommendations…
+home-source-empty = No recommendations from this source.
+home-source-playlists = Recommended playlists
+home-source-tracks = Recommended tracks
+
+home-source-discover-subtitle = Discover music picked for you
+home-feature-daily = Daily Mix
+home-feature-song = For You
+home-feature-new = New Music
+home-source-discover-title = Discover
+
+mobile-my-music = My Music
+mobile-plugins = Plugins
+mobile-accounts = Accounts
+mobile-import-audio = Import songs
+mobile-local-empty = No local songs yet. Tap Import songs to select files.
+mobile-discover-empty = Manage local songs in My Music.
+
+mobile-open-audio-failed = Could not play this file
+mobile-open-audio-help = Check the file type, or reopen it from your file manager.
+
+ui-auth-submit-phone = Sign in
+ui-auth-phone-needs-credential = Confirm the phone number and enter a password or an SMS code you already received.
+ui-auth-confirm-field = Confirm input
+ui-auth-netease-phone = Sign in with phone number
+
+ui-auth-send-sms = Send verification code
+ui-auth-sms-phone-invalid = Enter and confirm an 11-digit phone number.
+ui-auth-sms-retry = Wait at least 60 seconds between code requests.
+ui-auth-sending-sms = Requesting a verification code…
+ui-auth-sms-requested = NetEase accepted the request. Enter the SMS code when it arrives, then sign in.
+ui-auth-sms-request-failed = Unable to confirm the code request. Try later or use QR sign-in.
+
+mobile-auth-title = Sign in
+mobile-auth-select = Choose a sign-in method
+mobile-auth-loading = Preparing sign-in…
+mobile-auth-no-service = No sign-in services available. Enable a plugin first.
+mobile-auth-cookie-title = Import Cookie
+mobile-auth-cookie-help = Paste the Cookie for this service, then tap Import Cookie.
+mobile-auth-qr = Scan QR code
+mobile-auth-sms = SMS code
+mobile-auth-password = Password
+mobile-auth-phone = Phone number
+mobile-auth-code = Verification code
+mobile-auth-login = Sign in
+mobile-auth-guest = Continue as guest
+mobile-auth-required-fields = Fill in the required fields.
+
+mobile-auth-choose-platform = Choose a music service
+
+ui-auth-sms-countdown = Resend in { $count }s
+ui-auth-sms-unavailable = Sign-in is not ready yet. Please try again.
+mobile-auth-sms-phone-required = Enter an 11-digit phone number before requesting a code.
+ui-auth-dns-blocked = Sign-in request not sent: the service domain did not resolve to a public IP. If your proxy uses Fake-IP, use real DNS for this domain and try again.
+ui-auth-netease-risk = Connected to NetEase, but it declined this sign-in with a network risk warning (-462). Try again later or check sign-in in the official app.
+ui-auth-netease-qr-pc = Scan and confirm in the NetEase Music app. Its approval screen may show a PC sign-in.
+
+home-source-refresh-failed = Recommendations could not load.
+home-source-retry = Reload
+
+mobile-online-library = Online Library
+mobile-online-library-sign-in = Sign in to see your online music library.
+mobile-online-library-login = Sign in
+mobile-online-library-empty = No synced online playlists yet.
+stage-background-mechanical-mobile-fallback = The current graphics backend cannot display Mechanical 3D. A solid background is used instead.
+
+mobile-menu-appearance = App theme
+mobile-theme-system = System

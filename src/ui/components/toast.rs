@@ -38,7 +38,6 @@ const SPRING_STIFFNESS: f32 = 380.0;
 const SPRING_DAMPING: f32 = 34.0;
 const REVEAL_SECS: f32 = 0.22;
 const CLOSE_HOVER_SECS: u64 = 160;
-const ANIMATION_FRAME: Duration = Duration::from_micros(16_667);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ToastKind {
@@ -259,7 +258,7 @@ impl ToastStack {
             .scale(scale)
             .rounded(px(TOAST_RADIUS))
             .bg(card_bg)
-            .shadow_lg()
+            .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_lg())
             .overflow_hidden()
             // Keep clicks on the card body from reaching the page, without
             // occluding the parent frame's hover hitbox (which owns fan-out).
@@ -446,7 +445,7 @@ impl Render for ToastStack {
         let open = self.open_at(now);
         let reveal = self.reveal_at(now);
         if self.animating(now) {
-            window.request_invalidation_for(cx.entity_id(), Instant::now() + ANIMATION_FRAME, cx);
+            window.request_animation_frame();
         }
 
         let list_h = total as f32 * TOAST_H + (total.saturating_sub(1)) as f32 * TOAST_GAP;

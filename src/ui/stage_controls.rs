@@ -5,7 +5,7 @@ use std::{
 
 use gpui::{
     AnimationExt as _, AnyView, BorrowAppContext as _, Context, Entity, Global, IntoElement,
-    Render, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px,
+    Render, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 use lucide_gpui::icon;
 
@@ -16,13 +16,10 @@ use crate::{
 
 use super::{
     app_ui_events::{self, AppUiEvent, AppUiEventBridge},
-    components::{SliderStyle, slider::InteractiveSliderState},
-    shell::MusicApp,
+    components::{SliderStyle, slider::InteractiveSliderState, tooltip::tooltip},
+    shell::{APP_HEADER_CAPTION_SIZE, APP_HEADER_HEIGHT, APP_HEADER_TOP_PADDING, MusicApp},
     stage_chrome,
-    theme::{
-        self, TRAFFIC_LIGHT_AMBER, TRAFFIC_LIGHT_GREEN, TRAFFIC_LIGHT_RED, dark,
-        format_remaining_time, format_time, themed_icon,
-    },
+    theme::{self, dark, format_remaining_time, format_time, themed_icon},
 };
 
 const VOLUME_COMMAND_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -290,7 +287,9 @@ impl Render for StageControlsView {
         let playing = self.playback_state == PlaybackState::Playing;
         let shuffle = self.shuffle;
         let repeat = self.repeat;
-        self.ensure_volume_slider(cx);
+        if !cfg!(target_os = "android") {
+            self.ensure_volume_slider(cx);
+        }
         let volume = self.volume_drag_ratio.unwrap_or(self.volume);
         let parent = self.parent.clone();
 
@@ -385,7 +384,7 @@ impl Render for StageControlsView {
                 },
             ));
 
-        let volume_row = div()
+        let volume_row = (!cfg!(target_os = "android")).then(|| div()
             .id("stage-volume-row")
             .w_full()
             .h(px(24.0))
@@ -450,7 +449,7 @@ impl Render for StageControlsView {
                         }
                     }),
             )
-            .child(themed_icon(icon!(volume_2), 12.0, dark::text_tertiary()));
+            .child(themed_icon(icon!(volume_2), 12.0, dark::text_tertiary())));
 
         // Apple Music-style distribution: progress/time, playback controls, and volume are separate
         // rows. Slider hit-testing never shares a flex row with clock labels or transport buttons.
@@ -483,7 +482,7 @@ impl Render for StageControlsView {
             })
             .child(cached_stage_transport(self.transport.clone()))
             .child(transport_buttons)
-            .child(volume_row)
+            .children(volume_row)
             .with_layout_animation_target(animating)
             .into_any_element()
     }
@@ -493,8 +492,6 @@ pub(super) struct StageTitlebarView {
     parent: WeakEntity<MusicApp>,
     fade: StageChromeFade,
     fade_epoch: u64,
-    title_key: u64,
-    title: SharedString,
 }
 
 impl StageTitlebarView {
@@ -503,27 +500,13 @@ impl StageTitlebarView {
             parent,
             fade: stage_chrome::fade_motion(false),
             fade_epoch: 0,
-            title_key: 0,
-            title: SharedString::new_static("沉浸音乐大舞台"),
         }
     }
 
     fn sync_from_app(&mut self, app: &MusicApp, cx: &mut Context<Self>) {
-        let fade_changed = self.fade_epoch != app.stage_chrome_epoch;
-        if fade_changed {
+        if self.fade_epoch != app.stage_chrome_epoch {
             self.fade_epoch = app.stage_chrome_epoch;
             self.fade = app.stage_chrome_motion;
-        }
-        let title_key = stage_title_fingerprint(app);
-        let title_changed = title_key != self.title_key;
-        if title_changed {
-            self.title_key = title_key;
-            self.title = app.snapshot.current_track.as_ref().map_or_else(
-                || SharedString::new_static("沉浸音乐大舞台"),
-                |track| SharedString::from(format!("{} · {}", track.title, track.artist)),
-            );
-        }
-        if fade_changed || title_changed {
             cx.notify();
         }
     }
@@ -540,203 +523,131 @@ impl Render for StageTitlebarView {
         if visibility <= 0.001 {
             return div()
                 .w_full()
-                .h(px(38.0))
+                .h(px(APP_HEADER_HEIGHT))
                 .with_layout_animation_target(animating)
                 .into_any_element();
         }
 
-        let parent = self.parent.clone();
-        let hide_parent = parent.clone();
-        let collapse_parent = parent.clone();
-        let title = self.title.clone();
+        let hide_parent = self.parent.clone();
+        let collapse_parent = self.parent.clone();
+        if cfg!(target_os = "android") {
+            return div().w_full().h(px(48.0)).px_3().flex().items_center().justify_between()
+                .opacity(visibility)
+                .child(div().id("mobile-close-stage").size(px(44.0)).flex().items_center().justify_center()
+                    .child(themed_icon(icon!(chevron_down), 24.0, dark::text_primary()))
+                    .on_click(move |_, _, cx| {
+                        let _ = collapse_parent.update(cx, |app, cx| app.close_stage(cx));
+                    }))
+                .child(div().id("mobile-focus-stage").size(px(44.0)).flex().items_center().justify_center()
+                    .child(themed_icon(icon!(maximize), 20.0, dark::text_primary()))
+                    .on_click(move |event, _, cx| {
+                        let _ = hide_parent.update(cx, |app, cx| {
+                            app.hide_stage_controls_immediately(event.position(), cx);
+                        });
+                    }))
+                .with_layout_animation_target(animating)
+                .into_any_element();
+        }
+        let maximized = window.is_maximized();
 
         div()
             .id("stage-titlebar-shell")
             .w_full()
-            .h(px(38.0))
-            .occlude()
+            .h(px(APP_HEADER_HEIGHT))
+            .flex()
+            .items_center()
+            .px_6()
             .opacity(visibility)
             .child(
                 div()
-                    .id("stage-titlebar")
-                    .relative()
-                    .w_full()
-                    .h(px(38.0))
+                    .mt(px(APP_HEADER_TOP_PADDING))
                     .flex_none()
-                    .bg(dark::scrim(0.10))
-                    .border_b_1()
-                    .border_color(dark::white(0.05))
+                    .child(stage_caption_button(
+                        "stage-collapse-btn",
+                        icon!(chevron_down),
+                        crate::i18n::text("ui-close-stage-esc-3c40ca", "收起舞台 (Esc)"),
+                        false,
+                        move |_, _, cx| {
+                            let _ = collapse_parent.update(cx, |app, app_cx| app.close_stage(app_cx));
+                        },
+                    )),
+            )
+            .child({
+                let drag = div()
+                    .id("stage-drag-region")
+                    .flex_1()
+                    .h_full()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        |event: &gpui::MouseDownEvent, window, _| {
+                            if event.click_count >= 2 {
+                                window.titlebar_double_click();
+                            }
+                        },
+                    );
+                if visibility >= 0.1 {
+                    drag.window_control_area(gpui::WindowControlArea::Drag)
+                } else {
+                    drag
+                }
+            })
+            .child(
+                div()
+                    .mt(px(APP_HEADER_TOP_PADDING))
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .px_4()
-                    .child({
-                        let drag_region = div()
-                            .id("stage-drag-region")
-                            .absolute()
-                            .inset_0()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(dark::white(0.70))
-                                    .max_w(px(310.0))
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                |event: &gpui::MouseDownEvent, window, _| {
-                                    if event.click_count >= 2 {
-                                        window.titlebar_double_click();
-                                    }
-                                },
-                            );
-                        if visibility >= 0.1 {
-                            drag_region.window_control_area(gpui::WindowControlArea::Drag)
+                    .gap_1()
+                    .child(stage_caption_button(
+                        "stage-quick-hide-btn",
+                        icon!(maximize),
+                        crate::i18n::text("ui-distraction-free-mode-7b58db", "纯享沉浸"),
+                        false,
+                        move |event, _, cx| {
+                            let _ = hide_parent.update(cx, |app, app_cx| {
+                                app.hide_stage_controls_immediately(event.position, app_cx);
+                            });
+                        },
+                    ))
+                    .child(stage_caption_button(
+                        "stage-window-minimize",
+                        icon!(minus),
+                        crate::i18n::text("ui-minimize-22ce00", "最小化"),
+                        false,
+                        |_, window, _| window.minimize_window(),
+                    ))
+                    .child(stage_caption_button(
+                        "stage-window-maximize",
+                        if maximized {
+                            icon!(copy)
                         } else {
-                            drag_region
-                        }
-                    })
-                    .child(
-                        div()
-                            .occlude()
-                            .window_control_area(gpui::WindowControlArea::Client)
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(stage_traffic_light_button(
-                                "stage-window-close",
-                                TRAFFIC_LIGHT_RED,
-                                |_, _, cx| cx.quit(),
-                            ))
-                            .child(stage_traffic_light_button(
-                                "stage-window-minimize",
-                                TRAFFIC_LIGHT_AMBER,
-                                |_, window, _| window.minimize_window(),
-                            ))
-                            .child(stage_traffic_light_button(
-                                "stage-window-maximize",
-                                TRAFFIC_LIGHT_GREEN,
-                                |_, window, _| {
-                                    if window.is_maximized() {
-                                        window.restore_window();
-                                    } else {
-                                        window.maximize_window();
-                                    }
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("stage-quick-hide-btn")
-                                    .occlude()
-                                    .window_control_area(gpui::WindowControlArea::Client)
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(dark::white(0.12))
-                                    .hover(|style| style.bg(dark::white(0.22)))
-                                    .transition(theme::press_transition())
-                                    .active(|style| style.scale(0.95))
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Left,
-                                        move |event: &gpui::MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            let _ = hide_parent.update(cx, |app, app_cx| {
-                                                app.hide_stage_controls_immediately(
-                                                    event.position,
-                                                    app_cx,
-                                                );
-                                            });
-                                        },
-                                    )
-                                    .child(themed_icon(icon!(eye_off), 14.0, dark::white(0.90)))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(dark::white(0.90))
-                                            .child("纯享沉浸"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("stage-collapse-btn")
-                                    .occlude()
-                                    .window_control_area(gpui::WindowControlArea::Client)
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(dark::white(0.12))
-                                    .hover(|style| style.bg(dark::white(0.22)))
-                                    .transition(theme::press_transition())
-                                    .active(|style| style.scale(0.95))
-                                    .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = collapse_parent.update(cx, |app, app_cx| {
-                                            app.close_stage(app_cx);
-                                        });
-                                    })
-                                    .child(themed_icon(
-                                        icon!(chevron_down),
-                                        14.0,
-                                        dark::white(0.90),
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(dark::white(0.90))
-                                            .child("收起舞台 (Esc)"),
-                                    ),
-                            ),
-                    ),
+                            icon!(square)
+                        },
+                        if maximized {
+                            crate::i18n::text("ui-restore-ddde08", "还原")
+                        } else {
+                            crate::i18n::text("ui-maximize-82c4aa", "最大化")
+                        },
+                        false,
+                        |_, window, _| {
+                            if window.is_maximized() {
+                                window.restore_window();
+                            } else {
+                                window.maximize_window();
+                            }
+                        },
+                    ))
+                    .child(stage_caption_button(
+                        "stage-window-close",
+                        icon!(x),
+                        crate::i18n::text("ui-close-b3c8e6", "关闭"),
+                        true,
+                        |_, window, cx| crate::desktop::close(window, cx),
+                    )),
             )
             .with_layout_animation_target(animating)
             .into_any_element()
     }
-}
-
-fn stage_title_fingerprint(app: &MusicApp) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    #[inline]
-    fn mix(hash: &mut u64, bytes: &[u8]) {
-        const PRIME: u64 = 0x0000_0100_0000_01b3;
-        for byte in bytes {
-            *hash ^= u64::from(*byte);
-            *hash = hash.wrapping_mul(PRIME);
-        }
-    }
-
-    let mut hash = OFFSET;
-    if let Some(track) = app.snapshot.current_track.as_ref() {
-        mix(&mut hash, &track.id.to_le_bytes());
-        mix(&mut hash, track.title.as_bytes());
-        mix(&mut hash, &[0xff]);
-        mix(&mut hash, track.artist.as_bytes());
-    }
-    hash.wrapping_mul(PRIME)
 }
 
 struct StageTransportView {
@@ -1199,6 +1110,34 @@ impl Render for StageProgressView {
             .slider
             .as_ref()
             .expect("stage progress slider must be initialized");
+        #[cfg(target_os = "android")]
+        let touch_track = if self.stage_active && self.controls_visible && duration_ms > 0 {
+            let view = cx.entity().downgrade();
+            let parent = self.parent.clone();
+            let bridge = self.ui_events.clone();
+            Some(slider.touch_seek_callback(move |cx| {
+                let position_ms = view.update(cx, |this, cx| {
+                    if !this.local_dragging {
+                        return None;
+                    }
+                    this.local_dragging = false;
+                    this.drag_progress_ratio = None;
+                    this.animation_epoch = this.animation_epoch.wrapping_add(1);
+                    cx.notify();
+                    Some(this.engine.as_ref().map_or(0, |engine| engine.progress().1))
+                }).ok().flatten();
+                let _ = parent.update(cx, |app, _| app.seeking = false);
+                if let Some(position_ms) = position_ms {
+                    app_ui_events::emit_from_app(
+                        &bridge, AppUiEvent::ProgressChanged { position_ms, ratio: None }, cx,
+                    );
+                }
+            }))
+        } else {
+            super::touch_seek::clear(super::touch_seek::Surface::Stage);
+            None
+        };
+
         let slider = if renderer_owned {
             slider.render_animated(
                 progress_ratio,
@@ -1210,7 +1149,21 @@ impl Render for StageProgressView {
             slider.render(progress_ratio, SliderStyle::stage_progress())
         };
 
-        slider.w_full().h_full().into_any_element()
+        let slider = slider.w_full().h_full();
+        #[cfg(target_os = "android")]
+        if let Some(callback) = touch_track {
+            use super::touch_seek::{self, Surface};
+            return div()
+                .size_full()
+                .child(slider)
+                .on_children_prepainted(move |bounds, window, _cx| {
+                    if let Some(bounds) = bounds.first() {
+                        touch_seek::register(Surface::Stage, *bounds, window.scale_factor(), callback.clone());
+                    }
+                })
+                .into_any_element();
+        }
+        slider.into_any_element()
     }
 }
 
@@ -1294,24 +1247,36 @@ fn stage_mode_button(
         .on_mouse_down(gpui::MouseButton::Left, listener)
 }
 
-fn stage_traffic_light_button(
+fn stage_caption_button(
     id: &'static str,
-    color: gpui::Rgba,
+    icon: &'static str,
+    label: &'static str,
+    close: bool,
     listener: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
         .id(id)
-        .size(px(12.0))
-        .rounded_full()
-        .bg(color)
-        .border_1()
-        .border_color(dark::scrim(0.15))
+        .w(px(28.0))
+        .h(px(APP_HEADER_CAPTION_SIZE))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
         .cursor_pointer()
         .occlude()
         .window_control_area(gpui::WindowControlArea::Client)
-        .hover(|style| style.opacity(0.80))
+        .hover(move |style| {
+            style.bg(if close {
+                theme::accent_red_muted()
+            } else {
+                dark::white(0.12)
+            })
+        })
         .transition(theme::press_transition())
-        .active(|style| style.scale(0.90))
+        .active(|style| style.scale(theme::PRESS_STANDARD))
+        .tooltip(tooltip(label))
+        .child(themed_icon(icon, 15.0, dark::white(0.91)))
         .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
             cx.stop_propagation();
             listener(event, window, cx);

@@ -26,6 +26,9 @@ mod player_facade;
 mod player_legacy;
 mod queue_cover;
 mod queue_drawer;
+pub(crate) mod touch_feedback;
+#[cfg(target_os = "android")]
+pub(crate) mod touch_seek;
 pub(crate) mod compact_player_window;
 mod quick_audio_window;
 #[rustfmt::skip]
@@ -36,6 +39,9 @@ mod stage_audio_effects;
 mod stage_chrome;
 mod stage_controls;
 mod stage_lyrics;
+mod startup_reveal;
+pub(crate) use startup_reveal::StartupReveal;
+mod stage_mechanical;
 mod stage_settings_panel;
 mod track_info;
 use player_facade as player;
@@ -43,6 +49,8 @@ pub mod route;
 #[path = "settings_with_plugins.rs"]
 pub(crate) mod settings;
 mod shell;
+mod service_account_details;
+mod service_account_switch;
 pub mod theme;
 
 pub use shell::MusicApp;

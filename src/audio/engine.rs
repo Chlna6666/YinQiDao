@@ -2262,6 +2262,8 @@ fn build_output_stream(
     let f32_dropped = underrun_events_dropped.clone();
     let i16_dropped = underrun_events_dropped.clone();
     let u16_dropped = underrun_events_dropped;
+    let rate = supported.sample_rate().0;
+    let mut tap = super::visualizer::MechanicalTap::new();
     let stream = match supported.sample_format() {
         SampleFormat::F32 => device.build_output_stream(
             &config,
@@ -2278,6 +2280,10 @@ fn build_output_stream(
                     &f32_seek,
                     &f32_dropped,
                 );
+                let capturing = tap.begin(
+                    f32_seek.load(Ordering::Relaxed),
+                    !paused.load(Ordering::Relaxed),
+                );
                 fill_f32(
                     data,
                     channels,
@@ -2286,7 +2292,15 @@ fn build_output_stream(
                     &paused,
                     &audible_frames,
                     current_output_gain(&output_gain),
+                    |stereo| {
+                        if capturing {
+                            tap.append(stereo);
+                        }
+                    },
                 );
+                if capturing {
+                    tap.finish(rate);
+                }
             },
             move |error: cpal::StreamError| {
                 let _ = f32_events
@@ -2309,6 +2323,10 @@ fn build_output_stream(
                     &i16_seek,
                     &i16_dropped,
                 );
+                let capturing = tap.begin(
+                    i16_seek.load(Ordering::Relaxed),
+                    !paused.load(Ordering::Relaxed),
+                );
                 fill_i16(
                     data,
                     channels,
@@ -2317,7 +2335,15 @@ fn build_output_stream(
                     &paused,
                     &audible_frames,
                     current_output_gain(&output_gain),
+                    |stereo| {
+                        if capturing {
+                            tap.append(stereo);
+                        }
+                    },
                 );
+                if capturing {
+                    tap.finish(rate);
+                }
             },
             move |error: cpal::StreamError| {
                 let _ = i16_events
@@ -2340,6 +2366,10 @@ fn build_output_stream(
                     &u16_seek,
                     &u16_dropped,
                 );
+                let capturing = tap.begin(
+                    u16_seek.load(Ordering::Relaxed),
+                    !paused.load(Ordering::Relaxed),
+                );
                 fill_u16(
                     data,
                     channels,
@@ -2348,7 +2378,15 @@ fn build_output_stream(
                     &paused,
                     &audible_frames,
                     current_output_gain(&output_gain),
+                    |stereo| {
+                        if capturing {
+                            tap.append(stereo);
+                        }
+                    },
                 );
+                if capturing {
+                    tap.finish(rate);
+                }
             },
             move |error: cpal::StreamError| {
                 let _ = u16_events
@@ -2413,6 +2451,7 @@ fn consume_pcm_frames(
     consumer: &mut ringbuf::HeapCons<f32>,
     requested_frames: usize,
     mut write: impl FnMut(usize, f32, f32),
+    mut observe: impl FnMut(&[f32]),
 ) -> u64 {
     let mut scratch = [0.0f32; PCM_CALLBACK_BLOCK_FRAMES * 2];
     let mut consumed = 0;
@@ -2420,6 +2459,9 @@ fn consume_pcm_frames(
         let requested = (requested_frames - consumed).min(PCM_CALLBACK_BLOCK_FRAMES);
         let samples = consumer.pop_slice(&mut scratch[..requested * 2]);
         let frames = samples / 2;
+        if frames != 0 {
+            observe(&scratch[..frames * 2]);
+        }
         for i in 0..frames {
             write(consumed + i, scratch[i * 2], scratch[i * 2 + 1]);
         }
@@ -2431,6 +2473,7 @@ fn consume_pcm_frames(
     consumed as u64
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_f32(
     data: &mut [f32],
     channels: usize,
@@ -2439,6 +2482,7 @@ fn fill_f32(
     paused: &AtomicBool,
     audible_frames: &AtomicU64,
     gain: f32,
+    mut observe: impl FnMut(&[f32]),
 ) {
     if flush.swap(false, Ordering::Acquire) {
         consumer.clear();
@@ -2454,6 +2498,7 @@ fn fill_f32(
         // ring into CPAL's output slice, with no temporary PCM allocation.
         let samples = consumer.pop_slice(data);
         data[samples..].fill(0.0);
+        observe(data);
         if gain != 1.0 {
             for sample in &mut data[..samples] {
                 *sample *= gain;
@@ -2478,6 +2523,7 @@ fn fill_f32(
                     *sample = value * gain;
                 }
             },
+            observe,
         )
     };
     if consumed_frames != 0 {
@@ -2485,6 +2531,7 @@ fn fill_f32(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_i16(
     data: &mut [i16],
     channels: usize,
@@ -2493,6 +2540,7 @@ fn fill_i16(
     paused: &AtomicBool,
     audible_frames: &AtomicU64,
     gain: f32,
+    observe: impl FnMut(&[f32]),
 ) {
     if flush.swap(false, Ordering::Acquire) {
         consumer.clear();
@@ -2527,12 +2575,14 @@ fn fill_i16(
                 };
             }
         },
+        observe,
     );
     if consumed_frames != 0 {
         audible_frames.fetch_add(consumed_frames, Ordering::Relaxed);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_u16(
     data: &mut [u16],
     channels: usize,
@@ -2541,6 +2591,7 @@ fn fill_u16(
     paused: &AtomicBool,
     audible_frames: &AtomicU64,
     gain: f32,
+    observe: impl FnMut(&[f32]),
 ) {
     if flush.swap(false, Ordering::Acquire) {
         consumer.clear();
@@ -2577,6 +2628,7 @@ fn fill_u16(
                 };
             }
         },
+        observe,
     );
     if consumed_frames != 0 {
         audible_frames.fetch_add(consumed_frames, Ordering::Relaxed);

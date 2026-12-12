@@ -112,13 +112,15 @@ fn import_plugin(cx: &mut Context<MusicApp>) {
     if !begin_operation("等待选择插件文件…") {
         return;
     }
+    let selection = crate::ui::local_import::select_files(
+        cx,
+        crate::i18n::text("ui-choose-a-plugin-package-cf61fe", "选择插件文件"),
+        "插件文件 (*.zip, *.wasm, *.toml)",
+        &["zip", "wasm", "toml"],
+        false,
+    );
     let task = Tokio::spawn_result(cx, async move {
-        let picked = rfd::AsyncFileDialog::new()
-            .set_title(crate::i18n::text("ui-choose-a-plugin-package-cf61fe", "选择插件文件"))
-            .add_filter("插件文件 (*.zip, *.wasm, *.toml)", &["zip", "wasm", "toml"])
-            .pick_file()
-            .await
-            .map(|file| file.path().to_path_buf());
+        let picked = selection.await?.and_then(|files| files.into_iter().next());
         let Some(path) = picked else {
             return Ok::<_, anyhow::Error>(None);
         };
@@ -320,7 +322,11 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
     }
     let current = snapshot();
 
-    let mut list = div().flex().flex_col().gap_3();
+    let mobile = cfg!(target_os = "android");
+    let mut list = div().flex().flex_col().when(!mobile, |list| list.gap_3())
+        .when(mobile && !current.plugins.is_empty(), |list| {
+            list.rounded_xl().overflow_hidden().bg(theme::bg_card())
+        });
     if current.plugins.is_empty() {
         list = list.child(
             div()
@@ -338,8 +344,8 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
                 }),
         );
     } else {
-        for plugin in current.plugins.iter().cloned() {
-            list = list.child(plugin_card(plugin, &current, cx));
+        for (index, plugin) in current.plugins.iter().cloned().enumerate() {
+            list = list.child(plugin_card(plugin, &current, index > 0, cx));
         }
     }
 
@@ -348,7 +354,8 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
         .size_full()
         .overflow_y_scroll()
         .bg(theme::bg_canvas())
-        .px_8()
+        .when(cfg!(target_os = "android"), |el| el.px_4())
+        .when(!cfg!(target_os = "android"), |el| el.px_8())
         .py_6()
         .child(
             div()
@@ -362,6 +369,7 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_3()
                         .child(
                             div()
                                 .flex()
@@ -369,17 +377,18 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
                                 .gap_1()
                                 .child(
                                     div()
-                                        .text_2xl()
+                                        .when(mobile, |title| title.text_xl())
+                                        .when(!mobile, |title| title.text_2xl())
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(theme::text_primary())
                                         .child(crate::i18n::text("ui-plugin-management-35fcbd", "插件管理")),
                                 )
-                                .child(
+                                .children((!mobile).then(|| {
                                     div()
                                         .text_sm()
                                         .text_color(theme::text_secondary())
-                                        .child(crate::i18n::text("ui-import-enable-disable-or-remove-music-servic-57120b", "管理已安装的音乐服务插件，支持导入、启用、禁用、卸载与账号认证。")),
-                                ),
+                                        .child(crate::i18n::text("ui-import-enable-disable-or-remove-music-servic-57120b", "管理已安装的音乐服务插件，支持导入、启用、禁用、卸载与账号认证。"))
+                                })),
                         )
                         .child(
                             div()
@@ -427,8 +436,10 @@ pub(super) fn render(_app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEl
 fn plugin_card(
     plugin: PluginSummary,
     state: &PluginSettingsSnapshot,
+    separator: bool,
     cx: &mut Context<MusicApp>,
 ) -> gpui::AnyElement {
+    let mobile = cfg!(target_os = "android");
     let plugin_id_for_toggle = plugin.plugin_id.clone();
     let target_enabled = !plugin.enabled;
     let plugin_id_for_remove = plugin.plugin_id.clone();
@@ -436,14 +447,13 @@ fn plugin_card(
 
     div()
         .p_4()
-        .rounded_xl()
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(theme::border_card())
+        .when(!mobile, |card| card.rounded_xl().bg(theme::bg_card()).border_1().border_color(theme::border_card()))
+        .when(mobile && separator, |row| row.border_t_1().border_color(theme::border_hairline()))
         .flex()
         .items_center()
         .justify_between()
-        .gap_4()
+        .when(mobile, |row| row.flex_col().items_start().gap_1())
+        .when(!mobile, |row| row.gap_4())
         .child(
             div()
                 .min_w(px(0.0))
@@ -489,22 +499,27 @@ fn plugin_card(
                     div()
                         .text_xs()
                         .text_color(theme::text_secondary())
-                        .child(format!("{} · v{}", plugin.plugin_id, plugin.version)),
+                        .child(if mobile {
+                            format!("v{}", plugin.version)
+                        } else {
+                            format!("{} · v{}", plugin.plugin_id, plugin.version)
+                        }),
                 )
-                .child(
+                .children((!mobile).then(|| {
                     div()
                         .text_xs()
                         .text_color(theme::text_tertiary())
                         .child(format!(
                             "Provider {} · 网络域 {}",
                             plugin.provider_count, plugin.network_domain_count
-                        )),
-                ),
+                        ))
+                })),
         )
         .child(
             div()
                 .flex_none()
                 .flex()
+                .when(cfg!(target_os = "android"), |el| el.w_full().flex_wrap())
                 .gap_2()
                 .children((plugin.enabled && plugin.provider_count > 0).then(|| {
                     action_button(
@@ -557,7 +572,12 @@ where
     I: Into<gpui::ElementId>,
     F: Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 {
-    let text = if danger {
+    let id = id.into();
+    let mobile = cfg!(target_os = "android");
+    let primary = mobile && id == gpui::ElementId::from("plugin-import");
+    let text = if primary {
+        gpui::rgb(0xff_ff_ff)
+    } else if danger {
         theme::ACCENT_RED
     } else {
         theme::text_primary()
@@ -565,25 +585,24 @@ where
     let button = div()
         .id(id)
         .px_3()
-        .py_2()
-        .rounded_lg()
-        .border_1()
-        .border_color(theme::border_card())
-        .bg(if danger {
-            theme::accent_red_muted()
-        } else {
-            theme::bg_canvas().into()
-        })
         .text_sm()
         .text_color(text)
+        .when(mobile, |button| {
+            button.min_h(px(44.0)).flex().items_center().justify_center().rounded_full()
+        })
+        .when(primary, |button| button.bg(theme::ACCENT_RED))
+        .when(!mobile, |button| {
+            button.py_2().rounded_lg().border_1().border_color(theme::border_card())
+                .bg(if danger { theme::accent_red_muted() } else { theme::bg_canvas().into() })
+        })
         .child(label);
     if disabled {
         button.opacity(0.45).into_any_element()
     } else {
         button
             .cursor_pointer()
-            .hover(|style| style.bg(theme::bg_hover()))
-            .active(|style| style.scale(0.98))
+            .when(!mobile, |button| button.hover(|style| style.bg(theme::bg_hover())).active(|style| style.scale(0.98)))
+            .when(mobile, |button| button.active(|style| style.opacity(0.78)))
             .on_mouse_down(gpui::MouseButton::Left, on_press)
             .into_any_element()
     }

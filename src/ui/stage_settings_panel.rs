@@ -3,7 +3,7 @@ use gpui::{
 };
 use lucide_gpui::icon;
 
-use crate::settings::{SpectrumAlignment, SpectrumStyle, StageEffect, StageLyricAlignment, StageLyricMotion, StageSettings};
+use crate::settings::{SpectrumAlignment, SpectrumStyle, StageBackground, StageEffect, StageLyricAlignment, StageLyricEffect, StageLyricMotion, StageSettings};
 
 use super::{
     components::{
@@ -47,27 +47,27 @@ pub(super) fn render_trigger(
     parent: WeakEntity<MusicApp>,
     visibility: f32,
     show_translation: bool,
+    portrait: bool,
+    safe_bottom: f32,
 ) -> AnyElement {
     if visibility <= 0.01 {
         return div().into_any_element();
     }
-    div()
+    let controls = div()
         .id("stage-settings-capsule")
         .occlude()
-        .absolute()
-        .right(px(20.0))
-        .bottom(px(STAGE_CAPSULE_BOTTOM_PX))
-        .h(px(STAGE_CAPSULE_HEIGHT_PX))
+        .when(!portrait, |el| el.absolute().right(px(20.0))
+            .bottom(px(safe_bottom + if cfg!(target_os = "android") { 6.0 } else { STAGE_CAPSULE_BOTTOM_PX })))
+        .h(px(if cfg!(target_os = "android") { 48.0 } else { STAGE_CAPSULE_HEIGHT_PX }))
         .rounded_full()
         .flex()
         .items_center()
         .gap_1()
         .px_1p5()
-        .bg(dark::scrim(0.30))
-        .border_1()
-        .border_color(dark::white(0.14))
-        .opacity(visibility * 0.62)
-        .hover(|style| style.opacity(visibility).bg(dark::scrim(0.46)))
+        .opacity(visibility * if portrait { 0.84 } else { 0.62 })
+        .when(!portrait, |el| el.bg(dark::scrim(0.30)).border_1()
+            .border_color(dark::white(0.14))
+            .hover(|style| style.opacity(visibility).bg(dark::scrim(0.46))))
         .transition(theme::press_transition())
         .child(capsule_button(
             "stage-translation-trigger",
@@ -114,7 +114,13 @@ pub(super) fn render_trigger(
                 }
             },
         ))
-        .into_any_element()
+        .into_any_element();
+    if portrait {
+        div().absolute().left_0().right_0().bottom(px(safe_bottom + 4.0))
+            .flex().justify_center().child(controls).into_any_element()
+    } else {
+        controls
+    }
 }
 
 fn capsule_button(
@@ -128,7 +134,7 @@ fn capsule_button(
 ) -> AnyElement {
     div()
         .id(id)
-        .size(px(30.0))
+        .size(px(if cfg!(target_os = "android") { 44.0 } else { 30.0 }))
         .rounded_full()
         .flex()
         .items_center()
@@ -164,6 +170,7 @@ fn capsule_button(
 pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
     let settings = &app.config.stage;
     let font_size = settings.lyrics.font_size;
+    let blur_rows = settings.lyrics.lyrics_blur_rows();
     let brightness = settings.background_brightness;
     let spectrum_height = settings.spectrum_height;
     let spectrum_bar_width = settings.spectrum_bar_width;
@@ -186,6 +193,29 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                         |app, cx| app.adjust_stage_font_size(-2.0, cx),
                         |app, cx| app.adjust_stage_font_size(2.0, cx),
                     ))
+                    .child(
+                        div()
+                            .id("stage-lyrics-blur-rows")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(value_row(
+                                crate::i18n::text("stage-lyrics-blur-rows", "周围歌词模糊行数"),
+                                blur_rows.to_string(),
+                                parent.clone(),
+                                |app, cx| adjust_lyrics_blur_rows(app, -1, cx),
+                                |app, cx| adjust_lyrics_blur_rows(app, 1, cx),
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(dialog.text_tertiary)
+                                    .child(crate::i18n::text(
+                                        "stage-lyrics-blur-rows-description",
+                                        "调节当前句周围受模糊影响的行数。0 为关闭。",
+                                    )),
+                            ),
+                    )
                     .child(choice_row(
                         crate::i18n::text("ui-lyric-alignment-f5f431","歌词对齐"),
                         parent.clone(),
@@ -200,16 +230,42 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                         crate::i18n::text("ui-lyric-animation-be8047","歌词动效"),
                         parent,
                         [
-                            (crate::i18n::text("ui-full-088b27","完整"), StageLyricMotion::Full),
+                            (crate::i18n::text("stage-lyric-motion-custom", "自定义"), StageLyricMotion::Full),
                             (crate::i18n::text("ui-reduced-eafbcb","简化"), StageLyricMotion::Simplified),
                         ],
                         settings.lyrics.motion,
                         |app, value, cx| app.set_stage_motion(value, cx),
                     )),
             )
+            .child(panel_card().children(StageLyricEffect::ALL.into_iter().map(|effect| {
+                effect_toggle_row(
+                    effect.label(),
+                    effect.description(),
+                    effect.id(),
+                    settings.lyrics.effects.enabled(effect),
+                    cx.listener(move |app, _, _, cx| app.toggle_stage_lyric_effect(effect, cx)),
+                )
+            })))
             .into_any_element(),
         StageSettingsTab::Background => panel_page()
-            .child(
+            .child(panel_card().child(choice_row(
+                crate::i18n::text("stage-background-mode", "背景类型"),
+                parent.clone(),
+                [
+                    (crate::i18n::text("stage-background-fluid", "流体"), StageBackground::Fluid),
+                    (crate::i18n::text("stage-background-mechanical", "机械阵列 3D"), StageBackground::Mechanical),
+                ],
+                settings.background,
+                |app, value, cx| app.set_stage_background(value, cx),
+            )))
+            .children((settings.background == StageBackground::Mechanical).then(|| {
+                panel_card().child(div().text_sm().text_color(dialog.text_tertiary).child(
+                    if !super::stage_mechanical::is_available(cx) {
+                        crate::i18n::text("stage-background-mechanical-mobile-fallback", "当前图形后端无法显示机械阵列 3D，已改用纯色背景。")
+                    } else { crate::i18n::text("stage-background-mechanical-note", "柱阵循环升降，低频推动起伏幅度。暂停冻结，不使用模糊或渐变。") }
+                ))
+            }))
+            .children((settings.background == StageBackground::Fluid).then(||
                 panel_card()
                     .child(value_row(
                         crate::i18n::text("ui-background-brightness-544406","背景亮度"),
@@ -232,8 +288,8 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                         parent,
                         |app, cx| app.adjust_blur_radius(-2.0, cx),
                         |app, cx| app.adjust_blur_radius(2.0, cx),
-                    )),
-            )
+                    ))
+            ))
             .into_any_element(),
         StageSettingsTab::Audio => panel_page()
             .child(
@@ -375,7 +431,7 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                 .bg(dialog.surface)
                 .border_1()
                 .border_color(dialog.border)
-                .shadow_lg()
+                .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_lg())
                 .p_5()
                 .flex()
                 .flex_col()
@@ -431,7 +487,7 @@ pub(super) fn render_panel(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyEle
                         .flex_1()
                         .min_h(px(0.0))
                         .overflow_y_scroll()
-                        .scrollbar_width(px(9.0))
+                        .when(!cfg!(target_os = "android"), |scroll| scroll.scrollbar_width(px(9.0)))
                         .pr_1()
                         .child(content),
                 ),
@@ -656,7 +712,7 @@ fn color_swatch(
             | u32::from(blue)))
         .border_2()
         .border_color(border)
-        .shadow_sm()
+        .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_sm())
         .hover(|style| style.scale(1.06))
         .tooltip(tooltip(label))
         .on_mouse_down(
@@ -666,6 +722,23 @@ fn color_swatch(
             }),
         )
         .into_any_element()
+}
+
+fn adjust_lyrics_blur_rows(app: &mut MusicApp, delta: i8, cx: &mut Context<MusicApp>) {
+    let lyrics = &mut app.config.stage.lyrics;
+    let current = lyrics.lyrics_blur_rows();
+    let next = current
+        .saturating_add_signed(delta)
+        .min(crate::settings::StageLyricsSettings::MAX_LYRICS_BLUR_ROWS);
+    if next == current {
+        return;
+    }
+
+    lyrics.lyrics_blur_rows = next;
+    super::stage_lyrics::sync_if_created(app, cx);
+    app.stage_last_user_activity = std::time::Instant::now();
+    app.save_config();
+    cx.notify();
 }
 
 fn strength_row(

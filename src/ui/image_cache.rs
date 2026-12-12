@@ -13,12 +13,15 @@ use gpui::{
 };
 use lucide_gpui::icon;
 
+mod disk;
+
 use super::theme::{self, ACCENT_RED, border_hairline, text_secondary, themed_icon};
 
 /// 远端图片内存缓存条目上限（512px PNG 约 50–300KB/张）。FIFO 驱逐：渲染
 /// working set（首屏与当前歌单）远小于该上限，不会抖动；被驱逐的图片仍可
 /// 从磁盘缓存秒回（`load_disk_cached`）。
 const MEM_CACHE_MAX_ENTRIES: usize = 256;
+const MEM_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// `EncodedImageBytes::new` hashes the entire PNG. Cache the constructed source
 /// by byte identity so visible covers do not re-hash 0.3–1 MB on every frame.
 /// The cap is intentionally small; entries share the artwork Arc, not the PNG.
@@ -27,6 +30,7 @@ const ENCODED_PNG_CACHE_MAX_ENTRIES: usize = 48;
 #[derive(Default)]
 struct MemCache {
     map: HashMap<String, Arc<[u8]>>,
+    bytes: usize,
     /// FIFO 驱逐序，与 map 的键集同步维护。
     order: VecDeque<String>,
 }
@@ -37,14 +41,17 @@ impl MemCache {
     }
 
     fn insert(&mut self, url: String, bytes: Arc<[u8]>) {
-        if self.map.insert(url.clone(), bytes).is_none() {
+        self.bytes += bytes.len();
+        if let Some(old) = self.map.insert(url.clone(), bytes) {
+            self.bytes -= old.len();
+        } else {
             self.order.push_back(url);
         }
-        while self.order.len() > MEM_CACHE_MAX_ENTRIES {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.map.remove(&oldest);
+        while self.order.len() > MEM_CACHE_MAX_ENTRIES || self.bytes > MEM_CACHE_MAX_BYTES {
+            let Some(oldest) = self.order.pop_front() else { break };
+            if let Some(removed) = self.map.remove(&oldest) {
+                self.bytes -= removed.len();
+            }
         }
     }
 }
@@ -64,9 +71,47 @@ struct EncodedPngCache {
 
 static MEM_CACHE: OnceLock<RwLock<MemCache>> = OnceLock::new();
 static ENCODED_PNG_CACHE: OnceLock<Mutex<EncodedPngCache>> = OnceLock::new();
-static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+struct ImageFlight {
+    done: tokio::sync::watch::Sender<()>,
+    listeners: HashSet<gpui::EntityId>,
+}
+
+#[must_use]
+struct FlightOwner(String);
+
+impl Drop for FlightOwner {
+    fn drop(&mut self) {
+        if let Ok(mut flights) = in_flight().lock() {
+            flights.remove(&self.0);
+        }
+    }
+}
+
+impl ImageFlight {
+    fn new() -> Self {
+        Self { done: tokio::sync::watch::channel(()).0, listeners: HashSet::new() }
+    }
+}
+
+static IN_FLIGHT: OnceLock<Mutex<HashMap<String, ImageFlight>>> = OnceLock::new();
 static FAILED_RECENTLY: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
-static DISK_DIR: OnceLock<PathBuf> = OnceLock::new();
+struct ImageDiskRoots {
+    active: PathBuf,
+    fallback: Option<PathBuf>,
+}
+
+impl ImageDiskRoots {
+    fn read(&self, filename: &str) -> Option<Vec<u8>> {
+        disk::read(&self.active, filename).or_else(|| {
+            // The former location stays read-only. Only the active root is pruned.
+            let bytes = disk::read_without_touch(self.fallback.as_deref()?, filename)?;
+            let _ = disk::write(&self.active, filename, &bytes);
+            Some(bytes)
+        })
+    }
+}
+
+static DISK_DIR: OnceLock<ImageDiskRoots> = OnceLock::new();
 static REMOTE_IMAGE_CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
 
 const PREFETCH_VISIBLE_LIMIT: usize = 8;
@@ -112,8 +157,17 @@ pub fn encoded_png(bytes: Arc<[u8]>) -> EncodedImageBytes {
     encoded
 }
 
-fn in_flight() -> &'static Mutex<HashSet<String>> {
-    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+fn in_flight() -> &'static Mutex<HashMap<String, ImageFlight>> {
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn claim_flight(url: &str) -> Option<FlightOwner> {
+    let mut flights = in_flight().lock().ok()?;
+    let std::collections::hash_map::Entry::Vacant(entry) = flights.entry(url.to_string()) else {
+        return None;
+    };
+    entry.insert(ImageFlight::new());
+    Some(FlightOwner(url.to_string()))
 }
 
 fn failed_recently(url: &str) -> bool {
@@ -153,9 +207,15 @@ fn clear_failed(url: &str) {
     }
 }
 
-pub fn init_disk_cache(path: PathBuf) {
+pub(crate) fn init_disk_cache(path: PathBuf, legacy: PathBuf) {
     let _ = fs::create_dir_all(&path);
-    let _ = DISK_DIR.set(path);
+    let roots = ImageDiskRoots {
+        fallback: (path != legacy).then_some(legacy),
+        active: path.clone(),
+    };
+    if DISK_DIR.set(roots).is_ok() {
+        disk::schedule(path);
+    }
 }
 
 fn url_disk_filename(url: &str) -> String {
@@ -178,13 +238,7 @@ pub fn load_disk_cached(url: &str) -> Option<Arc<[u8]>> {
         return Some(cached);
     }
 
-    let disk_dir = DISK_DIR.get()?;
-    let file_path = disk_dir.join(url_disk_filename(url));
-    let bytes = fs::read(file_path).ok()?;
-    if !bytes.starts_with(b"\x89PNG") {
-        return None;
-    }
-
+    let bytes = DISK_DIR.get()?.read(&url_disk_filename(url))?;
     let arc: Arc<[u8]> = bytes.into();
     if let Ok(mut cache) = mem_cache().write() {
         cache.insert(url.to_string(), arc.clone());
@@ -211,9 +265,9 @@ async fn load_or_fetch(url: String) -> Option<Arc<[u8]>> {
     let arc: Arc<[u8]> = bytes.into();
 
     if let Some(disk_dir) = DISK_DIR.get() {
-        let path = disk_dir.join(url_disk_filename(&url));
+        let filename = url_disk_filename(&url);
         let write_bytes = arc.clone();
-        let _ = tokio::task::spawn_blocking(move || fs::write(path, write_bytes.as_ref())).await;
+        let _ = tokio::task::spawn_blocking(move || disk::write(&disk_dir.active, &filename, write_bytes.as_ref())).await;
     }
 
     if let Ok(mut cache) = mem_cache().write() {
@@ -223,85 +277,54 @@ async fn load_or_fetch(url: String) -> Option<Arc<[u8]>> {
 }
 
 pub fn load_remote_image<V: 'static>(url: &str, cx: &Context<V>) -> Option<Arc<[u8]>> {
-    if let Some(cached) = get_cached(url) {
-        return Some(cached);
+    let cached = get_cached(url);
+    if cached.is_none() {
+        request_remote_image(url, cx.weak_entity(), cx);
     }
-    if failed_recently(url) {
-        return None;
-    }
-
-    let should_fetch = {
-        let Ok(mut set) = in_flight().lock() else {
-            return None;
-        };
-        set.insert(url.to_string())
-    };
-
-    if should_fetch {
-        let fetch_url = url.to_string();
-        let target_url = url.to_string();
-        let task = gpui_tokio::Tokio::spawn_result(cx, async move {
-            let res = load_or_fetch(fetch_url.clone()).await;
-            Ok((fetch_url, res))
-        });
-
-        cx.spawn(async move |this, cx| match task.await {
-            Ok((url_done, Some(_))) => {
-                if let Ok(mut set) = in_flight().lock() {
-                    set.remove(&url_done);
-                }
-                let _ = this.update(cx, |_, cx| {
-                    cx.notify();
-                });
-            }
-            _ => {
-                if let Ok(mut set) = in_flight().lock() {
-                    set.remove(&target_url);
-                }
-            }
-        })
-        .detach();
-    }
-
-    None
+    cached
 }
 
-/// Fire-and-forget fetch that wakes `sink` when the bytes land (or when the attempt fails and
-/// releases its in-flight slot, letting a later render retry).
-///
-/// Takes `&App` so it works from every render context — page renders that already borrow the
-/// app state, and `uniform_list` item closures that only receive `&mut App`.
+/// Join an existing fetch or start one. Each live page receives at most one
+/// notification per URL, including when a detached prefetch owns the download.
 pub fn request_remote_image<V: 'static>(url: &str, sink: gpui::WeakEntity<V>, cx: &App) {
     if get_cached(url).is_some() || failed_recently(url) {
         return;
     }
-    let should_fetch = {
-        let Ok(mut set) = in_flight().lock() else {
-            return;
-        };
-        set.insert(url.to_string())
-    };
-    if !should_fetch {
+    let Some(sink_id) = sink.upgrade().map(|entity| entity.entity_id()) else {
         return;
+    };
+    let (owner, mut done) = {
+        let Ok(mut flights) = in_flight().lock() else { return };
+        let (owner, flight) = match flights.entry(url.to_string()) {
+            std::collections::hash_map::Entry::Occupied(entry) => (None, entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) => (
+                Some(FlightOwner(url.to_string())),
+                entry.insert(ImageFlight::new()),
+            ),
+        };
+        if !flight.listeners.insert(sink_id) {
+            return;
+        }
+        (owner, flight.done.subscribe())
+    };
+    if let Some(owner) = owner {
+        let fetch_url = url.to_string();
+        // Dropping Tokio::spawn's GPUI Task aborts its producer. Keep the
+        // shared flight alive so sidebar covers load without opening a playlist.
+        gpui_tokio::Tokio::spawn(cx, async move {
+            let _owner = owner;
+            let _ = load_or_fetch(fetch_url).await;
+        })
+        .detach();
     }
-
-    let fetch_url = url.to_string();
-    let task = gpui_tokio::Tokio::spawn(cx, async move {
-        let bytes = load_or_fetch(fetch_url.clone()).await;
-        if let Ok(mut set) = in_flight().lock() {
-            set.remove(&fetch_url);
-        }
-        bytes.is_some()
-    });
-
+    let url = url.to_string();
     cx.spawn(async move |cx: &mut gpui::AsyncApp| {
-        if matches!(task.await, Ok(true)) {
-            let _ = sink.update(cx, |_, cx| {
-                cx.notify();
-            });
+        // The owner drops its sender after it inserts the pixels or fails.
+        let _ = done.changed().await;
+        if get_cached(&url).is_some() {
+            let _ = sink.update(cx, |_, cx| cx.notify());
         }
-    })
-    .detach();
+    }).detach();
 }
 
 fn remote_image_client() -> Option<&'static reqwest::Client> {
@@ -412,31 +435,14 @@ pub fn fetch_detached(url: &str) {
     if get_cached(url).is_some() || failed_recently(url) {
         return;
     }
-    let should_fetch = {
-        let Ok(mut set) = in_flight().lock() else {
-            return;
-        };
-        set.insert(url.to_string())
-    };
-    if should_fetch {
-        let fetch_url = url.to_string();
-        match crate::runtime::io_handle() {
-            Ok(handle) => {
-                handle.spawn(async move {
-                    let _ = load_or_fetch(fetch_url.clone()).await;
-                    if let Ok(mut set) = in_flight().lock() {
-                        set.remove(&fetch_url);
-                    }
-                });
-            }
-            Err(_) => {
-                // Never strand an URL in IN_FLIGHT when the runtime is unavailable; otherwise every
-                // later render would believe a loader still owns it and the image would never retry.
-                if let Ok(mut set) = in_flight().lock() {
-                    set.remove(url);
-                }
-            }
-        }
+    if let Some(owner) = claim_flight(url)
+        && let Ok(handle) = crate::runtime::io_handle()
+    {
+        let url = url.to_string();
+        handle.spawn(async move {
+            let _owner = owner;
+            let _ = load_or_fetch(url).await;
+        });
     }
 }
 
@@ -463,17 +469,8 @@ pub fn prefetch_urls<V: 'static>(urls: Vec<String>, cx: &mut Context<V>) {
         let batch = batch.to_vec();
         let task = gpui_tokio::Tokio::spawn_result(cx, async move {
             for url in batch {
-                let should_fetch = {
-                    let Ok(mut set) = in_flight().lock() else {
-                        continue;
-                    };
-                    set.insert(url.clone())
-                };
-                if should_fetch {
-                    let _ = load_or_fetch(url.clone()).await;
-                    if let Ok(mut set) = in_flight().lock() {
-                        set.remove(&url);
-                    }
+                if let Some(_owner) = claim_flight(&url) {
+                    let _ = load_or_fetch(url).await;
                 }
             }
             Ok(())
@@ -494,6 +491,19 @@ pub fn render_remote_cover<V: 'static>(
     width_px: f32,
     height_px: f32,
     rounded_px: f32,
+    cx: &Context<V>,
+) -> AnyElement {
+    render_remote_cover_scoped(url, width_px, height_px, rounded_px, true, None, cx)
+}
+
+/// Use only resident pixels when the home snapshot is still read-only.
+pub(super) fn render_remote_cover_scoped<V: 'static>(
+    url: Option<&str>,
+    width_px: f32,
+    height_px: f32,
+    rounded_px: f32,
+    allow_fetch: bool,
+    retained_id: Option<&'static str>,
     cx: &Context<V>,
 ) -> AnyElement {
     let Some(url) = url.filter(|u| !u.trim().is_empty()) else {
@@ -517,16 +527,21 @@ pub fn render_remote_cover<V: 'static>(
     };
 
     if let Some(png_bytes) = get_cached(url) {
-        img(encoded_png(png_bytes.clone()))
+        let cover = img(encoded_png(png_bytes))
             .render_to_bounds()
             .w(px(width_px))
             .h(px(height_px))
             .rounded(px(rounded_px))
             .object_fit(ObjectFit::Cover)
-            .flex_none()
-            .into_any_element()
+            .flex_none();
+        match retained_id {
+            Some(id) => cover.id(id).into_any_element(),
+            None => cover.into_any_element(),
+        }
     } else {
-        request_remote_image(url, cx.weak_entity(), cx);
+        if allow_fetch {
+            request_remote_image(url, cx.weak_entity(), cx);
+        }
         div()
             .w(px(width_px))
             .h(px(height_px))
@@ -638,6 +653,29 @@ pub fn render_remote_cover_fill<V: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_cover_promotes_to_selected_cache_without_changing_original() {
+        let root = std::env::temp_dir().join(format!(
+            "yinqidao-cover-directory-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let active = root.join("custom/app/images");
+        let legacy = root.join("default/app/images");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        let file = "0123456789abcdef.png";
+        let expected = b"\x89PNG\r\n\x1a\nfixture";
+        let previous = legacy.join(file);
+        fs::write(&previous, expected).unwrap();
+        let old_mtime = fs::metadata(&previous).unwrap().modified().unwrap();
+        let paths = ImageDiskRoots { active: active.clone(), fallback: Some(legacy) };
+        assert_eq!(paths.read(file).as_deref(), Some(expected.as_slice()));
+        assert_eq!(fs::read(active.join(file)).unwrap(), expected);
+        assert_eq!(fs::metadata(&previous).unwrap().modified().unwrap(), old_mtime);
+        assert_eq!(fs::read(&previous).unwrap(), expected);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn mem_cache_evicts_oldest_beyond_cap() {

@@ -23,7 +23,7 @@ mod selected_files;
 
 pub(crate) use selected_files::supported_extensions;
 
-use metadata::read_track;
+pub(crate) use metadata::read_track;
 
 /// Bound per-batch scanned metadata ownership so a first full scan does not
 /// retain every parsed Track until the end of the scan.

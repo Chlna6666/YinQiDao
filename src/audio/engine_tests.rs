@@ -190,8 +190,22 @@ fn bulk_pcm_read_keeps_channels_aligned_and_leaves_remainder_silent() {
     let paused = AtomicBool::new(false);
     let audible = AtomicU64::new(0);
     let mut output = [9.0f32; 8];
-    fill_f32(&mut output, 2, &mut cons, &flush, &paused, &audible, 1.0);
-    assert_eq!(&output[..4], &[0.1, -0.1, 0.2, -0.2]);
+    let mut observed = [0.0; 8];
+    fill_f32(
+        &mut output,
+        2,
+        &mut cons,
+        &flush,
+        &paused,
+        &audible,
+        0.01,
+        |pcm| observed.copy_from_slice(pcm),
+    );
+    assert_eq!(&observed[..4], &[0.1, -0.1, 0.2, -0.2]);
+    assert_eq!(output[0], 0.1 * 0.01);
+    assert_eq!(output[1], -0.1 * 0.01);
+    assert_eq!(output[2], 0.2 * 0.01);
+    assert_eq!(output[3], -0.2 * 0.01);
     assert_eq!(&output[4..], &[0.0; 4]);
     assert_eq!(audible.load(Ordering::Relaxed), 2);
 }
@@ -212,6 +226,7 @@ fn output_converters_fill_silence_without_allocating() {
         &paused,
         &audible_frames,
         1.0,
+        |_| {},
     );
     assert_eq!(samples, [0, 0, 0, 0]);
     assert_eq!(audible_frames.load(Ordering::Acquire), 0);
@@ -238,6 +253,7 @@ fn audible_clock_advances_only_for_consumed_pcm_frames() {
         &paused,
         &audible_frames,
         1.0,
+        |_| {},
     );
 
     assert_eq!(audible_frames.load(Ordering::Acquire), 2);
@@ -360,6 +376,7 @@ fn removing_current_track_stops_and_flushes_old_pcm() {
         paused.as_ref(),
         worker.audible_frames.as_ref(),
         1.0,
+        |_| {},
     );
     assert_eq!(output, [0.0, 0.0]);
 }
@@ -442,6 +459,7 @@ fn next_at_end_stops_and_flushes_old_pcm() {
         paused.as_ref(),
         worker.audible_frames.as_ref(),
         1.0,
+        |_| {},
     );
     assert_eq!(output, [0.0, 0.0]);
 }
@@ -466,6 +484,7 @@ fn pause_outputs_silence_without_dropping_pcm() {
         paused.as_ref(),
         worker.audible_frames.as_ref(),
         1.0,
+        |_| {},
     );
     assert_eq!(output, [0.0, 0.0]);
     assert_eq!(worker.audible_frames.load(Ordering::Acquire), 0);
@@ -480,6 +499,7 @@ fn pause_outputs_silence_without_dropping_pcm() {
         paused.as_ref(),
         worker.audible_frames.as_ref(),
         1.0,
+        |_| {},
     );
     assert_eq!(output, [0.6, 0.4]);
     assert_eq!(worker.audible_frames.load(Ordering::Acquire), 1);

@@ -3,7 +3,16 @@
 #[cfg(windows)]
 use std::ffi::c_void;
 
-/// Read the Windows animation preference once per application launch.
+#[cfg(target_os = "android")]
+static ANDROID_REDUCED_MOTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+pub fn set_android_reduced_motion(reduced: bool) {
+    ANDROID_REDUCED_MOTION.store(reduced, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Read the system animation preference.
 pub(crate) fn prefers_reduced_motion() -> bool {
     #[cfg(windows)]
     {
@@ -32,7 +41,11 @@ pub(crate) fn prefers_reduced_motion() -> bool {
             read != 0 && enabled == 0
         })
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        ANDROID_REDUCED_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         false
     }

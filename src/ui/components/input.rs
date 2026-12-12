@@ -212,6 +212,10 @@ impl HostTextInput {
     }
 
     fn commit(&mut self, _: &Commit, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm(window, cx);
+    }
+
+    pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.value.to_string();
         (self.on_commit)(value, window, cx);
     }

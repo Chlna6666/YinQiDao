@@ -193,6 +193,23 @@ impl InteractiveSliderState {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn touch_seek_callback(
+        &self,
+        cancel: impl Fn(&mut App) + 'static,
+    ) -> super::super::touch_seek::Callback {
+        use super::super::touch_seek::Event;
+        let press = self.on_click.clone();
+        let movement = self.on_drag.clone();
+        let release = self.on_drag_end.clone();
+        Rc::new(move |event, cx| match event {
+            Event::Begin(ratio) => press(ratio, cx),
+            Event::Move(ratio) => movement(ratio, cx),
+            Event::End(ratio) => release(ratio, cx),
+            Event::Cancel => cancel(cx),
+        })
+    }
+
     pub fn defer_commit_until_release(&mut self) {
         self.defer_commit_until_release = true;
     }
@@ -376,7 +393,7 @@ fn slider_visual_with_group(
         .size(style.thumb_size)
         .rounded_full()
         .bg(style.thumb_color)
-        .shadow_md()
+        .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_md())
         .opacity(0.0)
         .group_hover(thumb_hover_group, move |s| {
             s.opacity(1.0).scale(style.hover_thumb_scale)
@@ -538,7 +555,7 @@ fn slider_visual_with_group_animated(
         .size(style.thumb_size)
         .rounded_full()
         .bg(style.thumb_color)
-        .shadow_md()
+        .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_md())
         .opacity(0.0)
         .group_hover(thumb_hover_group, move |s| {
             s.opacity(1.0).scale(style.hover_thumb_scale)
@@ -674,7 +691,7 @@ fn vertical_slider_visual(id: ElementId, ratio: f32, height: Pixels, style: Slid
         .size(style.thumb_size)
         .rounded_full()
         .bg(style.thumb_color)
-        .shadow_md()
+        .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_md())
         .opacity(0.0)
         .group_hover(thumb_hover_group, move |s| {
             s.opacity(1.0).scale(style.hover_thumb_scale)

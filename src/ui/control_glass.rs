@@ -8,6 +8,8 @@ use crate::gpu::{LiquidGlassBackdrop, desktop_glass_style, liquid_glass_view};
 pub(super) const BAR_HEIGHT: f32 = 72.0;
 pub(super) const FLOAT_GUTTER: f32 = 20.0;
 pub(super) const FLOAT_BOTTOM: f32 = 14.0;
+pub(super) const MOBILE_CAPSULE_HEIGHT: f32 = 58.0;
+pub(super) const MOBILE_CAPSULE_RESERVE: f32 = MOBILE_CAPSULE_HEIGHT + FLOAT_BOTTOM + 8.0;
 pub(super) const FLOAT_RESERVE: f32 = BAR_HEIGHT + FLOAT_BOTTOM + 8.0;
 
 /// Add inert end rows without shrinking the visible range under the dock.
@@ -93,6 +95,12 @@ pub(super) fn backplate(
     let blur = BackdropBlurStyle::new(px(f32::from(sigma)))
         .auto_quality()
         .saturation(if liquid { 1.17 } else { 1.0 });
+    // The compact mobile glass must not contrast a half-resolution sampling
+    // grid with adjacent full-resolution text. Keep the per-pass region
+    // clipped to the pill and use a full-resolution filter for this surface.
+    #[cfg(target_os = "android")]
+    let blur = blur.downsample(1);
+
     #[cfg(nova_liquid_backdrop)]
     let blur = if let Some([x, y, strength]) = native_lens {
         gpui::BackdropBlurStyle {
@@ -118,6 +126,14 @@ pub(super) fn backplate(
         .border_color(border)
         .children((liquid && native_lens.is_none()).then(|| glaze(radius, scale)))
         .into_any_element()
+}
+
+// Android uses the same tint and optical rim as the desktop's portable path.
+// Its pinned GPUI provides blur, but not the desktop-only compositor lens.
+#[cfg(target_os = "android")]
+pub(super) fn mobile_backplate(scale: f32, sigma: u8) -> AnyElement {
+    // Keep the sampling footprint bounded on mobile GPUs.
+    backplate(MOBILE_CAPSULE_HEIGHT * 0.5, scale, true, sigma.min(8), None)
 }
 
 // Stable portable rim on branches that don't yet export the compositor lens.

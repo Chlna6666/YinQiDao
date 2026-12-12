@@ -251,6 +251,21 @@ ui-retry-b8784c = 重试
 ui-right-14ab1f = 右
 ui-rose-a6664d = 玫瑰
 ui-saved-playlists-006d22 = 收藏的歌单
+storage-folders-title = 存储目录
+storage-folders-hint = 管理下载位置和在线播放缓存位置
+storage-download-folder = 下载目录
+storage-cache-folder = 缓存目录
+storage-change-folder = 更改目录
+storage-cache-hint = 用于封面、歌词和在线播放缓存，旧目录的数据不会迁移。
+storage-cache-active = 当前使用：
+storage-cache-restart = 重启后启用新缓存目录，旧文件不会移动或删除。
+storage-download-saved = 已保存下载目录。
+storage-cache-saved = 当前缓存目录已保存。
+storage-saved = 目录已保存
+storage-save-error = 目录更改未保存
+storage-folder-error = 无法使用该目录
+storage-download-unavailable = 暂不支持下载
+storage-download-unavailable-detail = 此来源没有提供可保存的下载文件。在线播放缓存不会导出到下载目录。
 ui-scan-complete-cb460f = 扫描完成
 ui-scanning-music-folders-b5c4cd = 正在扫描音乐目录…
 ui-search-44ce7a = 搜索
@@ -711,3 +726,168 @@ on-plugin-retry = 重新检查插件
 on-first-run = 首次使用
 ui-minimize-22ce00 = 最小化
 ui-close-b3c8e6 = 关闭
+
+stage-lyric-drawer-entry = 抽屉展开追赶
+stage-lyric-drawer-entry-description = 抽屉打开时，歌词逐行追到播放位置。
+stage-lyric-line-follow = 换行平滑跟随
+stage-lyric-line-follow-description = 换行时平滑滚动；关闭后仍自动定位到当前行。
+stage-lyric-latin-word = 西文按词律动
+stage-lyric-latin-word-description = 关闭逐字母律动时，当前西文单词整体轻抬。
+stage-lyric-auto-emphasis = 自动检测长音强调
+stage-lyric-auto-emphasis-description = 按歌词时间戳识别长音，添加柔和放大和高光。
+stage-lyric-latin-float = 字母与数字逐字抬升
+stage-lyric-latin-float-description = 字母与数字跟随歌词平滑抬起，保持到换行，不改变排版。
+stage-lyric-frontier-wave = 高亮边界弹性波
+stage-lyric-frontier-wave-description = 逐字高亮边缘柔和加减速，不回退或越过词尾。
+stage-lyric-frontier-glow = 扫光高光
+stage-lyric-frontier-glow-description = 柔和高光跟随演唱进度，与弹性波和尾音发光独立。
+stage-lyric-cjk-lift = 中日韩逐字抬升
+stage-lyric-cjk-lift-description = 有逐字时间的歌词依次抬起，已唱过的字保持抬升，到换行时落回。
+stage-lyric-tail-glow = 末词尾音整词渐亮
+stage-lyric-tail-glow-description = 末词有足够尾音时整词淡入发光，离开时淡出。
+stage-lyric-motion-custom = 自定义
+stage-lyric-motion-description = 简化模式与系统减少动态效果均会暂停下面的装饰动效，逐字同步和翻译仍然保留。
+
+stage-background-mode = 背景类型
+stage-background-fluid = 流体
+stage-background-mechanical = 机械阵列 3D
+stage-background-mechanical-note = 柱阵循环升降，低频推动起伏幅度。暂停冻结，不使用模糊或渐变。
+
+stage-lyrics-blur-rows = 周围歌词模糊行数
+stage-lyrics-blur-rows-description = 调节当前句周围受模糊影响的行数。0 为关闭。
+
+search-page-title = 搜索
+search-scope-label = 搜索范围
+search-scope-local = 本地曲库
+search-scope-online = 全部在线平台
+search-page-empty-query = 输入歌名、艺人或专辑
+search-page-loading = 正在搜索…
+search-page-unavailable = 当前平台暂不可用，请重试或切换搜索范围
+search-page-no-results = 没有找到匹配的歌曲
+
+chart-usage-title = 缓存占用
+chart-usage-total = 缓存合计
+chart-usage-refresh = 刷新
+chart-usage-scanning = 统计中…
+chart-usage-images = 在线封面
+chart-usage-artwork = 本地封面
+chart-usage-metadata = 歌词与播放资料
+chart-usage-streams = 在线播放音频
+chart-usage-note = 只统计当前目录中的可重建缓存，不包含已下载音乐。
+chart-usage-partial = 部分目录无法统计，图中只计入已读取的缓存。
+
+settings-audio-device-loading = 正在读取音频输出设备…
+
+home-restoring-provider = 正在恢复{ $provider }会话…
+
+home-cached-provider = { $provider } · 上次推荐
+
+sidebar-service-signed-in = 已登录
+sidebar-service-restoring = 正在验证
+sidebar-service-expired = 需重新登录
+sidebar-service-signed-out = 未登录
+sidebar-service-switching = 正在切换账号…
+sidebar-service-error = 账号状态暂不可用
+sidebar-service-add-to-start = 登录后使用音乐服务
+sidebar-service-no-plugin = 尚未启用音乐插件
+sidebar-service-switch-error = 未能切换，当前账号未更改
+sidebar-service-manage = 管理账号
+sidebar-service-default = 默认账号
+sidebar-service-use-account = 使用此账号
+
+service-page-description = 在这里切换和管理音乐账号。切换不会打断正在播放的歌曲。
+service-page-empty = 还没有音乐平台，可到插件中心添加。
+service-page-no-accounts = 未添加账号
+service-page-active = 当前使用
+
+service-page-title = 账号管理
+
+service-profile-loading = 正在读取账号资料…
+service-profile-failed = 暂时读不到账号资料，点此账号重试。
+service-profile-unavailable = 未提供
+service-profile-non-member = 非会员
+service-profile-qq-green = 绿钻
+service-profile-qq-deluxe = 豪华绿钻
+service-profile-qq-svip = 超级会员
+service-profile-vip = VIP
+service-profile-account-level = 账号等级
+service-profile-membership = 会员身份
+service-profile-vip-level = 会员等级
+service-profile-expires = 会员到期
+service-profile-listens = 累计听歌
+service-profile-playlists = 歌单
+service-profile-followers = 粉丝
+service-profile-following = 关注
+service-profile-title = 账号资料
+service-profile-select = 选择一个账号，查看等级和会员信息。
+
+home-source-all = 全部
+home-source-subtitle = 发现各平台推荐与本地音乐
+home-source-loading = 正在加载推荐…
+home-source-empty = 此来源暂无推荐。
+home-source-playlists = 推荐歌单
+home-source-tracks = 推荐歌曲
+
+home-source-discover-subtitle = 探索为你推荐的音乐
+home-feature-daily = 每日推荐
+home-feature-song = 为你推荐
+home-feature-new = 新歌速递
+home-source-discover-title = 发现音乐
+
+mobile-my-music = 我的
+mobile-plugins = 插件中心
+mobile-accounts = 账号管理
+mobile-import-audio = 导入歌曲
+mobile-local-empty = 还没有本地歌曲，点击「导入歌曲」选择文件。
+mobile-discover-empty = 本地歌曲在「我的」里管理。
+
+mobile-open-audio-failed = 无法播放此文件
+mobile-open-audio-help = 请检查文件格式，或从系统文件管理器重新打开。
+
+ui-auth-submit-phone = 登录
+ui-auth-phone-needs-credential = 请先确认手机号，并输入密码或已有的短信验证码。
+ui-auth-confirm-field = 确认输入
+ui-auth-netease-phone = 手机号登录
+
+ui-auth-send-sms = 发送验证码
+ui-auth-sms-phone-invalid = 请先输入并确认 11 位手机号。
+ui-auth-sms-retry = 验证码请求间隔至少 60 秒。
+ui-auth-sending-sms = 正在请求验证码…
+ui-auth-sms-requested = 网易云已接受请求。收到短信后，填写验证码并登录。
+ui-auth-sms-request-failed = 未能确认验证码请求，请稍后重试或使用扫码登录。
+
+mobile-auth-title = 账号登录
+mobile-auth-select = 选择登录方式
+mobile-auth-loading = 正在准备登录…
+mobile-auth-no-service = 没有可登录的音乐服务。请先在插件中心启用插件。
+mobile-auth-cookie-title = 导入 Cookie
+mobile-auth-cookie-help = 粘贴此平台的 Cookie，再点击导入。
+mobile-auth-qr = 扫码登录
+mobile-auth-sms = 短信验证码
+mobile-auth-password = 密码
+mobile-auth-phone = 手机号
+mobile-auth-code = 验证码
+mobile-auth-login = 登录
+mobile-auth-guest = 游客登录
+mobile-auth-required-fields = 请先填写上面的必填项。
+
+mobile-auth-choose-platform = 选择登录平台
+
+ui-auth-sms-countdown = { $count } 秒后重发
+ui-auth-sms-unavailable = 登录服务还未就绪，请稍后再试。
+mobile-auth-sms-phone-required = 请先填写 11 位手机号，再获取验证码。
+ui-auth-dns-blocked = 登录请求未发出：平台域名没有解析到公网地址。如果开了代理 Fake-IP，请让平台域名使用真实 DNS 后重试。
+ui-auth-netease-risk = 已连接网易云，但平台因网络环境拒绝本次登录（-462）。请稍后再试，或先确认官方 App 能正常登录。
+ui-auth-netease-qr-pc = 用网易云 App 扫码并确认。网易云授权页可能显示「电脑端登录」。
+
+home-source-refresh-failed = 推荐加载失败，稍后可以重试。
+home-source-retry = 重新加载
+
+mobile-online-library = 在线资料库
+mobile-online-library-sign-in = 登录音乐平台后查看你的在线资料库。
+mobile-online-library-login = 登录平台
+mobile-online-library-empty = 暂无已同步的在线歌单。
+stage-background-mechanical-mobile-fallback = 当前图形后端无法显示机械阵列 3D，已改用纯色背景。
+
+mobile-menu-appearance = 应用主题
+mobile-theme-system = 系统

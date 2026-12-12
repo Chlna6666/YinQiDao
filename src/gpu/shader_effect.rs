@@ -391,13 +391,15 @@ pub(super) fn embedded_shader(
     let artifact = match backend {
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         BackendKind::OpenGl => shaders::yinqidao_effects_opengl_shader(entry),
+        #[cfg(target_os = "android")]
+        BackendKind::OpenGl => shaders::yinqidao_effects_opengl_es_shader(entry),
         #[cfg(target_os = "windows")]
         BackendKind::Dx11 => shaders::yinqidao_effects_dx11_shader(entry),
         #[cfg(target_os = "windows")]
         BackendKind::Dx12 => shaders::yinqidao_effects_dx12_shader(entry),
         #[cfg(target_os = "macos")]
         BackendKind::Metal => shaders::yinqidao_effects_metal_shader(entry),
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "freebsd", target_os = "android"))]
         BackendKind::Vulkan => shaders::yinqidao_effects_vulkan_shader(entry),
         _ => None,
     };
@@ -500,7 +502,7 @@ impl EffectRenderer {
             mip_level_count: 1,
             format: Format::Rgba8Unorm,
             usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-            memory_location: MemoryLocation::CpuToGpu,
+            memory_location: if cfg!(target_os = "android") { MemoryLocation::GpuOnly } else { MemoryLocation::CpuToGpu },
             dimension: TextureDimension::D2,
             sample_count: 1,
         }) {
@@ -778,7 +780,7 @@ impl EffectRenderer {
                 mip_level_count: 1,
                 format: Format::Rgba8Unorm,
                 usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
-                memory_location: MemoryLocation::CpuToGpu,
+                memory_location: if cfg!(target_os = "android") { MemoryLocation::GpuOnly } else { MemoryLocation::CpuToGpu },
                 dimension: TextureDimension::D2,
                 sample_count: 1,
             })?;

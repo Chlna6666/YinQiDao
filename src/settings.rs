@@ -1,7 +1,7 @@
-use std::{collections::HashSet, fs, path::PathBuf, sync::Arc};
+use std::{collections::HashSet, fs, path::{Path, PathBuf}, sync::Arc};
 
 use anyhow::{Context, Result, bail};
-use directories::ProjectDirs;
+use directories::{ProjectDirs, UserDirs};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
@@ -57,13 +57,150 @@ pub enum SpectrumAlignment {
     Right,
 }
 
+/// Optional lyric accents are separate from synchronized text and translation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StageLyricEffect {
+    DrawerEntry,
+    LineFollow,
+    LatinWord,
+    AutoEmphasis,
+    LatinFloat,
+    FrontierWave,
+    FrontierGlow,
+    CjkLift,
+    TailGlow,
+}
+
+impl StageLyricEffect {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::DrawerEntry,
+        Self::LineFollow,
+        Self::LatinWord,
+        Self::AutoEmphasis,
+        Self::LatinFloat,
+        Self::FrontierWave,
+        Self::FrontierGlow,
+        Self::CjkLift,
+        Self::TailGlow,
+    ];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::DrawerEntry => "stage-lyric-drawer-entry",
+            Self::LineFollow => "stage-lyric-line-follow",
+            Self::LatinWord => "stage-lyric-latin-word",
+            Self::AutoEmphasis => "stage-lyric-auto-emphasis",
+            Self::LatinFloat => "stage-lyric-latin-float",
+            Self::FrontierWave => "stage-lyric-frontier-wave",
+            Self::FrontierGlow => "stage-lyric-frontier-glow",
+            Self::CjkLift => "stage-lyric-cjk-lift",
+            Self::TailGlow => "stage-lyric-tail-glow",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::DrawerEntry => crate::i18n::text("stage-lyric-drawer-entry", "抽屉展开追赶"),
+            Self::LineFollow => crate::i18n::text("stage-lyric-line-follow", "换行平滑跟随"),
+            Self::LatinWord => crate::i18n::text("stage-lyric-latin-word", "西文按词律动"),
+            Self::AutoEmphasis => crate::i18n::text("stage-lyric-auto-emphasis", "自动检测长音强调"),
+            Self::LatinFloat => crate::i18n::text("stage-lyric-latin-float", "西文长词逐字飘动"),
+            Self::FrontierWave => crate::i18n::text("stage-lyric-frontier-wave", "高亮边界弹性波"),
+            Self::FrontierGlow => crate::i18n::text("stage-lyric-frontier-glow", "扫光高光"),
+            Self::CjkLift => crate::i18n::text("stage-lyric-cjk-lift", "中日韩逐字抬升"),
+            Self::TailGlow => crate::i18n::text("stage-lyric-tail-glow", "末词尾音整词渐亮"),
+        }
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::DrawerEntry => crate::i18n::text("stage-lyric-drawer-entry-description", "抽屉打开时，歌词逐行追到播放位置。"),
+            Self::LineFollow => crate::i18n::text("stage-lyric-line-follow-description", "换行时平滑滚动；关闭后仍自动定位到当前行。"),
+            Self::LatinWord => crate::i18n::text("stage-lyric-latin-word-description", "当前西文单词轻抬，字距和换行不变。"),
+            Self::AutoEmphasis => crate::i18n::text("stage-lyric-auto-emphasis-description", "按歌词时间戳识别长音，添加柔和放大和高光。"),
+            Self::LatinFloat => crate::i18n::text("stage-lyric-latin-float-description", "长音单词按字母错峰抬起，不拆复杂文字。"),
+            Self::FrontierWave => crate::i18n::text("stage-lyric-frontier-wave-description", "逐字高亮边缘柔和加减速，不回退或越过词尾。"),
+            Self::FrontierGlow => crate::i18n::text(
+                "stage-lyric-frontier-glow-description",
+                "柔和高光跟随演唱进度，与弹性波和尾音发光独立。",
+            ),
+            Self::CjkLift => crate::i18n::text("stage-lyric-cjk-lift-description", "有逐字时间的歌词依次抬起，已唱过的字保持抬升，到换行时落回。"),
+            Self::TailGlow => crate::i18n::text("stage-lyric-tail-glow-description", "末词有足够尾音时整词淡入发光，离开时淡出。"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub(crate) struct StageLyricEffects {
+    drawer_entry: bool,
+    line_follow: bool,
+    latin_word: bool,
+    auto_emphasis: bool,
+    latin_float: bool,
+    frontier_wave: bool,
+    frontier_glow: bool,
+    cjk_lift: bool,
+    tail_glow: bool,
+}
+
+impl Default for StageLyricEffects {
+    fn default() -> Self {
+        Self {
+            drawer_entry: true,
+            line_follow: true,
+            latin_word: false,
+            auto_emphasis: true,
+            latin_float: true,
+            frontier_wave: false,
+            frontier_glow: true,
+            cjk_lift: true,
+            tail_glow: false,
+        }
+    }
+}
+
+impl StageLyricEffects {
+    pub(crate) fn enabled(self, effect: StageLyricEffect) -> bool {
+        match effect {
+            StageLyricEffect::DrawerEntry => self.drawer_entry,
+            StageLyricEffect::LineFollow => self.line_follow,
+            StageLyricEffect::LatinWord => self.latin_word,
+            StageLyricEffect::AutoEmphasis => self.auto_emphasis,
+            StageLyricEffect::LatinFloat => self.latin_float,
+            StageLyricEffect::FrontierWave => self.frontier_wave,
+            StageLyricEffect::FrontierGlow => self.frontier_glow,
+            StageLyricEffect::CjkLift => self.cjk_lift,
+            StageLyricEffect::TailGlow => self.tail_glow,
+        }
+    }
+
+    pub(crate) fn toggle(&mut self, effect: StageLyricEffect) {
+        let value = match effect {
+            StageLyricEffect::DrawerEntry => &mut self.drawer_entry,
+            StageLyricEffect::LineFollow => &mut self.line_follow,
+            StageLyricEffect::LatinWord => &mut self.latin_word,
+            StageLyricEffect::AutoEmphasis => &mut self.auto_emphasis,
+            StageLyricEffect::LatinFloat => &mut self.latin_float,
+            StageLyricEffect::FrontierWave => &mut self.frontier_wave,
+            StageLyricEffect::FrontierGlow => &mut self.frontier_glow,
+            StageLyricEffect::CjkLift => &mut self.cjk_lift,
+            StageLyricEffect::TailGlow => &mut self.tail_glow,
+        };
+        *value = !*value;
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct StageLyricsSettings {
     pub font_size: f32,
     pub alignment: StageLyricAlignment,
     pub motion: StageLyricMotion,
+    pub(crate) effects: StageLyricEffects,
     pub show_translation: bool,
+    /// Number of surrounding lyric rows eligible for blur. Zero turns it off.
+    pub lyrics_blur_rows: u8,
 }
 
 impl Default for StageLyricsSettings {
@@ -72,12 +209,24 @@ impl Default for StageLyricsSettings {
             font_size: 28.0,
             alignment: StageLyricAlignment::Left,
             motion: StageLyricMotion::Full,
+            effects: StageLyricEffects::default(),
             show_translation: true,
+            lyrics_blur_rows: 3,
         }
     }
 }
 
 impl StageLyricsSettings {
+    pub(crate) const MAX_LYRICS_BLUR_ROWS: u8 = 8;
+
+    pub(crate) fn lyrics_blur_rows(&self) -> u8 {
+        self.lyrics_blur_rows.min(Self::MAX_LYRICS_BLUR_ROWS)
+    }
+
+    pub(crate) fn effect_enabled(&self, effect: StageLyricEffect, reduce_motion: bool) -> bool {
+        !reduce_motion && self.motion == StageLyricMotion::Full && self.effects.enabled(effect)
+    }
+
     pub fn line_height(&self) -> f32 {
         (self.font_size * 38.0 / 28.0).clamp(26.0, 62.0)
     }
@@ -130,10 +279,19 @@ struct StageEffectStrengths {
     fluid_pulse: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageBackground {
+    #[default]
+    Fluid,
+    Mechanical,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct StageSettings {
     pub lyrics: StageLyricsSettings,
+    pub background: StageBackground,
     /// 0.40..=1.00; 1.0 keeps the fluid at its authored brightness.
     pub background_brightness: f32,
     /// Low-frequency cover halo; mids/highs add a restrained brightness lift.
@@ -182,6 +340,7 @@ impl Default for StageSettings {
     fn default() -> Self {
         Self {
             lyrics: StageLyricsSettings::default(),
+            background: StageBackground::Fluid,
             background_brightness: 1.0,
             cover_breath: false,
             bottom_spectrum: false,
@@ -497,6 +656,151 @@ pub enum OnboardingStatus {
     Finished,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StorageDirectory {
+    Downloads,
+    Cache,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct StorageSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    downloads: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache: Option<PathBuf>,
+}
+
+const MANAGED_CACHE_NAME: &str = "YinQiDao-cache";
+const MANAGED_CACHE_MARKER: &str = ".yinqidao-cache-v1";
+
+impl StorageSettings {
+    pub(crate) fn download_root(&self, base: &Path) -> PathBuf {
+        self.downloads.clone().filter(|p| p.is_absolute()).unwrap_or_else(|| {
+            UserDirs::new()
+                .and_then(|dirs| dirs.download_dir().map(|p| p.join("YinQiDao")))
+                .unwrap_or_else(|| base.join("downloads"))
+        })
+    }
+
+    pub(crate) fn cache_root(&self, base: &Path) -> PathBuf {
+        self.cache.clone().filter(|path| path.is_absolute())
+            .unwrap_or_else(|| base.join("cache"))
+    }
+
+    pub(crate) fn active_cache_root(&self, base: &Path) -> PathBuf {
+        let default = base.join("cache");
+        let Some(custom) = self.cache.as_ref().filter(|path| *path != &default) else {
+            return default;
+        };
+        match prepare_managed_cache(custom) {
+            Ok(()) => custom.clone(),
+            Err(error) => {
+                tracing::warn!(%error, "custom cache directory unavailable; using default");
+                default
+            }
+        }
+    }
+
+    pub(crate) fn resolve_selection(kind: StorageDirectory, folder: PathBuf, default_cache: &Path) -> Result<PathBuf> {
+        if !folder.is_absolute() || !folder.is_dir() {
+            bail!("invalid directory");
+        }
+        match kind {
+            StorageDirectory::Downloads => {
+                verify_writable_directory(&folder)?;
+                Ok(folder)
+            }
+            StorageDirectory::Cache if folder == default_cache => {
+                verify_writable_directory(&folder)?;
+                Ok(folder)
+            }
+            StorageDirectory::Cache => {
+                let selected = if folder.file_name().is_some_and(|name| name == MANAGED_CACHE_NAME) {
+                    folder
+                } else {
+                    folder.join(MANAGED_CACHE_NAME)
+                };
+                prepare_managed_cache(&selected)?;
+                Ok(selected)
+            }
+        }
+    }
+
+    pub(crate) fn set_directory(&mut self, kind: StorageDirectory, path: PathBuf, default_cache: &Path) {
+        match kind {
+            StorageDirectory::Downloads => self.downloads = Some(path),
+            StorageDirectory::Cache => self.cache = (path != default_cache).then_some(path),
+        }
+    }
+}
+
+fn verify_writable_directory(directory: &Path) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PROBE_ID: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..8 {
+        let id = PROBE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(".yinqidao-write-probe-{}-{id}", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => {
+                drop(file);
+                return fs::remove_file(path).context("remove directory write probe");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("directory is not writable"),
+        }
+    }
+    bail!("could not reserve a directory write probe");
+}
+
+fn ordinary_cache_directory(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        bail!("cache path is not an ordinary directory");
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            bail!("redirected cache directory");
+        }
+    }
+    Ok(())
+}
+
+fn prepare_managed_cache(root: &Path) -> Result<()> {
+    if !root.is_absolute() || root.file_name().is_none_or(|name| name != MANAGED_CACHE_NAME) {
+        bail!("invalid managed cache directory");
+    }
+    match fs::create_dir(root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).context("create managed cache directory"),
+    }
+    ordinary_cache_directory(root)?;
+    let marker = root.join(MANAGED_CACHE_MARKER);
+    match fs::symlink_metadata(&marker) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => bail!("invalid cache ownership marker"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if fs::read_dir(root)?.next().is_some() {
+                bail!("refusing to use a pre-existing nonempty cache directory");
+            }
+            fs::OpenOptions::new().write(true).create_new(true).open(marker)?;
+        }
+        Err(error) => return Err(error).context("check cache ownership marker"),
+    }
+    for name in ["app", "plugins", "app/images", "app/artwork", "app/playback", "app/playback/entries", "app/playback/lyrics", "plugins/streams"] {
+        let directory = root.join(name);
+        match fs::create_dir(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("create cache namespace"),
+        }
+        ordinary_cache_directory(&directory)?;
+    }
+    verify_writable_directory(root)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct AppConfig {
     #[serde(default = "current_schema_version")]
@@ -509,6 +813,8 @@ pub struct AppConfig {
     pub onboarding: OnboardingStatus,
     #[serde(default)]
     pub music_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub storage: StorageSettings,
     #[serde(default = "default_volume")]
     pub volume: f32,
     #[serde(default)]
@@ -654,6 +960,7 @@ impl AppConfigV1 {
             appearance: AppearancePreference::System,
             onboarding: OnboardingStatus::Legacy,
             music_dirs: self.music_dirs,
+            storage: StorageSettings::default(),
             volume: self.volume,
             output_device: self.output_device,
             eq: self.eq,
@@ -747,6 +1054,7 @@ impl Default for AppConfig {
             appearance: AppearancePreference::System,
             onboarding: OnboardingStatus::Pending,
             music_dirs: Vec::new(),
+            storage: StorageSettings::default(),
             volume: default_volume(),
             output_device: None,
             eq: EqSettings::default(),
@@ -789,6 +1097,7 @@ fn normalize_visual_config(config: &mut AppConfig) {
         config.blur_radius = MAX_BLUR_RADIUS;
     }
     config.stage.migrate_effect_strengths();
+    config.stage.lyrics.lyrics_blur_rows = config.stage.lyrics.lyrics_blur_rows();
     if !config.stage.spectrum_height.is_finite() {
         config.stage.spectrum_height = default_stage_spectrum_height();
     } else {
@@ -810,6 +1119,13 @@ fn normalize_visual_config(config: &mut AppConfig) {
 #[derive(Clone, Debug)]
 pub struct ConfigStore {
     path: PathBuf,
+    writes: Arc<ConfigWrites>,
+}
+
+#[derive(Debug, Default)]
+struct ConfigWrites {
+    ticket: std::sync::atomic::AtomicU64,
+    saved: std::sync::Mutex<u64>,
 }
 
 impl ConfigStore {
@@ -824,7 +1140,10 @@ impl ConfigStore {
     }
 
     pub fn from_path(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            writes: Arc::new(ConfigWrites::default()),
+        }
     }
 
     pub fn path(&self) -> &PathBuf {
@@ -878,6 +1197,18 @@ impl ConfigStore {
     }
 
     pub fn save(&self, config: &AppConfig) -> Result<()> {
+        self.save_reserved(config, self.reserve_write())
+    }
+
+    pub(crate) fn reserve_write(&self) -> u64 {
+        self.writes.ticket.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    pub(crate) fn save_reserved(&self, config: &AppConfig, ticket: u64) -> Result<()> {
+        let mut saved = self.writes.saved.lock().map_err(|_| anyhow::anyhow!("config save lock poisoned"))?;
+        if ticket <= *saved {
+            return Ok(());
+        }
         if config.schema_version != CURRENT_CONFIG_SCHEMA_VERSION {
             bail!(
                 "拒绝写入 config.toml：运行时配置版本为 v{}，当前程序只允许写入 v{}",
@@ -890,8 +1221,21 @@ impl ConfigStore {
                 .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
         }
         let content = toml::to_string_pretty(config).context("序列化配置失败")?;
-        fs::write(&self.path, content)
-            .with_context(|| format!("写入配置失败: {}", self.path.display()))
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let temp = self.path.with_extension(format!("toml.tmp-{}-{nonce}-{ticket}", std::process::id()));
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        use std::io::Write as _;
+        let result = file.write_all(content.as_bytes()).and_then(|_| file.sync_all());
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&temp, &self.path));
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temp);
+            return Err(error).with_context(|| format!("写入配置失败: {}", self.path.display()));
+        }
+        *saved = ticket;
+        Ok(())
     }
 
     fn backup_legacy_config(&self, content: &str, version: u32) -> Result<()> {
@@ -918,6 +1262,35 @@ mod tests {
     use crate::model::{SpatialMotionMode, TransitionMode};
 
     #[test]
+    fn stage_sweep_glow_defaults_on_and_preserves_an_explicit_disable() {
+        let mut effects: StageLyricEffects =
+            toml::from_str("frontier_wave = false\ntail_glow = true").unwrap();
+        assert!(effects.enabled(StageLyricEffect::FrontierGlow));
+        effects.toggle(StageLyricEffect::FrontierGlow);
+        let saved = toml::to_string(&effects).unwrap();
+        let restored: StageLyricEffects = toml::from_str(&saved).unwrap();
+        assert!(!restored.enabled(StageLyricEffect::FrontierGlow));
+        assert!(!restored.enabled(StageLyricEffect::FrontierWave));
+        assert!(restored.enabled(StageLyricEffect::TailGlow));
+    }
+
+    #[test]
+    fn stage_lyric_blur_rows_defaults_and_bounds() {
+        let legacy: StageLyricsSettings = toml::from_str("show_translation = false").unwrap();
+        assert_eq!(legacy.lyrics_blur_rows(), 3);
+
+        let mut config = AppConfig::default();
+        config.stage.lyrics.lyrics_blur_rows = 99;
+        normalize_visual_config(&mut config);
+        assert_eq!(config.stage.lyrics.lyrics_blur_rows, 8);
+
+        config.stage.lyrics.lyrics_blur_rows = 0;
+        let encoded = toml::to_string(&config.stage.lyrics).unwrap();
+        let parsed: StageLyricsSettings = toml::from_str(&encoded).unwrap();
+        assert_eq!(parsed.lyrics_blur_rows(), 0);
+    }
+
+    #[test]
     fn player_glass_blur_defaults_and_bounds() {
         let legacy: PlayerChromeSettings =
             toml::from_str("floating_transport = true\nliquid_glass = true").unwrap();
@@ -939,6 +1312,73 @@ mod tests {
             .expect("clock")
             .as_nanos();
         env::temp_dir().join(format!("yinqidao-{name}-{suffix}.toml"))
+    }
+
+    #[test]
+    fn storage_directory_selection_survives_restart_and_preserves_previous_files() {
+        let root = temp_path("storage").with_extension("");
+        let base = root.join("profile");
+        let old_cache = base.join("cache");
+        let downloads = root.join("music exports");
+        let cache_parent = root.join("second disk");
+        for path in [&old_cache, &downloads, &cache_parent] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let old_marker = old_cache.join("keep");
+        fs::write(&old_marker, b"old cache").unwrap();
+        let store = ConfigStore::from_path(base.join("config.toml"));
+        let mut config = AppConfig::default();
+        assert_eq!(config.storage.active_cache_root(&base), old_cache);
+        let selected = StorageSettings::resolve_selection(
+            StorageDirectory::Cache, cache_parent, &old_cache,
+        ).unwrap();
+        let export = StorageSettings::resolve_selection(
+            StorageDirectory::Downloads, downloads.clone(), &old_cache,
+        ).unwrap();
+        config.storage.set_directory(StorageDirectory::Downloads, export, &old_cache);
+        config.storage.set_directory(StorageDirectory::Cache, selected.clone(), &old_cache);
+        store.save(&config).unwrap();
+
+        let reopened = ConfigStore::from_path(base.join("config.toml")).load().unwrap();
+        assert_eq!(reopened.storage.download_root(&base), downloads);
+        assert_eq!(reopened.storage.active_cache_root(&base), selected);
+        assert!(selected.join("app/images").is_dir());
+        assert!(selected.join("plugins/streams").is_dir());
+        assert_eq!(fs::read(old_marker).unwrap(), b"old cache");
+        let offline = root.join("disconnected drive").join(MANAGED_CACHE_NAME);
+        let mut storage = reopened.storage;
+        storage.set_directory(StorageDirectory::Cache, offline, &old_cache);
+        assert_eq!(storage.active_cache_root(&base), old_cache);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_selection_never_adopts_an_unrelated_nonempty_folder() {
+        let root = temp_path("storage-conflict").with_extension("");
+        let occupied = root.join(MANAGED_CACHE_NAME);
+        fs::create_dir_all(&occupied).unwrap();
+        let file = occupied.join("unrelated");
+        fs::write(&file, b"keep me").unwrap();
+        assert!(StorageSettings::resolve_selection(StorageDirectory::Cache, root.clone(),
+            &root.join("default-cache")).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"keep me");
+        assert!(!occupied.join(MANAGED_CACHE_MARKER).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_autosave_cannot_revert_directory_change() {
+        let path = temp_path("storage-save-order");
+        let store = ConfigStore::from_path(path.clone());
+        let previous = AppConfig::default();
+        let stale = store.reserve_write();
+        let mut current = previous.clone();
+        current.storage.downloads = Some(env::temp_dir().join("exports"));
+        store.save(&previous).unwrap();
+        store.save(&current).unwrap();
+        store.save_reserved(&previous, stale).unwrap();
+        assert_eq!(store.load().unwrap().storage.downloads, current.storage.downloads);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

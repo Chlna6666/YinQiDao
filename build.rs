@@ -8,7 +8,7 @@ use std::{
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(nova_liquid_backdrop)");
     println!("cargo:rerun-if-env-changed=YINQIDAO_GPUI_LIQUID_BACKDROP");
-    if env::var("YINQIDAO_GPUI_LIQUID_BACKDROP").as_deref() == Ok("1") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") && env::var("YINQIDAO_GPUI_LIQUID_BACKDROP").as_deref() != Ok("0") {
         println!("cargo:rustc-cfg=nova_liquid_backdrop");
     }
     // Nova's native shader compiler runs once at build time. DX12 ships DXBC,
@@ -16,6 +16,7 @@ fn main() {
     use gfx_shader_build::{BackendSelection, Dx12ArtifactPolicy, Shader, ShaderSet, ShaderStage};
     ShaderSet::new("yinqidao_effects")
         .backend_selection(BackendSelection::Platform)
+        .android_gles_artifacts()
         .dx12_artifact_policy(Dx12ArtifactPolicy::RequireBytecode)
         .shader(
             Shader::new("apple_fluid")

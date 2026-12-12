@@ -131,7 +131,7 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
                 .bg(dialog.surface)
                 .border_1()
                 .border_color(dialog.border)
-                .shadow_lg()
+                .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_lg())
                 .p_5()
                 .flex()
                 .flex_col()
@@ -192,16 +192,13 @@ pub(crate) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> AnyElement {
                                 .max_h(px(360.0))
                                 .min_h(px(0.0))
                                 .overflow_y_scroll()
-                                .scrollbar_width(px(9.0))
+                                .when(!cfg!(target_os = "android"), |scroll| scroll.scrollbar_width(px(9.0)))
                                 .track_scroll(&app.track_info_scroll)
                                 .child(info_rows(rows, dialog)),
                         )
-                        .child(track_info_scrollbar(
-                            app,
-                            estimated_content_height,
-                            dialog,
-                            cx,
-                        )),
+                        .children((!cfg!(target_os = "android")).then(|| {
+                            track_info_scrollbar(app, estimated_content_height, dialog, cx)
+                        })),
                 )
                 .child(
                     div()

@@ -21,7 +21,10 @@ pub enum ContextMenuAction {
 
 #[derive(Clone, Debug)]
 pub enum ContextMenuTarget {
-    DailyRecommendations,
+    DailyRecommendations {
+        route: crate::plugin::abi::PluginRoute,
+        tracks: std::sync::Arc<[crate::plugin::abi::RemoteTrack]>,
+    },
     OnlinePlaylist {
         route: crate::plugin::abi::PluginRoute,
         collection: crate::plugin::abi::MediaCollectionRef,
@@ -171,10 +174,17 @@ pub fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> Option<AnyElement> 
 }
 
 fn render_service_auth_modal(cx: &mut Context<MusicApp>) -> AnyElement {
+    #[cfg(target_os = "android")]
+    let scroll = cx.global::<crate::android::AuthImeScroll>().handle.clone();
+    let card = div().id("service-auth-modal-card");
+    #[cfg(target_os = "android")]
+    let card = card.track_scroll(&scroll);
+
     div()
         .id("global-modal-backdrop")
         .absolute()
         .inset_0()
+        .when(cfg!(target_os = "android"), |backdrop| backdrop.p(px(12.0)))
         .bg(dark::scrim(0.50))
         .flex()
         .items_center()
@@ -187,18 +197,17 @@ fn render_service_auth_modal(cx: &mut Context<MusicApp>) -> AnyElement {
             }),
         )
         .child(
-            div()
-                .id("service-auth-modal-card")
-                .occlude()
+            card.occlude()
                 .w(px(540.0))
                 .max_w_full()
                 .max_h(px(720.0))
+                .when(cfg!(target_os = "android"), |card| card.max_h_full())
                 .overflow_y_scroll()
                 .bg(theme::bg_card())
                 .border_1()
                 .border_color(theme::border_card())
                 .rounded_2xl()
-                .shadow_lg()
+                .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |card| card.shadow_lg())
                 .p_6()
                 .flex()
                 .flex_col()
@@ -267,7 +276,7 @@ impl Render for SidebarModuleDragPreview {
             .bg(theme::bg_card())
             .border_1()
             .border_color(theme::border_card())
-            .shadow_md()
+            .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_md())
             .text_sm()
             .text_color(theme::text_primary())
             .child(self.label)
@@ -329,7 +338,7 @@ fn render_sidebar_modules_modal(app: &MusicApp, cx: &mut Context<MusicApp>) -> A
                 .border_1()
                 .border_color(theme::border_card())
                 .rounded_2xl()
-                .shadow_lg()
+                .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_lg())
                 .p_5()
                 .flex()
                 .flex_col()
@@ -657,7 +666,8 @@ fn render_plugin_import_modal(
         .flex()
         .items_center()
         .justify_center()
-        .p_6()
+        .when(cfg!(target_os = "android"), |el| el.p_3())
+        .when(!cfg!(target_os = "android"), |el| el.p_6())
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(|app, _, _, cx| {
@@ -671,14 +681,15 @@ fn render_plugin_import_modal(
                 .occlude()
                 .w(px(580.0))
                 .max_w_full()
-                .max_h(px(660.0))
-                .overflow_y_scroll()
+                .when(!cfg!(target_os = "android"), |el| el.max_h(px(660.0)).overflow_y_scroll())
+                .when(cfg!(target_os = "android"), |el| el.h_full().max_h(px(680.0)).overflow_hidden())
                 .bg(theme::bg_card())
                 .border_1()
                 .border_color(theme::border_card())
                 .rounded_2xl()
-                .shadow_lg()
-                .p_6()
+                .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_lg())
+                .when(cfg!(target_os = "android"), |el| el.p_3())
+                .when(!cfg!(target_os = "android"), |el| el.p_6())
                 .flex()
                 .flex_col()
                 .gap_4()
@@ -735,6 +746,11 @@ fn render_plugin_import_modal(
                         ),
                 )
                 .child(
+                    div().id("plugin-import-body")
+                        .min_h(px(0.0))
+                        .flex().flex_col().gap_4()
+                        .when(cfg!(target_os = "android"), |el| el.flex_1().overflow_y_scroll())
+                        .child(
                     div()
                         .p_3()
                         .rounded_xl()
@@ -805,10 +821,12 @@ fn render_plugin_import_modal(
                         ),
                 )
                 .children((!candidate.providers.is_empty()).then_some(providers_section))
-                .child(network_section)
+                .child(network_section),
+                )
                 .child(
                     div()
                         .pt_2()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_end()
@@ -934,7 +952,7 @@ fn render_context_menu_modal(data: &ContextMenuData, cx: &mut Context<MusicApp>)
                 .border_1()
                 .border_color(theme::border_card())
                 .rounded_xl()
-                .shadow_lg()
+                .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_lg())
                 .p_1p5()
                 .flex()
                 .flex_col()

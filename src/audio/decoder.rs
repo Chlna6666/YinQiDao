@@ -583,6 +583,17 @@ impl DecoderStream {
     }
 
     pub fn seek(&mut self, position: Duration) -> Result<(), DecodeError> {
+        self.seek_inner(position)?;
+        // Only a successful playback seek resets the shared DSP timeline.
+        request_transport_reset();
+        Ok(())
+    }
+
+    pub(crate) fn seek_for_visualizer(&mut self, position: Duration) -> Result<(), DecodeError> {
+        self.seek_inner(position)
+    }
+
+    fn seek_inner(&mut self, position: Duration) -> Result<(), DecodeError> {
         let resolved_position = match &mut self.backend {
             DecoderBackend::Symphonia(backend) => {
                 let time = symphonia::core::units::Time::try_from_secs_f64(position.as_secs_f64())
@@ -620,9 +631,6 @@ impl DecoderStream {
 
         self.decoded_frames =
             (resolved_position.as_secs_f64() * self.info.sample_rate.max(1) as f64) as u64;
-        // Only a successful decoder seek advances the generation. A failed seek must leave the
-        // current DSP timeline untouched because playback may continue from the old decoder state.
-        request_transport_reset();
         Ok(())
     }
 

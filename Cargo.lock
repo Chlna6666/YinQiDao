@@ -140,9 +140,9 @@ checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
 name = "arc-swap"
-version = "1.9.5"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+checksum = "c049c0be4daef0b145cb3555416b3b8ef5b7888a38aea1a3a155801fe7b0810b"
 dependencies = [
  "rustversion",
 ]
@@ -1067,6 +1067,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "cookie"
+version = "0.18.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
+dependencies = [
+ "percent-encoding",
+ "time",
+ "version_check",
+]
+
+[[package]]
+name = "cookie_store"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b2c103cf610ec6cae3da84a766285b42fd16aad564758459e6ecf128c75206"
+dependencies = [
+ "cookie",
+ "document-features",
+ "idna",
+ "log",
+ "publicsuffix",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "time",
+ "url",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1803,6 +1832,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "document-features"
+version = "0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4b8a88685455ed29a21542a33abd9cb6510b6b129abadabdcef0f4c55bc8f61"
+dependencies = [
+ "litrs",
+]
+
+[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1859,7 +1897,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 [[package]]
 name = "egpui"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=63a5ae799f6e8b2b29fa62f75eae5e3b30b87fdf#63a5ae799f6e8b2b29fa62f75eae5e3b30b87fdf"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "anyhow",
  "egpui-manifest",
@@ -1884,7 +1922,7 @@ dependencies = [
 [[package]]
 name = "egpui-manifest"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=63a5ae799f6e8b2b29fa62f75eae5e3b30b87fdf#63a5ae799f6e8b2b29fa62f75eae5e3b30b87fdf"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "schemars",
  "semver",
@@ -1985,7 +2023,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2517,7 +2555,7 @@ dependencies = [
 [[package]]
 name = "gfx-core"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "bitflags 2.13.2",
  "smallvec",
@@ -2527,7 +2565,7 @@ dependencies = [
 [[package]]
 name = "gfx-dx11"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "gfx-core",
  "log",
@@ -2539,7 +2577,7 @@ dependencies = [
 [[package]]
 name = "gfx-dx12"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "gfx-core",
  "gfx-memory",
@@ -2554,7 +2592,7 @@ dependencies = [
 [[package]]
 name = "gfx-memory"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "ash",
  "gfx-core",
@@ -2568,7 +2606,7 @@ dependencies = [
 [[package]]
 name = "gfx-metal"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "block2 0.6.2",
  "dispatch2",
@@ -2586,9 +2624,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gfx-opengl"
+version = "0.1.0"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
+dependencies = [
+ "gfx-core",
+ "glow",
+ "glutin",
+ "log",
+ "raw-window-handle",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "gfx-shader"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "gfx-core",
  "naga 29.0.4",
@@ -2598,7 +2649,7 @@ dependencies = [
 [[package]]
 name = "gfx-shader-build"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "gfx-core",
  "gfx-shader",
@@ -2609,7 +2660,7 @@ dependencies = [
 [[package]]
 name = "gfx-vulkan"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "ash",
  "ash-window",
@@ -2640,6 +2691,17 @@ dependencies = [
  "hashbrown 0.16.1",
  "indexmap",
  "stable_deref_trait",
+]
+
+[[package]]
+name = "gl_generator"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a95dfc23a2b4a9a2f5ab41d194f8bfda3cabec42af4e39f08c339eb2a0c124d"
+dependencies = [
+ "khronos_api",
+ "log",
+ "xml-rs",
 ]
 
 [[package]]
@@ -2680,6 +2742,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "glow"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c5e5ea60d70410161c8bf5da3fdfeaa1c72ed2c15f8bbb9d19fe3a4fad085f08"
+dependencies = [
+ "js-sys",
+ "slotmap",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "gltf"
 version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2716,9 +2790,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "glutin"
+version = "0.32.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12124de845cacfebedff80e877bb37b5b75c34c5a4c89e47e1cdd67fb6041325"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg_aliases",
+ "cgl",
+ "dispatch2",
+ "glutin_egl_sys",
+ "glutin_wgl_sys",
+ "libloading",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "once_cell",
+ "raw-window-handle",
+ "wayland-sys",
+ "windows-sys 0.52.0",
+ "x11-dl",
+]
+
+[[package]]
+name = "glutin_egl_sys"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c4680ba6195f424febdc3ba46e7a42a0e58743f2edb115297b86d7f8ecc02d2"
+dependencies = [
+ "gl_generator",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "glutin_wgl_sys"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c4ee00b289aba7a9e5306d57c2d05499b2e5dc427f84ac708bd2c090212cf3e"
+dependencies = [
+ "gl_generator",
+]
+
+[[package]]
 name = "gpu-allocator"
 version = "0.28.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "ash",
  "log",
@@ -2733,7 +2850,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.2.2"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -2763,6 +2880,7 @@ dependencies = [
  "gfx-dx11",
  "gfx-dx12",
  "gfx-metal",
+ "gfx-opengl",
  "gfx-shader-build",
  "gfx-vulkan",
  "gpui_collections",
@@ -2849,7 +2967,7 @@ dependencies = [
 [[package]]
 name = "gpui_3d"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2863,6 +2981,20 @@ dependencies = [
  "rayon",
  "serde_json",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "gpui_android"
+version = "0.1.0"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
+dependencies = [
+ "anyhow",
+ "async-task",
+ "futures",
+ "gpui",
+ "raw-window-handle",
+ "smol",
+ "uuid",
 ]
 
 [[package]]
@@ -2915,7 +3047,7 @@ dependencies = [
 [[package]]
 name = "gpui_linux"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "anyhow",
  "as-raw-xcb-connection",
@@ -2961,7 +3093,7 @@ dependencies = [
 [[package]]
 name = "gpui_macos"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "anyhow",
  "async-task",
@@ -2997,7 +3129,7 @@ dependencies = [
 [[package]]
 name = "gpui_macros"
 version = "0.2.3"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -3035,9 +3167,10 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "gpui",
+ "gpui_android",
  "gpui_linux",
  "gpui_macos",
  "gpui_windows",
@@ -3076,7 +3209,7 @@ dependencies = [
 [[package]]
 name = "gpui_tokio"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "anyhow",
  "gpui",
@@ -3134,7 +3267,7 @@ dependencies = [
 [[package]]
 name = "gpui_windows"
 version = "0.1.0"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "anyhow",
  "async-task",
@@ -3884,6 +4017,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "khronos_api"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4096,6 +4235,12 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
+
+[[package]]
+name = "litrs"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "lock_api"
@@ -5585,6 +5730,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "psl-types"
+version = "2.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
+
+[[package]]
+name = "publicsuffix"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f42ea446cab60335f76979ec15e12619a2165b5ae2c12166bef27d283a9fadf"
+dependencies = [
+ "idna",
+ "psl-types",
+]
+
+[[package]]
 name = "pulley-interpreter"
 version = "48.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5687,7 +5848,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5977,6 +6138,8 @@ checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "cookie",
+ "cookie_store",
  "futures-core",
  "http",
  "http-body",
@@ -6224,7 +6387,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6375,7 +6538,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "sctk-adwaita"
 version = "0.10.1"
-source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=565afb556b1ba42f6753c460ad67dca84895c117#565afb556b1ba42f6753c460ad67dca84895c117"
+source = "git+https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git?rev=f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1#f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1"
 dependencies = [
  "ab_glyph",
  "log",
@@ -7250,10 +7413,11 @@ dependencies = [
 
 [[package]]
 name = "taffy"
-version = "0.15.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c8480887e8803986d96a7173729565520d4bbb721ad6b7ad6941a22897207aa"
+checksum = "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b"
 dependencies = [
+ "rustc-hash 2.1.3",
  "serde",
  "slotmap",
  "smallvec",
@@ -7298,10 +7462,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.5.0",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8645,7 +8809,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9230,6 +9394,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "x11-dl"
+version = "2.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38735924fedd5314a6e548792904ed8c6de6636285cb9fec04d5b1db85c1516f"
+dependencies = [
+ "libc",
+ "once_cell",
+ "pkg-config",
+]
+
+[[package]]
 name = "x11rb"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9328,6 +9503,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "xml-rs"
+version = "0.8.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
 name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9383,12 +9564,25 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "unicode-segmentation",
  "wasmtime",
  "wasmtime-wasi",
  "yinqidao-audio-simd",
  "yinqidao-audio-spatial",
  "yinqidao-codec-avs3",
  "yinqidao-codec-core",
+]
+
+[[package]]
+name = "yinqidao-android-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "gpui_android",
+ "jni 0.21.1",
+ "ndk-context",
+ "yin_qi_dao",
 ]
 
 [[package]]

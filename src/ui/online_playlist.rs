@@ -52,11 +52,18 @@ impl OnlinePlaylistSortKey {
     }
 }
 
+fn compact_online_playlist(android: bool, width: f32) -> bool {
+    android && width < 620.0
+}
+
 pub(super) fn render<V: 'static>(
     app: &MusicApp,
     view: &WeakEntity<MusicApp>,
+    viewport_width: f32,
     cx: &gpui::Context<V>,
 ) -> gpui::AnyElement {
+    let mobile = cfg!(target_os = "android");
+    let compact = compact_online_playlist(mobile, viewport_width);
     let Some(data) = &app.active_online_playlist else {
         return div()
             .size_full()
@@ -83,7 +90,10 @@ pub(super) fn render<V: 'static>(
             subtitle
         };
 
-    let item_count = ONLINE_PLAYLIST_FIRST_TRACK_ITEM + tracks.len();
+    let content_items = ONLINE_PLAYLIST_FIRST_TRACK_ITEM + tracks.len();
+    // Keep the full viewport under the floating capsule; only the final list
+    // item reserves enough clearance to reach the last track's controls.
+    let item_count = content_items + usize::from(mobile);
     if app.online_playlist_list.item_count() != item_count {
         app.online_playlist_list.reset(item_count);
     }
@@ -113,6 +123,10 @@ pub(super) fn render<V: 'static>(
     let list = list(
         app.online_playlist_list.clone(),
         move |item, _window, cx| {
+            if mobile && item == content_items {
+                return div().w_full().h(px(super::control_glass::MOBILE_CAPSULE_RESERVE))
+                    .into_any_element();
+            }
             if item == ONLINE_PLAYLIST_HEADER_ITEM {
                 return render_playlist_header(
                     &title_for_list,
@@ -122,6 +136,8 @@ pub(super) fn render<V: 'static>(
                     tracks_for_list.clone(),
                     loading,
                     track_count,
+                    mobile,
+                    compact,
                     &list_view,
                     &page_sink,
                     cx,
@@ -131,7 +147,7 @@ pub(super) fn render<V: 'static>(
                 return if tracks_for_list.is_empty() {
                     render_playlist_empty_state(loading)
                 } else {
-                    render_online_table_header(sort, &list_view)
+                    render_online_table_header(sort, compact, &list_view)
                 };
             }
             let index = item - ONLINE_PLAYLIST_FIRST_TRACK_ITEM;
@@ -147,7 +163,7 @@ pub(super) fn render<V: 'static>(
             };
             div()
                 .w_full()
-                .px_8()
+                .px(px(if compact { 14.0 } else { 32.0 }))
                 .child(render_online_song_row(
                     index + 1,
                     track,
@@ -160,6 +176,7 @@ pub(super) fn render<V: 'static>(
                     is_current,
                     is_liked,
                     can_like,
+                    compact,
                     cx,
                 ))
                 .into_any_element()
@@ -174,7 +191,7 @@ pub(super) fn render<V: 'static>(
         .bg(theme::bg_canvas())
         .flex()
         .flex_col()
-        .child(
+        .children((!mobile).then(|| {
             div().flex_none().px_8().pt_5().pb_2().child(
                 div().w_full().flex().items_center().child(
                     div()
@@ -198,16 +215,16 @@ pub(super) fn render<V: 'static>(
                             }),
                         ),
                 ),
-            ),
-        )
+            )
+        }))
         .child(
-            div().flex_1().min_h(px(0.0)).pb_6().child(
+            div().flex_1().min_h(px(0.0)).when(!mobile, |body| body.pb_6()).child(
                 div()
                     .relative()
                     .size_full()
                     .group("online-playlist-scroll")
                     .child(list)
-                    .child(online_playlist_scrollbar(app, view)),
+                    .children((!cfg!(target_os = "android")).then(|| online_playlist_scrollbar(app, view))),
             ),
         )
         .into_any_element()
@@ -221,6 +238,8 @@ fn render_playlist_header<V: 'static>(
     tracks: Arc<[RemoteTrack]>,
     loading: bool,
     track_count: usize,
+    mobile: bool,
+    compact: bool,
     view: &WeakEntity<MusicApp>,
     page_sink: &WeakEntity<V>,
     cx: &mut App,
@@ -229,27 +248,28 @@ fn render_playlist_header<V: 'static>(
     let all_route = route.clone();
     let all_title = title.to_string();
     let all_tracks = tracks.clone();
+    let cover_size = if compact { 58.0 } else { 88.0 };
 
     div()
         .w_full()
-        .px_8()
-        .pt_1()
+        .px(px(if compact { 16.0 } else { 32.0 }))
+        .pt(px(if mobile { 12.0 } else { 4.0 }))
         .pb_4()
         .child(
             div()
                 .w_full()
                 .flex()
                 .items_center()
-                .gap_5()
+                .gap(px(if compact { 12.0 } else { 20.0 }))
                 .py_1()
                 .child(
                     div()
-                        .size(px(88.0))
+                        .size(px(cover_size))
                         .flex_none()
                         .rounded_xl()
                         .overflow_hidden()
                         .child(image_cache::render_remote_cover_with_sink(
-                            cover_url, 88.0, 88.0, 12.0, page_sink, cx,
+                            cover_url, cover_size, cover_size, 12.0, page_sink, cx,
                         )),
                 )
                 .child(
@@ -264,8 +284,9 @@ fn render_playlist_header<V: 'static>(
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
+                                .children((!compact).then(|| {
                                     div()
+                                        .flex_none()
                                         .px_2()
                                         .py_0p5()
                                         .rounded_md()
@@ -273,10 +294,11 @@ fn render_playlist_header<V: 'static>(
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(ACCENT_RED)
-                                        .child("歌单"),
-                                )
+                                        .child("歌单")
+                                }))
                                 .child(
                                     div()
+                                        .min_w(px(0.0))
                                         .text_xl()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(text_primary())
@@ -295,11 +317,14 @@ fn render_playlist_header<V: 'static>(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_3()
+                                .gap_2()
+                                .when(mobile, |row| row.flex_wrap())
                                 .pt_1()
                                 .child(
                                     div()
                                         .id("playlist-play-all-btn")
+                                        .flex_none()
+                                        .when(mobile, |button| button.min_h(px(44.0)))
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
@@ -334,7 +359,7 @@ fn render_playlist_header<V: 'static>(
                                             }),
                                         ),
                                 )
-                                .child(
+                                .children((!mobile).then(|| {
                                     div()
                                         .id("playlist-download-all-btn")
                                         .flex()
@@ -361,11 +386,10 @@ fn render_playlist_header<V: 'static>(
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
                                             app_listener(view, |this, _, _, cx| {
-                                                this.status = "已加入离线下载队列".into();
-                                                cx.notify();
+                                                this.report_download_unavailable(cx);
                                             }),
-                                        ),
-                                )
+                                        )
+                                }))
                                 .child(
                                     div()
                                         .text_xs()
@@ -385,8 +409,13 @@ fn render_playlist_header<V: 'static>(
 
 fn render_online_table_header(
     sort: Option<SortState<OnlinePlaylistSortKey>>,
+    compact: bool,
     view: &WeakEntity<MusicApp>,
 ) -> AnyElement {
+    if compact {
+        // The compact rows carry artist and duration; no desktop table labels.
+        return div().h(px(4.0)).into_any_element();
+    }
     div()
         .w_full()
         .px_8()
@@ -680,6 +709,7 @@ fn render_online_song_row(
     is_current: bool,
     is_liked: bool,
     can_like: bool,
+    compact: bool,
     cx: &mut App,
 ) -> gpui::AnyElement {
     let track_route = route.clone();
@@ -714,20 +744,24 @@ fn render_online_song_row(
     };
 
     div()
+        .id(("online-track-row", index))
+        .relative()
         .w_full()
-        .h(px(56.0))
+        .h(px(if compact { 60.0 } else { 56.0 }))
         .flex()
         .items_center()
-        .px_4()
+        .px(px(if compact { 5.0 } else { 16.0 }))
         .rounded_lg()
         .bg(row_bg)
-        .hover(|s| s.bg(theme::bg_hover()))
+        .children(super::touch_feedback::layer(("online-playlist", index), 8.0, theme::bg_hover()))
+        .when(!cfg!(target_os = "android"), |row| row.hover(|style| style.bg(theme::bg_hover())))
         .transition(press_transition())
         .cursor_pointer()
         // Number / Playing Indicator / Buffering Spinner
         .child(
             div()
-                .w(px(48.0))
+                .w(px(if compact { 24.0 } else { 48.0 }))
+                .flex_none()
                 .flex()
                 .items_center()
                 .child(if is_buffering {
@@ -751,10 +785,10 @@ fn render_online_song_row(
         .child(
             div()
                 .flex_1()
-                .min_w(px(200.0))
+                .min_w(px(if compact { 0.0 } else { 200.0 }))
                 .flex()
                 .items_center()
-                .gap_3()
+                .gap(px(if compact { 8.0 } else { 12.0 }))
                 .child(image_cache::render_remote_cover_with_sink(
                     cover_url, 40.0, 40.0, 6.0, view, cx,
                 ))
@@ -763,6 +797,7 @@ fn render_online_song_row(
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
+                        .flex_1()
                         .min_w(px(0.0))
                         .child(
                             div()
@@ -781,8 +816,9 @@ fn render_online_song_row(
                                         .truncate()
                                         .child(title),
                                 )
-                                .child(
+                                .children((!compact).then(|| {
                                     div()
+                                        .flex_none()
                                         .px(px(3.5))
                                         .py(px(0.5))
                                         .rounded(px(theme::RADIUS_SM))
@@ -791,8 +827,8 @@ fn render_online_song_row(
                                         .text_size(px(theme::FONT_CAPTION_MIN))
                                         .line_height(px(11.0))
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .child("SQ"),
-                                ),
+                                        .child("SQ")
+                                })),
                         )
                         .child(
                             div()
@@ -803,8 +839,8 @@ fn render_online_song_row(
                         ),
                 ),
         )
-        // Album
-        .child(
+        // Album stays a separate column on wide windows.
+        .children((!compact).then(|| {
             div()
                 .flex_1()
                 .min_w(px(110.0))
@@ -812,23 +848,26 @@ fn render_online_song_row(
                 .text_xs()
                 .text_color(text_secondary())
                 .truncate()
-                .child(album),
-        )
+                .child(album)
+        }))
         // Duration
         .child(
             div()
-                .w(px(60.0))
+                .w(px(if compact { 37.0 } else { 60.0 }))
+                .flex_none()
                 .text_right()
                 .text_xs()
                 .text_color(text_tertiary())
                 .child(duration),
         )
-        .child(
+        .children((!compact || can_like).then(|| {
             div()
                 .id(gpui::SharedString::from(format!(
                     "online-playlist-liked-{index}"
                 )))
-                .w(px(64.0))
+                .w(px(if compact { 44.0 } else { 64.0 }))
+                .h(px(44.0))
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -844,7 +883,7 @@ fn render_online_song_row(
                     element
                         .cursor_pointer()
                         .hover(|style| style.bg(theme::bg_hover()))
-                        .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                        .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             let _ = heart_view.update(cx, |app, cx| {
                                 app.toggle_online_track_liked(
@@ -854,10 +893,9 @@ fn render_online_song_row(
                                 );
                             });
                         })
-                }),
-        )
-        .on_mouse_down(
-            gpui::MouseButton::Left,
+                })
+        }))
+        .on_click(
             app_listener(view, move |this, _, _, cx| {
                 // A newer selection supersedes/cancels the previous online prepare task in
                 // MusicApp. Never turn buffering into a global input lock for the playlist.

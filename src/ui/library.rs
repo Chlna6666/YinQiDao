@@ -8,7 +8,7 @@ use lucide_gpui::icon;
 
 use crate::{
     library::LocalPlaylistSummary,
-    model::{LibraryTab, Track, TrackId},
+    model::{AppPage, LibraryTab, Track, TrackId},
     plugin::abi::PluginRoute,
     ui::image_cache,
 };
@@ -18,7 +18,7 @@ mod provider_playlists;
 
 use super::{
     queue_cover,
-    shell::{MusicApp, app_listener},
+    shell::{MusicApp, SearchScope, app_listener},
     theme::{
         self, ACCENT_RED, border_card, text_primary, text_secondary, text_tertiary, dark,
         elegant_gradient_for, format_time, press_transition, themed_icon,
@@ -28,21 +28,32 @@ use super::{
 pub(super) fn render<V: 'static>(
     app: &MusicApp,
     view: &WeakEntity<MusicApp>,
-    cx: &gpui::Context<V>,
+    renderer: WeakEntity<V>,
     viewport_width: f32,
 ) -> gpui::AnyElement {
-    let query = normalized_query(&app.search);
+    if app.page == AppPage::Search {
+        return search_page(app, view, renderer, viewport_width);
+    }
+    let query = "";
+    let compact = cfg!(target_os = "android") && viewport_width < 640.0;
+    let recent_tracks = if app.library_tab == LibraryTab::Recent {
+        collect_recent_tracks(app)
+    } else {
+        Vec::new()
+    };
+    let recent_total = recent_tracks.len();
 
     let content = match app.library_tab {
-        LibraryTab::Songs => songs_view(app, &query, view, cx).into_any_element(),
+        LibraryTab::Songs => songs_view(app, query, view, compact).into_any_element(),
         LibraryTab::Favorites => liked_view(app, &query, view).into_any_element(),
-        LibraryTab::Recent => recent_view(app, &query, view).into_any_element(),
+        LibraryTab::Recent => recent_view(&query, view, viewport_width, recent_tracks).into_any_element(),
         LibraryTab::Albums => {
             albums_view(&app.tracks, &query, app, view, viewport_width).into_any_element()
         }
         LibraryTab::Artists => {
             artists_view(&app.tracks, &query, app, view, viewport_width).into_any_element()
         }
+        LibraryTab::Playlists if cfg!(target_os = "android") => mobile_provider_library(app, view, &renderer),
         LibraryTab::Playlists => queue_view(app, view).into_any_element(),
     };
 
@@ -69,11 +80,17 @@ pub(super) fn render<V: 'static>(
             .relative()
             .flex()
             .flex_col()
-            .p_8()
-            .when(app.config.player_chrome.floating_transport, |view| view.pb_0())
+            .p(px(if compact { 16.0 } else { 32.0 }))
+            .when(app.config.player_chrome.floating_transport, |view| {
+                if app.library_tab == LibraryTab::Recent {
+                    view.pb(px(super::control_glass::FLOAT_RESERVE))
+                } else {
+                    view.pb_0()
+                }
+            })
             .gap_4()
             .overflow_hidden()
-            .child(header(app, view))
+            .child(header(app, view, recent_total))
             .child(
                 div()
                     .flex_1()
@@ -90,30 +107,40 @@ pub(super) fn render<V: 'static>(
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .p_8()
+            .p(px(if compact { 16.0 } else { 32.0 }))
             .gap_6()
-            .child(header(app, view))
+            .child(header(app, view, recent_total))
             .child(content)
             .into_any_element()
     }
 }
 
-fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
+fn header(app: &MusicApp, view: &WeakEntity<MusicApp>, recent_total: usize) -> impl IntoElement {
     let tab_title = match app.library_tab {
         LibraryTab::Songs => crate::i18n::text("ui-local-music-a9531e","本地音乐"),
         LibraryTab::Favorites => crate::i18n::text("ui-local-favorites-66e28b","本地收藏"),
         LibraryTab::Recent => crate::i18n::text("ui-recently-played-c35040","最近播放"),
         LibraryTab::Albums => crate::i18n::text("ui-albums-79eb22","专辑资料库"),
         LibraryTab::Artists => crate::i18n::text("ui-artist-810452","艺术家"),
+        LibraryTab::Playlists if cfg!(target_os = "android") =>
+            crate::i18n::text("mobile-online-library", "在线资料库"),
         LibraryTab::Playlists => crate::i18n::text("ui-playlists-2a0faa","播放列表"),
     };
 
     let subtitle = match app.library_tab {
-        LibraryTab::Recent => crate::i18n::count("recent-track-count", app.recent_plays.len(), || format!("收录最近播放的 {} 首曲目", app.recent_plays.len())),
+        LibraryTab::Recent => crate::i18n::count("recent-track-count", recent_total, || format!("收录最近播放的 {recent_total} 首曲目")),
         LibraryTab::Favorites => format!(
             "本地文件收藏 · 共 {} 首",
             app.tracks.iter().filter(|track| app.is_local_track_liked(track)).count(),
         ),
+        LibraryTab::Playlists if cfg!(target_os = "android") => String::new(),
+        _ if cfg!(target_os = "android") => {
+            if crate::i18n::locale_tag() == "en" {
+                format!("{} tracks", app.tracks.len())
+            } else {
+                format!("共收录 {} 首曲目", app.tracks.len())
+            }
+        }
         _ => format!("共收录 {} 首曲目 · 状态: {}", app.tracks.len(), app.status),
     };
 
@@ -138,14 +165,23 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                                 .text_color(text_primary())
                                 .child(tab_title),
                         )
-                        .child(div().text_sm().text_color(text_secondary()).child(subtitle)),
+                        .child(div().text_sm().text_color(text_secondary())
+                            .when(cfg!(target_os = "android"), |item| item.truncate()).child(subtitle)),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_3()
-                        .children(if app.library_tab == LibraryTab::Songs {
+                        .children(if cfg!(target_os = "android") && app.library_tab == LibraryTab::Songs {
+                            Some(div().id("library-import-audio").flex_none().h(px(44.0)).px_3()
+                                .flex().items_center().gap_2().rounded_lg().text_sm().text_color(ACCENT_RED)
+                                .active(|button| button.opacity(0.75))
+                                .child(themed_icon(icon!(plus), 16.0, ACCENT_RED.into()))
+                                .child(crate::i18n::text("mobile-import-audio", "导入歌曲"))
+                                .on_click(app_listener(view, |app, _, _, cx| app.choose_audio_files(cx)))
+                                .into_any_element())
+                        } else if app.library_tab == LibraryTab::Songs {
                             Some(
                                 div()
                                     .flex()
@@ -250,6 +286,7 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
             div()
                 .flex()
                 .items_center()
+                .when(cfg!(target_os = "android"), |tabs| tabs.flex_wrap())
                 .gap_1()
                 .p_1()
                 .rounded_full()
@@ -294,15 +331,142 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                         this.show_library_tab(LibraryTab::Artists, cx)
                     }),
                 ))
-                .child(segmented_tab_item(
-                    crate::i18n::text("ui-playlists-2a0faa","播放列表"),
-                    icon!(list_music),
-                    app.library_tab == LibraryTab::Playlists,
-                    app_listener(view, |this, _, _, cx| {
-                        this.show_library_tab(LibraryTab::Playlists, cx)
-                    }),
-                )),
+                .children((!cfg!(target_os = "android") || app.has_online_plugins).then(|| {
+                    segmented_tab_item(
+                        if cfg!(target_os = "android") {
+                            crate::i18n::text("mobile-online-library", "在线资料库")
+                        } else {
+                            crate::i18n::text("ui-playlists-2a0faa", "播放列表")
+                        },
+                        icon!(list_music),
+                        app.library_tab == LibraryTab::Playlists,
+                        app_listener(view, |this, _, _, cx| {
+                            this.show_library_tab(LibraryTab::Playlists, cx)
+                        }),
+                    )
+                })),
         )
+}
+
+fn mobile_provider_library<V: 'static>(
+    app: &MusicApp,
+    view: &WeakEntity<MusicApp>,
+    renderer: &WeakEntity<V>,
+) -> gpui::AnyElement {
+    use crate::plugin::{
+        abi::{MediaCollectionKind, MediaCollectionRef, PluginCapability},
+        accounts::PluginAccountSessionStatus,
+    };
+    use crate::i18n::{count, text};
+
+    let mut tools = div().flex().flex_none().flex_wrap().gap_2();
+    let tile = |id: &'static str, label: &'static str, glyph| {
+        div().id(id).h(px(44.0)).px_3().rounded_lg().flex().items_center().gap_2()
+            .bg(theme::bg_card()).text_sm().text_color(text_primary())
+            .active(|tile| tile.opacity(0.75))
+            .child(themed_icon(glyph, 16.0, text_secondary().into())).child(label)
+    };
+
+    if !app.online_authenticated {
+        return div().size_full().flex().flex_col().items_center().justify_center().gap_3()
+            .child(themed_icon(icon!(list_music), 32.0, text_tertiary().into()))
+            .child(div().text_sm().text_color(text_secondary())
+                .child(text("mobile-online-library-sign-in", "登录音乐平台后查看你的在线资料库。")))
+            .child(tile("mobile-online-library-sign-in", text("mobile-online-library-login", "登录平台"), icon!(user))
+                .on_click(app_listener(view, |app, _, _, cx| {
+                    app.open_modal(super::components::modal::GlobalModal::ServiceAuth, cx);
+                })))
+            .into_any_element();
+    }
+
+    let summaries = crate::plugin::accounts::service_summaries().unwrap_or_default();
+    let has_cloud = summaries.iter().filter(|service| service.enabled).any(|service| {
+        service.providers.iter().any(|provider| provider.accounts.iter().any(|account| {
+            account.state == PluginAccountSessionStatus::Authenticated
+                && account.capabilities.contains(&PluginCapability::CloudLibrary)
+        }))
+    });
+    let labels: HashMap<_, _> = summaries.into_iter().flat_map(|service| {
+        service.providers.into_iter().map(|provider| (provider.provider_id, provider.display_name))
+    }).collect();
+    tools = tools.child(tile("mobile-online-liked", text("ui-liked-songs-ce676b", "我喜欢的音乐"), icon!(heart))
+        .on_click(app_listener(view, |app, _, _, cx| app.load_and_show_user_favorite_playlist(cx))));
+    if has_cloud {
+        tools = tools.child(tile("mobile-online-cloud", text("ui-my-music-cloud-6abf4a", "我的音乐网盘"), icon!(cloud))
+            .on_click(app_listener(view, |app, _, _, cx| app.load_and_show_cloud_library(cx))));
+    }
+    tools = tools.child(tile("mobile-online-refresh", text("ui-sync-dcfe51", "同步"), icon!(refresh_cw))
+        .on_click(app_listener(view, |app, _, _, cx| app.refresh_saved_online_playlists(false, cx))));
+
+    #[derive(Clone, Copy)]
+    enum Row { Heading(&'static str), Playlist(usize) }
+    let mut rows = Vec::with_capacity(app.online_user_playlists.len() + 2);
+    for (editable, heading) in [
+        (true, text("ui-created-playlists-082691", "创建的歌单")),
+        (false, text("ui-saved-playlists-006d22", "收藏的歌单")),
+    ] {
+        let first = rows.len();
+        rows.push(Row::Heading(heading));
+        rows.extend(app.online_user_playlists.iter().enumerate().filter_map(|(index, (_, playlist))| {
+            (playlist.editable == editable).then_some(Row::Playlist(index))
+        }));
+        if rows.len() == first + 1 {
+            rows.pop();
+        }
+    }
+    let view = view.clone();
+    let renderer = renderer.clone();
+    let mut page = div().size_full().flex().flex_col().gap_2().child(tools);
+    if rows.is_empty() {
+        return page.child(div().flex_1().flex().flex_col().items_center().justify_center().gap_3()
+            .child(themed_icon(icon!(list_music), 32.0, text_tertiary().into()))
+            .child(div().text_sm().text_color(text_secondary())
+                .child(text("mobile-online-library-empty", "暂无已同步的在线歌单。"))))
+            .into_any_element();
+    }
+    page = page.child(uniform_list("mobile-online-playlists", rows.len(), move |range, _, cx| {
+        range.map(|index| {
+            let row = div().id(("mobile-online-playlist-row", index)).w_full().h(px(60.0))
+                .flex().items_center().gap_3().px_2();
+            let Row::Playlist(playlist_index) = rows[index] else {
+                let Row::Heading(label) = rows[index] else { unreachable!() };
+                return row.text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(text_secondary()).child(label).into_any_element();
+            };
+            let Some((route, playlist)) = view.upgrade().and_then(|app| {
+                app.read(cx).online_user_playlists.get(playlist_index).cloned()
+            }) else { return row.into_any_element() };
+            let label = labels.get(&route.provider_id).cloned().unwrap_or_else(|| route.provider_id.clone());
+            let tracks = playlist.track_count.unwrap_or(0) as usize;
+            let subtitle = count("tracks-count", tracks, || format!("共 {tracks} 首歌曲"));
+            let cover = image_cache::render_remote_cover_with_sink(
+                playlist.cover_url.as_deref(), 42.0, 42.0, 7.0, &renderer, cx,
+            );
+            row.rounded_lg().active(|row| row.bg(theme::bg_hover()))
+                .child(cover)
+                .child(div().flex_1().min_w(px(0.0)).flex().flex_col().gap_1()
+                    .child(div().text_sm().truncate().child(playlist.name.clone()))
+                    .child(div().text_xs().text_color(text_secondary()).truncate()
+                        .child(format!("{label} · {subtitle}"))))
+                .child(themed_icon(icon!(chevron_right), 16.0, text_tertiary().into()))
+                .on_click(app_listener(&view, move |app, _, _, cx| {
+                    app.load_and_show_online_playlist(
+                        route.clone(),
+                        MediaCollectionRef {
+                            provider_id: route.provider_id.clone(),
+                            kind: MediaCollectionKind::Playlist,
+                            source_id: playlist.source_id.clone(),
+                        },
+                        playlist.name.clone(),
+                        subtitle.to_string(),
+                        playlist.cover_url.clone(),
+                        cx,
+                    );
+                }))
+                .into_any_element()
+        }).collect::<Vec<_>>()
+    }).with_item_height(px(60.0)).flex_1().min_h(px(0.0)).w_full());
+    page.into_any_element()
 }
 
 fn segmented_tab_item<F>(
@@ -376,402 +540,209 @@ fn song_table_header() -> impl IntoElement {
     track_table_header(crate::i18n::text("ui-title-c3405f","标题"), crate::i18n::text("ui-artist-f9b6bb","艺人"))
 }
 
-fn online_table_header() -> impl IntoElement {
-    track_table_header(crate::i18n::text("ui-track-title-532e47","单曲标题"), crate::i18n::text("ui-artist-cfb624","歌手"))
+fn search_scope_label(scope: &SearchScope, labels: &std::collections::BTreeMap<String, String>) -> String {
+    match scope {
+        SearchScope::Online => crate::i18n::text("search-scope-online", "全部在线平台").into(),
+        SearchScope::Local => crate::i18n::text("search-scope-local", "本地曲库").into(),
+        SearchScope::Platform(provider) => labels.get(provider).cloned().unwrap_or_else(|| provider.clone()),
+    }
 }
 
-fn online_search_row<V: 'static>(
+fn search_page<V: 'static>(
+    app: &MusicApp,
+    view: &WeakEntity<MusicApp>,
+    renderer: WeakEntity<V>,
+    width: f32,
+) -> gpui::AnyElement {
+    let labels = crate::plugin::management::provider_display_labels();
+    let query = normalized_query(&app.search);
+    let is_local = app.search_scope == SearchScope::Local;
+    let local = if is_local && !query.is_empty() {
+        matching_track_indices(&app.tracks, &query).unwrap_or_default()
+    } else {
+        Arc::<[usize]>::default()
+    };
+    let count = if is_local { local.len() } else { app.online_search_results.len() };
+    let failed = app.online_search_failed || !app.online_search_failed_providers.is_empty();
+    let status = if query.is_empty() {
+        crate::i18n::text("search-page-empty-query", "输入歌名、艺人或专辑").into()
+    } else if app.online_search_loading {
+        crate::i18n::text("search-page-loading", "正在搜索…").into()
+    } else if failed && !is_local && count == 0 {
+        crate::i18n::text("search-page-unavailable", "当前平台暂不可用，请重试或切换搜索范围").into()
+    } else if count == 0 {
+        crate::i18n::text("search-page-no-results", "没有找到匹配的歌曲").into()
+    } else {
+        crate::i18n::count("tracks-count", count, || format!("{count} 首"))
+    };
+    let layout = RecentTableLayout::for_viewport(width);
+    let mut page = div().id("platform-search-page").relative().size_full()
+        .flex().flex_col().p(px(if cfg!(target_os = "android") { 16.0 } else { 32.0 }))
+        .when(!cfg!(target_os = "android") && app.config.player_chrome.floating_transport, |page| page.pb(px(super::control_glass::FLOAT_RESERVE)))
+        .gap_4().overflow_hidden()
+        .child(div().flex().flex_none().items_center().justify_between().gap_3()
+            .child(div().min_w(px(0.0)).flex().flex_col().gap_1()
+                .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD)
+                    .text_color(text_primary()).child(crate::i18n::text("search-page-title", "搜索")))
+                .child(div().text_sm().text_color(text_secondary()).child(status.clone())))
+            .child(div().id("search-scope-select").flex().flex_none().items_center().gap_2()
+                .px_3().py_2().rounded_lg().bg(theme::bg_card()).border_1().border_color(border_card())
+                .cursor_pointer().hover(|style| style.bg(theme::bg_hover()))
+                .child(div().text_xs().text_color(text_tertiary()).child(crate::i18n::text("search-scope-label", "搜索范围")))
+                .child(div().text_sm().text_color(text_primary()).child(search_scope_label(&app.search_scope, &labels)))
+                .child(themed_icon(icon!(chevron_down),14.0,text_secondary().into()))
+                .on_mouse_down(gpui::MouseButton::Left, app_listener(view, |app, _, _, cx| app.toggle_search_scope_menu(cx)))));
+    if count == 0 {
+        page = page.child(div().flex_1().min_h(px(0.0)).flex().flex_col()
+            .items_center().justify_center().gap_3().text_sm().text_color(text_tertiary())
+            .child(themed_icon(icon!(search), 25.0, text_tertiary().into()))
+            .child(status));
+    } else {
+        let owner = view.clone();
+        let labels = std::sync::Arc::new(labels.clone());
+        let generation = app.online_search_generation;
+        page = page.child(layout.header()).child(
+            div().flex_1().min_h(px(0.0)).overflow_hidden().child(
+                uniform_list(SharedString::from(format!("platform-search-rows-{generation}")), count,
+                    move |range: Range<usize>, _window, cx| {
+                        owner.update(cx, |app, cx| {
+                            range.map(|index| {
+                                if app.online_search_generation != generation {
+                                    return div().h(px(52.0)).into_any_element();
+                                }
+                                if is_local {
+                                    if let Some(track) = local.get(index).and_then(|index| app.tracks.get(*index)) {
+                                        let current = app.snapshot.current_track.as_ref().is_some_and(|t| t.id == track.id);
+                                        return song_table_row_with_layout(index+1, track, current,
+                                            app.artwork_display_bytes(track.id), app.track_liked_state(track), &owner, Some(layout));
+                                    }
+                                } else if let Some((route, track)) = app.online_search_results.get(index) {
+                                    return platform_search_row(index+1, track, route, layout,
+                                        labels.get(&route.provider_id).map(String::as_str).unwrap_or(&route.provider_id),
+                                        app.is_online_track_liked(route, &track.source), &owner, &renderer, cx).into_any_element();
+                                }
+                                div().h(px(52.0)).into_any_element()
+                            }).collect()
+                        }).unwrap_or_default()
+                    }
+                ).size_full(),
+            ),
+        );
+    }
+    if app.search_scope_dropdown_open {
+        let options = [SearchScope::Local, SearchScope::Online].into_iter()
+            .chain(labels.keys().cloned().map(SearchScope::Platform));
+        page = page.child(div().id("search-scope-dismiss").absolute().inset_0().occlude()
+                .on_mouse_down(gpui::MouseButton::Left, app_listener(view, |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.toggle_search_scope_menu(cx);
+                })))
+            .child(div().id("search-scope-dropdown").absolute().top(px(88.0)).right(px(32.0)).occlude()
+                .w(px(216.0)).max_h(px(224.0)).overflow_y_scroll()
+                .flex().flex_col().gap_1().p_1p5().rounded_xl()
+                .bg(theme::bg_card()).border_1().border_color(border_card())
+                .children(options.enumerate().map(|(index, scope)| {
+                    let selected = scope == app.search_scope;
+                    div().id(("search-scope-option", index)).flex().flex_none().items_center().justify_between()
+                        .px_3().py_2().rounded_md().cursor_pointer().text_sm()
+                        .text_color(if selected { ACCENT_RED } else { text_primary() })
+                        .bg(if selected { theme::accent_red_muted() } else { theme::transparent() })
+                        .hover(|style| style.bg(theme::bg_hover()))
+                        .child(search_scope_label(&scope, &labels))
+                        .children(selected.then(|| themed_icon(icon!(check), 14.0, ACCENT_RED.into())))
+                        .on_mouse_down(gpui::MouseButton::Left, app_listener(view, move |app, _, _, cx| {
+                            cx.stop_propagation();
+                            app.select_search_scope(scope.clone(), cx);
+                        }))
+                })));
+    }
+    page.into_any_element()
+}
+
+fn platform_search_row<V: 'static>(
     index: usize,
     track: &crate::plugin::abi::RemoteTrack,
-    route: PluginRoute,
-    source_label: Option<String>,
+    route: &PluginRoute,
+    layout: RecentTableLayout,
+    provider_name: &str,
     is_liked: bool,
     view: &WeakEntity<MusicApp>,
-    cx: &gpui::Context<V>,
+    renderer: &WeakEntity<V>,
+    cx: &mut gpui::App,
 ) -> impl IntoElement {
-    let remote_track = track.clone();
     let play_track = track.clone();
-    let route_clone = route.clone();
-    let route_like = route.clone();
-    let track_like = track.clone();
-    let view_like = view.clone();
+    let play_route = route.clone();
+    let like_track = track.clone();
+    let like_route = route.clone();
     let can_like = crate::plugin::management::supports_like_sync(&route.plugin_id, &route.provider_id);
-    let cover_url = track.cover_url.as_deref();
-    let title = track.title.clone();
-    let artists = track.artists.join("/");
-    let album = if track.album.is_empty() {
-        "—".to_string()
-    } else {
-        track.album.clone()
-    };
-    let duration = format_time(track.duration_ms.unwrap_or(0));
-
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .px_4()
-        .py_2()
-        .rounded_lg()
-        .hover(|s| s.bg(theme::bg_hover()))
-        .transition(press_transition())
-        .cursor_pointer()
-        .child(
-            div()
-                .w(px(36.0))
-                .text_xs()
-                .text_color(text_tertiary())
-                .child(format!("{index:02}")),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(image_cache::render_remote_cover(
-                    cover_url, 36.0, 36.0, 6.0, cx,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(text_primary())
-                                .truncate()
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .px_1()
-                                .py_0p5()
-                                .rounded(px(theme::RADIUS_SM))
-                                .bg(theme::accent_red_soft())
-                                .border_1()
-                                .border_color(theme::accent_red_soft_border())
-                                .text_color(ACCENT_RED)
-                                .text_xs()
-                                .child("SQ"),
-                        )
-                        .children(source_label.map(|label| {
-                            crate::ui::components::source_chip(&label)
-                        })),
-                ),
-        )
-        .child(
-            div()
-                .w(px(200.0))
-                .text_xs()
-                .text_color(text_secondary())
-                .truncate()
-                .child(artists),
-        )
-        .child(
-            div()
-                .w(px(220.0))
-                .text_xs()
-                .text_color(text_tertiary())
-                .truncate()
-                .child(album),
-        )
-        .child(
-            div()
-                .w(px(80.0))
-                .text_xs()
-                .text_color(text_tertiary())
-                .child(duration),
-        )
-        .child(
-            div()
-                .w(px(32.0))
-                .flex()
-                .items_center()
-                .justify_center()
+    div().flex().w_full().h(px(52.0)).items_center().px_4()
+        .gap(px(RecentTableLayout::GAP)).rounded_lg()
+        .hover(|style| style.bg(theme::bg_hover()))
+        .child(div().flex_none().w(px(RecentTableLayout::INDEX)).text_xs()
+            .text_color(text_tertiary()).child(format!("{index:02}")))
+        .child(div().flex_1().min_w(px(0.0)).flex().items_center().gap_3()
+            .child(div().flex_none().child(image_cache::render_remote_cover_with_sink(track.cover_url.as_deref(),36.0,36.0,6.0,renderer,cx)))
+            .child(div().min_w(px(0.0)).flex().flex_col()
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).truncate()
+                    .text_color(text_primary()).child(track.title.clone()))
+                .child(div().text_xs().text_color(text_tertiary()).truncate().child(provider_name.to_string()))))
+        .child(div().flex_none().w(px(layout.artist)).text_sm().truncate().text_color(text_secondary()).child(track.artists.join(" / ")))
+        .children(layout.album.map(|width| div().flex_none().w(px(width)).text_sm().truncate().text_color(text_secondary()).child(track.album.clone())))
+        .child(div().flex_none().w(px(RecentTableLayout::DURATION)).text_xs().text_right().text_color(text_tertiary())
+            .child(track.duration_ms.map(format_time).unwrap_or_else(|| "—".into())))
+        .child(div().flex_none().w(px(RecentTableLayout::ACTIONS)).flex().items_center().gap_1()
+            .children(can_like.then(|| div().flex_none().size(px(28.0)).flex().items_center().justify_center()
+                .rounded_full().cursor_pointer().hover(|style| style.bg(theme::bg_active()))
                 .child(if is_liked {
-                    lucide_gpui::filled_icon(icon!(heart), 14.0, ACCENT_RED.into())
-                        .into_any_element()
+                    lucide_gpui::filled_icon(icon!(heart), 14.0, ACCENT_RED.into()).into_any_element()
                 } else {
-                    themed_icon(icon!(heart), 14.0, text_tertiary().into())
-                        .into_any_element()
-                })
-                .when(can_like, |element| {
-                    element.cursor_pointer()
-                        .hover(|style| style.bg(theme::bg_hover()))
-                        .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                            cx.stop_propagation();
-                            let _ = view_like.update(cx, |app, cx| {
-                                app.toggle_online_track_liked(route_like.clone(), track_like.clone(), cx);
-                            });
-                        })
-                }),
-        )
-        .child(
-            div()
-                .w(px(60.0))
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .px_2p5()
-                        .py_1()
-                        .rounded_full()
-                        .bg(theme::accent_red_muted())
-                        .text_color(ACCENT_RED)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::accent_red_active()))
-                        .transition(press_transition())
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(crate::i18n::text("ui-play-c33961", "播放")),
-                        )
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            app_listener(view, move |this, _, _, cx| {
-                                this.play_online_search_result(
-                                    index.saturating_sub(1),
-                                    route.clone(),
-                                    remote_track.clone(),
-                                    cx,
-                                );
-                            }),
-                        ),
-                ),
-        )
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            app_listener(view, move |this, _, _, cx| {
-                this.play_online_search_result(
-                    index.saturating_sub(1),
-                    route_clone.clone(),
-                    play_track.clone(),
-                    cx,
-                );
-            }),
-        )
+                    themed_icon(icon!(heart), 14.0, text_tertiary().into()).into_any_element()
+                }).on_mouse_down(gpui::MouseButton::Left, app_listener(view, move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.toggle_online_track_liked(like_route.clone(), like_track.clone(), cx);
+                }))))
+            .child(div().flex_none().size(px(28.0)).flex().items_center().justify_center()
+                .rounded_full().cursor_pointer().bg(theme::accent_red_muted())
+                .hover(|style| style.bg(theme::accent_red_active()))
+                .child(themed_icon(icon!(play), 13.0, ACCENT_RED.into()))))
+        .cursor_pointer()
+        .on_mouse_down(gpui::MouseButton::Left, app_listener(view, move |app, _, _, cx| {
+            app.play_online_search_result(play_route.clone(), play_track.clone(), cx)
+        }))
 }
 
-fn songs_view<V: 'static>(
+fn songs_view(
     app: &MusicApp,
     query: &str,
     view: &WeakEntity<MusicApp>,
-    cx: &gpui::Context<V>,
+    compact: bool,
 ) -> impl IntoElement {
-    let provider_labels = crate::plugin::management::provider_display_labels();
-    let matching_indices = matching_track_indices(&app.tracks, query);
-    let count = matching_indices
-        .as_ref()
-        .map_or(app.tracks.len(), |indices| indices.len());
-
-    let has_search = !query.is_empty();
-    let has_online_results = !app.online_search_results.is_empty();
-    let online_loading = app.online_search_loading;
-
-    if count == 0 && !has_search {
+    let matching_indices_for_rows = matching_track_indices(&app.tracks, query);
+    let count = matching_indices_for_rows.as_ref().map_or(app.tracks.len(), |indices| indices.len());
+    if count == 0 {
+        if cfg!(target_os = "android") && query.is_empty() {
+            return div().size_full().flex().items_center().justify_center().text_sm()
+                .text_color(text_secondary())
+                .child(crate::i18n::text("mobile-local-empty", "还没有本地歌曲，点击「导入歌曲」选择文件。"))
+                .into_any_element();
+        }
         return empty_filter_state().into_any_element();
     }
-
-    if count == 0 && !has_online_results && !online_loading {
-        return div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .child(
-                div()
-                    .size(px(48.0))
-                    .rounded_full()
-                    .bg(theme::bg_canvas())
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(themed_icon(icon!(search), 22.0, text_tertiary().into())),
-            )
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(text_primary())
-                    .child(crate::i18n::text("ui-no-matching-tracks-locally-or-on-netease-391bcd", "本地与网易云均未找到匹配歌曲")),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(text_tertiary())
-                    .child(crate::i18n::text("ui-try-a-different-search-term-e8a4a8", "尝试更换关键词重新搜索")),
-            )
-            .into_any_element();
-    }
-
-    let matching_indices_for_rows = matching_indices.clone();
     let view_clone = view.clone();
-
-    if has_search {
-        let mut search_view = div()
-            .id("library-search-results")
-            .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_6();
-
-        // 1. Local results section (if any)
-        if count > 0 {
-            let mut local_list = div().flex().flex_col().gap_1();
-            let limit = count.min(15);
-            for idx in 0..limit {
-                let track_index = matching_indices_for_rows
-                    .as_ref()
-                    .map_or(idx, |indices| indices[idx]);
-                if let Some(track) = app.tracks.get(track_index) {
-                    let track_id = track.id;
-                    let is_current = app
-                        .snapshot
-                        .current_track
-                        .as_ref()
-                        .is_some_and(|t| t.id == track_id);
-                    let artwork = app.artwork_display_bytes(track_id);
-                    local_list = local_list.child(song_table_row(
-                        idx + 1,
-                        track,
-                        is_current,
-                        artwork,
-                        app.track_liked_state(track),
-                        view,
-                    ));
-                }
-            }
-
-            search_view = search_view.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(text_primary())
-                            .child(format!("本地曲库匹配结果 ({count})")),
-                    )
-                    .child(song_table_header())
-                    .child(local_list),
-            );
-        }
-
-        // 2. Online search results section
-        let mut online_list = div().flex().flex_col().gap_1();
-
-        if online_loading && !has_online_results {
-            online_list = online_list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_4()
-                    .rounded_xl()
-                    .bg(theme::bg_canvas())
-                    .border_1()
-                    .border_color(border_card())
-                    .child(themed_icon(icon!(refresh_cw), 16.0, ACCENT_RED.into()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(text_secondary())
-                            .child(crate::i18n::text("ui-searching-netease-cloud-music-717a52", "正在网易云音乐曲库中全力搜索…")),
-                    ),
-            );
-        } else {
-            for (idx, (route, remote_track)) in app.online_search_results.iter().enumerate() {
-                let source_label = crate::ui::components::source_chip::provider_label_for(&provider_labels, &remote_track.source.provider_id);
-                online_list = online_list.child(online_search_row(
-                    idx + 1,
-                    remote_track,
-                    route.clone(),
-                    source_label,
-                    app.is_online_track_liked(route, &remote_track.source),
-                    view,
-                    cx,
-                ));
-            }
-        }
-
-        search_view = search_view.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(text_primary())
-                                        .child(crate::i18n::text("ui-netease-cloud-music-catalog-e06524", "网易云音乐 在线曲库")),
-                                )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(theme::accent_red_muted())
-                                        .text_color(ACCENT_RED)
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(crate::i18n::count("tracks-count", app.online_search_results.len(), || format!("{} 首", app.online_search_results.len()))),
-                                ),
-                        )
-                        .child_if(online_loading, || {
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(text_tertiary())
-                                .child(themed_icon(icon!(refresh_cw), 12.0, text_tertiary().into()))
-                                .child(crate::i18n::text("ui-updating-search-results-047dc2", "正在更新搜索结果…"))
-                        }),
-                )
-                .child(online_table_header())
-                .child(online_list),
-        );
-
-        return search_view.into_any_element();
-    }
-
     div()
         .size_full()
         .flex()
         .flex_col()
         .gap_2()
         .overflow_hidden()
-        .child(song_table_header())
+        .children((!compact).then(song_table_header))
         .child(
             div().flex_1().min_h(px(0.0)).overflow_hidden().child(
                 super::control_glass::dock_list(
                     "library-song-table-vlist",
                     count,
-                    app.config.player_chrome.floating_transport,
-                    52.0,
+                    !cfg!(target_os = "android") && app.config.player_chrome.floating_transport,
+                    if compact { 56.0 } else { 52.0 },
                     move |range: Range<usize>, _window, cx| {
                         view_clone
                             .update(cx, |this, _cx| {
@@ -788,6 +759,10 @@ fn songs_view<V: 'static>(
                                             .as_ref()
                                             .is_some_and(|t| t.id == track_id);
                                         let artwork = this.artwork_display_bytes(track_id);
+                                        if compact {
+                                            items.push(compact_song_row(track, is_current, &view_clone));
+                                            continue;
+                                        }
                                         items.push(song_table_row(
                                             idx + 1,
                                             track,
@@ -807,6 +782,24 @@ fn songs_view<V: 'static>(
                 .size_full(),
             ),
         )
+        .into_any_element()
+}
+
+fn compact_song_row(track: &Track, current: bool, view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
+    let id = track.id;
+    div().id(SharedString::from(format!("compact-song-{id}")))
+        .w_full().h(px(56.0)).px_2().rounded_lg()
+        .flex().items_center().gap_3()
+        .when(current, |row| row.bg(theme::accent_red_muted()))
+        .active(|row| row.opacity(0.75))
+        .child(themed_icon(icon!(music), 19.0, ACCENT_RED.into()))
+        .child(div().flex_1().min_w(px(0.0)).flex().flex_col().gap_0p5()
+            .child(div().truncate().text_sm().font_weight(gpui::FontWeight::MEDIUM).child(track.title.clone()))
+            .child(div().truncate().text_xs().text_color(text_secondary())
+                .child(crate::i18n::artist(&track.artist).to_owned())))
+        .child(div().flex_none().text_xs().text_color(text_tertiary()).child(format_time(track.duration_ms)))
+        .child(themed_icon(icon!(play), 15.0, text_tertiary().into()))
+        .on_click(app_listener(view, move |app, _, _, cx| app.play_track(id, cx)))
         .into_any_element()
 }
 
@@ -903,11 +896,57 @@ fn liked_view(
         .into_any_element()
 }
 
-fn recent_view(
-    app: &MusicApp,
-    query: &str,
-    view: &WeakEntity<MusicApp>,
-) -> impl IntoElement {
+#[derive(Clone, Copy)]
+struct RecentTableLayout {
+    artist: f32,
+    album: Option<f32>,
+}
+
+impl RecentTableLayout {
+    const PAGE_PADDING: f32 = 64.0;
+    const ROW_PADDING: f32 = 32.0;
+    const INDEX: f32 = 24.0;
+    const DURATION: f32 = 44.0;
+    const ACTIONS: f32 = 66.0;
+    const GAP: f32 = 12.0;
+
+    fn for_viewport(viewport: f32) -> Self {
+        let content = (viewport - Self::PAGE_PADDING).max(0.0);
+        let show_album = content >= 640.0;
+        let gaps = if show_album { 5.0 } else { 4.0 };
+        let flexible = (content
+            - Self::ROW_PADDING
+            - Self::INDEX
+            - Self::DURATION
+            - Self::ACTIONS
+            - gaps * Self::GAP)
+            .max(0.0);
+        Self {
+            artist: (flexible * if show_album { 0.26 } else { 0.32 }).min(240.0),
+            album: show_album.then_some((flexible * 0.30).min(280.0)),
+        }
+    }
+
+    fn header(self) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .px_4()
+            .py_2()
+            .gap(px(Self::GAP))
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(text_tertiary())
+            .child(div().flex_none().w(px(Self::INDEX)).child("#"))
+            .child(div().flex_1().min_w(px(0.0)).child(crate::i18n::text("ui-title-c3405f", "标题")))
+            .child(div().flex_none().w(px(self.artist)).truncate().child(crate::i18n::text("ui-artist-f9b6bb", "艺人")))
+            .children(self.album.map(|width| div().flex_none().w(px(width)).truncate().child(crate::i18n::text("ui-album-9e0707", "专辑"))))
+            .child(div().flex_none().w(px(Self::DURATION)).text_right().child(crate::i18n::text("ui-duration-04a95e", "时长")))
+            .child(div().flex_none().w(px(Self::ACTIONS)).child(crate::i18n::text("ui-actions-ed31fb", "操作")))
+    }
+}
+
+fn collect_recent_tracks(app: &MusicApp) -> Vec<Track> {
     // One O(n) index build replaces the previous per-row `tracks.iter().find` scan.
     let track_index: HashMap<TrackId, usize> = app
         .tracks
@@ -933,6 +972,15 @@ fn recent_view(
         }
     }
 
+    recent_tracks
+}
+
+fn recent_view(
+    query: &str,
+    view: &WeakEntity<MusicApp>,
+    viewport_width: f32,
+    recent_tracks: Vec<Track>,
+) -> impl IntoElement {
     let filtered_tracks: Vec<Track> = if query.is_empty() {
         recent_tracks
     } else {
@@ -986,6 +1034,7 @@ fn recent_view(
             .into_any_element();
     }
 
+    let layout = RecentTableLayout::for_viewport(viewport_width);
     let tracks_arc = std::sync::Arc::new(filtered_tracks);
     let view_clone = view.clone();
 
@@ -995,14 +1044,12 @@ fn recent_view(
         .flex_col()
         .gap_2()
         .overflow_hidden()
-        .child(song_table_header())
+        .child(layout.header())
         .child(
             div().flex_1().min_h(px(0.0)).overflow_hidden().child(
-                super::control_glass::dock_list(
+                uniform_list(
                     "library-recent-table-vlist",
                     count,
-                    app.config.player_chrome.floating_transport,
-                    52.0,
                     move |range: Range<usize>, _window, cx| {
                         let tracks = tracks_arc.clone();
                         view_clone
@@ -1017,13 +1064,14 @@ fn recent_view(
                                             .as_ref()
                                             .is_some_and(|t| t.id == track_id);
                                         let artwork = this.artwork_display_bytes(track_id);
-                                        items.push(song_table_row(
+                                        items.push(song_table_row_with_layout(
                                             idx + 1,
                                             track,
                                             is_current,
                                             artwork,
                                             this.track_liked_state(track),
                                             &view_clone,
+                                            Some(layout),
                                         ));
                                     }
                                 }
@@ -1045,6 +1093,18 @@ fn song_table_row(
     artwork: Option<std::sync::Arc<[u8]>>,
     liked: Option<bool>,
     view: &gpui::WeakEntity<MusicApp>,
+) -> gpui::AnyElement {
+    song_table_row_with_layout(index, track, is_current, artwork, liked, view, None)
+}
+
+fn song_table_row_with_layout(
+    index: usize,
+    track: &Track,
+    is_current: bool,
+    artwork: Option<std::sync::Arc<[u8]>>,
+    liked: Option<bool>,
+    view: &gpui::WeakEntity<MusicApp>,
+    recent: Option<RecentTableLayout>,
 ) -> gpui::AnyElement {
     let track_id = track.id;
 
@@ -1076,6 +1136,18 @@ fn song_table_row(
             .into_any_element()
     };
 
+    let (artist_width, album_width) = recent.map_or((None, Some(None)), |layout| {
+        (Some(layout.artist), layout.album.map(Some))
+    });
+    let meta_cell = |text: &str, width: Option<f32>, max_width: f32| {
+        div()
+            .when_some(width, |item, width| item.flex_none().w(px(width)))
+            .when(width.is_none(), |item| item.flex_1().min_w(px(110.0)).max_w(px(max_width)))
+            .text_sm()
+            .text_color(text_secondary())
+            .truncate()
+            .child(text.to_owned())
+    };
     let view_add = view.clone();
     let view_like = view.clone();
     let view_play = view.clone();
@@ -1087,6 +1159,7 @@ fn song_table_row(
         .flex()
         .items_center()
         .px_4()
+        .when(recent.is_some(), |row| row.gap(px(RecentTableLayout::GAP)))
         .py_1p5()
         .rounded_lg()
         .cursor_pointer()
@@ -1095,12 +1168,13 @@ fn song_table_row(
         } else {
             theme::transparent()
         })
-        .hover(|s| s.bg(theme::bg_hover()))
+        .when(!cfg!(target_os = "android"), |row| row.hover(|style| style.bg(theme::bg_hover())))
         .transition(press_transition())
         .active(|s| s.scale(theme::PRESS_SUBTLE))
         .child(
             div()
-                .w(px(36.0))
+                .w(px(recent.map_or(36.0, |_| RecentTableLayout::INDEX)))
+                .when(recent.is_some(), |col| col.flex_none())
                 .flex()
                 .items_center()
                 .child(if is_current {
@@ -1120,9 +1194,10 @@ fn song_table_row(
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(cover)
+                .child(div().flex_none().child(cover))
                 .child(
                     div()
+                        .min_w(px(0.0))
                         .text_sm()
                         .font_weight(if is_current {
                             gpui::FontWeight::BOLD
@@ -1134,35 +1209,19 @@ fn song_table_row(
                         .child(track.title.clone()),
                 ),
         )
+        .child(meta_cell(&track.artist, artist_width, 240.0))
+        .children(album_width.map(|width| meta_cell(&track.album, width, 260.0)))
         .child(
             div()
-                .flex_1()
-                .min_w(px(110.0))
-                .max_w(px(240.0))
-                .text_sm()
-                .text_color(text_secondary())
-                .truncate()
-                .child(track.artist.clone()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(110.0))
-                .max_w(px(260.0))
-                .text_sm()
-                .text_color(text_secondary())
-                .truncate()
-                .child(track.album.clone()),
-        )
-        .child(
-            div()
-                .w(px(64.0))
+                .w(px(recent.map_or(64.0, |_| RecentTableLayout::DURATION)))
+                .when(recent.is_some(), |col| col.flex_none().text_right())
                 .text_xs()
                 .text_color(text_tertiary())
                 .child(format_time(track.duration_ms)),
         )
         .child(
-            div().w(px(80.0)).flex().items_center().gap_1()
+            div().w(px(recent.map_or(80.0, |_| RecentTableLayout::ACTIONS))).flex().items_center().gap_1()
+            .when(recent.is_some(), |col| col.flex_none())
             .children(liked.map(|is_liked| {
                 div()
                     .id(SharedString::from(format!("lib-like-{track_id}")))
@@ -1208,6 +1267,7 @@ fn song_table_row(
                         theme::text_tertiary().into(),
                     ))
                     .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
                         let _ = view_add.update(cx, |this, cx| {
                             this.add_to_queue(track_id, cx);
                         });
@@ -1654,6 +1714,55 @@ pub(super) fn queue_drawer_items(
     view: &WeakEntity<MusicApp>,
 ) -> gpui::AnyElement {
     let queue_ids = &app.config.queue;
+    if cfg!(target_os = "android") && !queue_ids.is_empty() {
+        // A retained UniformList may build while its root MusicApp is still
+        // borrowed. Hand it owned display data rather than reentering the root
+        // from inside the row provider.
+        let current = app.snapshot.current_track.as_ref().map(|track| track.id);
+        let rows: Arc<[_]> = queue_ids.iter().map(|&id| {
+            let track = app.track_index_by_id.get(&id).and_then(|&index| app.tracks.get(index))
+                .filter(|track| track.id == id).or_else(|| app.online_track_cache.get(&id));
+            (id, track.map(|track| (
+                SharedString::from(track.title.clone()),
+                SharedString::from(track.artist.clone()),
+                SharedString::from(format_time(track.duration_ms)),
+            )))
+        }).collect::<Vec<_>>().into();
+        let view = view.clone();
+        return gpui::uniform_list("mobile-queue-rows", rows.len(), move |range, _, _| {
+            range.map(|index| {
+                let (id, detail) = &rows[index];
+                let id = *id;
+                let selected = current == Some(id);
+                let mut row = div().id(("mobile-queue-row", index)).h(px(56.0)).w_full()
+                    .flex().items_center().gap_3().px_3().rounded_lg()
+                    .when(selected, |row| row.bg(theme::accent_red_muted()));
+                if let Some((title, artist, time)) = detail {
+                    row = row.child(div().flex_1().min_w(px(0.0)).flex().flex_col().gap_1()
+                            .child(div().truncate().text_sm()
+                                .text_color(if selected { ACCENT_RED } else { text_primary() })
+                                .child(title.clone()))
+                            .child(div().truncate().text_xs().text_color(text_secondary()).child(artist.clone())))
+                        .child(div().flex_none().text_xs().text_color(text_tertiary()).child(time.clone()))
+                        .on_click(app_listener(&view, move |app, _, _, cx| play_queued_track(app, id, cx)))
+                        .child(div().id(("mobile-queue-remove", index)).size(px(44.0)).flex_none()
+                            .flex().items_center().justify_center()
+                            .child(themed_icon(icon!(x), 16.0, text_tertiary().into()))
+                            .on_click(app_listener(&view, move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.remove_from_queue(id, cx);
+                            })));
+                } else {
+                    row = row.child(div().text_sm().text_color(text_tertiary())
+                        .child(if crate::i18n::locale_tag() == "en" { "Track unavailable" } else { "曲目不可用" }));
+                }
+                row
+            }).collect::<Vec<_>>()
+        })
+        .with_item_height(px(56.0))
+        .track_scroll(app.queue_drawer_local_scroll.clone())
+        .flex_1().min_h(px(0.0)).w_full().into_any_element();
+    }
     let queue_ids_for_rows = queue_ids.clone();
     let track_indices_for_rows = Arc::clone(&app.track_index_by_id);
     let view_for_rows = view.clone();
@@ -2161,6 +2270,28 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn recent_columns_preserve_title_space_at_minimum_window_width() {
+        let page_width = 800.0 - 192.0;
+        let compact = RecentTableLayout::for_viewport(page_width);
+        assert_eq!(compact.album, None);
+        let title = page_width - RecentTableLayout::PAGE_PADDING - RecentTableLayout::ROW_PADDING
+            - RecentTableLayout::INDEX - RecentTableLayout::DURATION - RecentTableLayout::ACTIONS
+            - 4.0 * RecentTableLayout::GAP - compact.artist;
+        assert!(title >= 220.0);
+    }
+
+    #[test]
+    fn recent_columns_show_album_with_room_for_artwork_and_title() {
+        let page_width = 884.0;
+        let layout = RecentTableLayout::for_viewport(page_width);
+        let album = layout.album.expect("album column fits");
+        let title = page_width - RecentTableLayout::PAGE_PADDING - RecentTableLayout::ROW_PADDING
+            - RecentTableLayout::INDEX - RecentTableLayout::DURATION - RecentTableLayout::ACTIONS
+            - 5.0 * RecentTableLayout::GAP - layout.artist - album;
+        assert!(title >= 250.0 && title > album && album > layout.artist);
+    }
 
     fn track(title: &str, artist: &str, album: &str) -> Track {
         Track::new(crate::model::TrackData {

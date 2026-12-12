@@ -230,10 +230,15 @@ pub(super) fn render(
         ),
         Step::Local => (
             tr("on-local", "导入本地音乐"),
-            tr(
-                "on-local-body",
-                "选择几首音频，或导入整个音乐文件夹。不会移动或上传原文件。",
-            ),
+            if cfg!(target_os = "android") {
+                if crate::i18n::locale_tag() == "en" {
+                    "Choose audio files. Copies are stored on this device; the originals are unchanged."
+                } else {
+                    "请选择要收录的音频文件。副本保存在设备上，不会移动或上传原文件。"
+                }
+            } else {
+                tr("on-local-body", "选择几首音频，或导入整个音乐文件夹。不会移动或上传原文件。")
+            },
         ),
         Step::Online => (
             tr("on-online", "连接在线音乐"),
@@ -318,7 +323,7 @@ pub(super) fn render(
                     cx.notify();
                 }),
             ))
-            .child(button(
+            .children((!cfg!(target_os = "android")).then(|| button(
                 "on-pick-folder",
                 Some(icon!(folder)),
                 tr("on-pick-folder", "选择音乐文件夹"),
@@ -331,7 +336,7 @@ pub(super) fn render(
                     app.choose_folder(cx);
                     cx.notify();
                 }),
-            ))
+            )))
             .children(session.report_import_result.then(|| {
                 div()
                     .text_sm()

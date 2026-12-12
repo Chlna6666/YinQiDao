@@ -1,0 +1,16 @@
+[package]
+name = "yinqidao-android-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+anyhow = "1"
+jni = "0.21"
+gpui = { workspace = true }
+gpui_android = { git = "https://github.com/Chlna6666/Better-Minecraft-Bedrock-Launcher.git", rev = "f745b6a7c5dda75daa66dcd37ae40456c7a3e1b1" }
+yin_qi_dao = { path = "../.." }
+ndk-context = "0.1"

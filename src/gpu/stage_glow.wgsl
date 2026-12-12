@@ -51,7 +51,6 @@ fn fs_stage_glow(input: GlowVarying) -> @location(0) vec4<f32> {
     let low = clamp(levels.x, 0.0, 1.0);
     let mid = clamp(levels.y, 0.0, 1.0);
     let high = clamp(levels.z, 0.0, 1.0);
-    let time = effect.viewport_time.z;
     let x = clamp(input.uv.x, 0.0, 1.0);
 
     // One broad centre-weighted floor light: highest under the lyrics and
@@ -59,7 +58,7 @@ fn fs_stage_glow(input: GlowVarying) -> @location(0) vec4<f32> {
     // only add a small lift so it never becomes a second spectrum.
     let centre = sin(x * 3.14159265);
     let shape = 0.12 + 0.88 * centre * centre;
-    let sway = 0.94 + sin(x * 9.0 + time * 0.5) * 0.06 * low;
+    let sway = 0.94 + sin(x * 9.0) * 0.06 * low;
     // The top edge follows the same centre-high profile as the intensity;
     // a constant lift produced a flat rectangular band instead of a dome.
     let lift = (0.16 + (low * 0.26 + mid * 0.10) * intensity) * (0.30 + 0.70 * shape);

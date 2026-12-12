@@ -28,7 +28,7 @@ impl Render for Tooltip {
             .bg(dark::scrim(0.90))
             .border_1()
             .border_color(dark::white(0.14))
-            .shadow_md()
+            .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_md())
             .text_xs()
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(TEXT_WHITE)

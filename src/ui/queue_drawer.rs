@@ -73,7 +73,9 @@ pub(super) fn render(
     cx: &mut Context<MusicApp>,
     window: &mut Window,
 ) -> gpui::AnyElement {
-    let width = drawer_width(f32::from(window.viewport_size().width));
+    let viewport = window.viewport_size();
+    let width = drawer_width(f32::from(viewport.width));
+    let mobile = cfg!(target_os = "android");
     let (from, to, duration) = app.queue_drawer_motion.segment();
     let animating = app.queue_drawer_motion.deadline().is_some();
     let epoch = app.queue_drawer_epoch;
@@ -127,6 +129,7 @@ pub(super) fn render(
         scrim.into_any_element()
     };
 
+    let (safe_top, safe_bottom) = super::shell::android_safe_bars(cx);
     let sheet = div()
         .id("queue-drawer-sheet")
         .when_some(focus, |sheet, focus| sheet.track_focus(focus))
@@ -137,10 +140,16 @@ pub(super) fn render(
             }
         }))
         .absolute()
-        .right(px(0.0))
-        .top(px(TITLEBAR_HEIGHT))
-        .bottom(px(MINI_PLAYER_HEIGHT))
-        .w(px(width))
+        .when(mobile, |sheet| {
+            let available = (f32::from(viewport.height) - safe_top - safe_bottom).max(1.0);
+            let viewport_width = f32::from(viewport.width);
+            let width = (viewport_width - 16.0).clamp(1.0, 600.0);
+            let top = (available * 0.32).min((available - 300.0).max(8.0));
+            sheet.left(px((viewport_width - width) * 0.5))
+                 .w(px(width)).top(px(top + safe_top)).bottom(px(safe_bottom + 8.0))
+        })
+        .when(!mobile, |sheet| sheet.right(px(0.0)).top(px(TITLEBAR_HEIGHT))
+            .bottom(px(MINI_PLAYER_HEIGHT)).w(px(width)))
         .flex()
         .flex_col()
         .occlude()
@@ -148,7 +157,7 @@ pub(super) fn render(
         .bg(theme::bg_card())
         .border_1()
         .border_color(border_card())
-        .shadow_lg()
+        .when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_lg())
         .overflow_hidden()
         .child(
             div()
@@ -214,7 +223,7 @@ pub(super) fn render(
                 .child(
                     div()
                         .id("queue-drawer-close")
-                        .size(px(30.0))
+                        .size(px(if mobile { 44.0 } else { 30.0 }))
                         .rounded_full()
                         .cursor_pointer()
                         .flex()
@@ -272,27 +281,35 @@ pub(super) fn render(
             div()
                 .flex_1()
                 .min_h(px(0.0))
+                .when(mobile, |body| body.flex().flex_col())
                 .overflow_hidden()
                 .px_2()
                 .pb_3()
                 .child(rows),
-        )
-        .composite_layer();
+        );
 
+    let displacement = |progress: f32| {
+        if mobile {
+            // The bottom sheet reveals itself from below, then leaves along the same axis.
+            point(px(0.0), px(f32::from(viewport.height) * (1.0 - progress)))
+        } else {
+            point(px(width * (1.0 - progress)), px(0.0))
+        }
+    };
     let sheet = if animating {
-        sheet
+        sheet.composite_layer()
             .with_animation(
                 ElementId::NamedInteger(SharedString::new_static("queue-sheet"), epoch),
                 Animation::from_spec(AnimationSpec::new(duration).ease(Easing::OutCubic))
                     .with_property(AnimationProperty::translation(
-                        point(px(width * (1.0 - from)), px(0.0)),
-                        point(px(width * (1.0 - to)), px(0.0)),
+                        displacement(from),
+                        displacement(to),
                     )),
                 |element, _| element,
             )
             .into_any_element()
     } else {
-        sheet.into_any_element()
+        sheet.composite_layer().into_any_element()
     };
 
     div()
@@ -326,7 +343,8 @@ fn online_queue_items(
             .map(|(index, _)| index)
     });
     let playback_state = app.snapshot.state;
-    let hovered_cover = app.queue_drawer_hovered_cover;
+    let mobile = cfg!(target_os = "android");
+    let hovered_cover = if mobile { None } else { app.queue_drawer_hovered_cover };
     let buffering_source = app.online_track_buffering.clone();
     let labels = crate::plugin::management::provider_display_labels();
     let provider = labels
@@ -397,21 +415,29 @@ fn online_queue_items(
                             } else {
                                 theme::transparent()
                             })
-                            .hover(|s| {
-                                s.bg(if active {
-                                    theme::accent_red_active()
-                                } else {
-                                    theme::bg_hover()
+                            .when(!mobile, |row| {
+                                row.hover(|s| {
+                                    s.bg(if active {
+                                        theme::accent_red_active()
+                                    } else {
+                                        theme::bg_hover()
+                                    })
                                 })
+                                .transition(theme::hover_transition())
                             })
-                            .transition(theme::hover_transition())
+                            .relative()
+                            .children(super::touch_feedback::layer(
+                                ("drawer-online", index),
+                                10.0,
+                                if active { theme::accent_red_active() } else { theme::bg_hover() },
+                            ))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("drawer-online-cover-{index}")))
                                     .size(px(42.0))
                                     .flex_none()
                                     .cursor_pointer()
-                                    .on_hover(app_listener(
+                                    .when(!mobile, |cover| cover.on_hover(app_listener(
                                         &hover_parent,
                                         move |app, is_hovered: &bool, _, cx| {
                                             let next = if *is_hovered { Some(index) } else { None };
@@ -423,7 +449,7 @@ fn online_queue_items(
                                                 cx.notify();
                                             }
                                         },
-                                    ))
+                                    )))
                                     .child(cover),
                             )
                             .child(
@@ -464,8 +490,7 @@ fn online_queue_items(
                                     .text_color(text_tertiary())
                                     .child(duration),
                             )
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
+                            .on_click(
                                 app_listener(&row_parent, move |app, _, _, cx| {
                                     if active && !buffering {
                                         app.seek_to_ms(0, cx);

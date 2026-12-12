@@ -8,7 +8,7 @@ use crate::{
     preferences::SpatialControl,
     settings::{
         DesktopLyricsAlignment, SpectrumAlignment, SpectrumStyle, StageLyricAlignment,
-        StageEffect, StageLyricMotion,
+        StageEffect, StageLyricEffect, StageLyricMotion,
     },
 };
 
@@ -52,43 +52,13 @@ pub(super) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
                 .flex()
                 .flex_col()
                 .px_8()
-                .pt_5()
-                .pb_3()
+                .py_2()
+                .gap_1()
                 .bg(theme::bg_card())
                 .border_b_1()
                 .border_color(border_hairline())
-                .child(header())
-                .child(language_selector(app, cx))
-                .child(
-                    div()
-                        .mt_2()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme::text_secondary())
-                                .child(crate::i18n::text("on-look-label", "主题")),
-                        )
-                        .child(crate::ui::onboarding::appearance_buttons(app.config.appearance, cx))
-                        .child(
-                            div()
-                                .id("onboarding-reopen")
-                                .px_3()
-                                .py_1p5()
-                                .rounded_full()
-                                .bg(theme::bg_hover())
-                                .cursor_pointer()
-                                .focusable()
-                                .tab_stop(true)
-                                .text_xs()
-                                .child(crate::i18n::text("on-reopen", "重新打开使用引导"))
-                                .on_click(cx.listener(|app, _, _, cx| app.show_onboarding(cx))),
-                        ),
-                )
-                .child(div().mt_3().child(settings_tabs(&scroll, cx))),
+                .children((!cfg!(target_os = "android")).then(header))
+                .child(settings_tabs(&scroll, cx)),
         )
         .child(
             div()
@@ -99,7 +69,7 @@ pub(super) fn render(app: &MusicApp, cx: &mut Context<MusicApp>) -> gpui::AnyEle
                 // Keep the ordinary page scrollbar on the right. It is both a position indicator
                 // and a direct drag target; the tab strip therefore does not need a second progress
                 // rail competing for vertical space.
-                .scrollbar_width(px(9.0))
+                .when(!cfg!(target_os = "android"), |scroll| scroll.scrollbar_width(px(9.0)))
                 .track_scroll(&scroll)
                 .flex()
                 .flex_col()
@@ -155,47 +125,94 @@ fn settings_tabs(scroll: &gpui::ScrollHandle, cx: &mut Context<MusicApp>) -> imp
         (crate::i18n::text("ui-appearance-diagnostics-c01f6b","外观 / 诊断"), 11),
     ];
 
-    let mut row = div().w_full().flex().flex_wrap().items_center().gap_2();
+    let mut row = div().w_full().flex().flex_wrap().items_center().gap_1();
     for (index, (label, target)) in tabs.into_iter().enumerate() {
         let selected = index == active;
         let handle = scroll.clone();
         row = row.child(
             div()
                 .id(SharedString::from(format!("settings-tab-{index}")))
-                .px_3()
-                .py_1p5()
-                .rounded_full()
+                .flex_none()
+                .h(px(30.0))
+                .px_2p5()
+                .flex()
+                .items_center()
+                .rounded_md()
                 .cursor_pointer()
-                .bg(if selected {
-                    ACCENT_RED.into()
+                .focusable()
+                .tab_stop(true)
+                .when(selected, |tab| tab.bg(theme::accent_red_muted()))
+                .text_sm()
+                .font_weight(if selected {
+                    gpui::FontWeight::SEMIBOLD
                 } else {
-                    theme::bg_hover()
+                    gpui::FontWeight::MEDIUM
                 })
-                .border_1()
-                .border_color(if selected { ACCENT_RED } else { border_card() })
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(if selected { TEXT_WHITE } else { text_primary() })
-                .hover(|style| style.opacity(0.88))
+                .text_color(if selected { ACCENT_RED } else { text_primary() })
+                .hover(move |style| {
+                    style.bg(if selected {
+                        theme::accent_red_muted()
+                    } else {
+                        theme::bg_hover()
+                    })
+                })
                 .transition(press_transition())
                 .active(|style| style.scale(0.96))
                 .child(label)
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |_this, _, _, cx| {
-                        handle.scroll_to_top_of_item(target);
-                        cx.notify();
-                    }),
-                ),
+                .on_click(cx.listener(move |_this, _, _, cx| {
+                    handle.scroll_to_top_of_item(target);
+                    cx.notify();
+                })),
         );
     }
     row
 }
 
+fn interface_preferences(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .pb_4()
+        .border_b_1()
+        .border_color(border_hairline())
+        .child(language_selector(app, cx))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(text_secondary())
+                        .child(crate::i18n::text("on-look-label", "主题")),
+                )
+                .child(crate::ui::onboarding::appearance_buttons(app.config.appearance, cx)),
+        )
+        .child(
+            div().flex().child(
+                div()
+                    .id("onboarding-reopen")
+                    .px_3()
+                    .py_1p5()
+                    .rounded_md()
+                    .bg(theme::bg_hover())
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .text_xs()
+                    .child(crate::i18n::text("on-reopen", "重新打开使用引导"))
+                    .on_click(cx.listener(|app, _, _, cx| app.show_onboarding(cx))),
+            ),
+        )
+}
+
 fn language_selector(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoElement {
     use crate::i18n::{Language, text};
     let selected = app.config.interface_language;
-    div().flex().items_center().flex_wrap().gap_2().mt_3()
+    div().flex().items_center().flex_wrap().gap_2()
         .child(div().mr_1().text_sm().text_color(text_secondary())
             .child(text("language-title", "应用语言")))
         .children([
@@ -225,7 +242,7 @@ fn language_selector(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoEle
 
 fn header() -> impl IntoElement {
     div()
-        .text_2xl()
+        .text_lg()
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(text_primary())
         .child(crate::i18n::text("ui-preferences-57907a", "偏好设置"))
@@ -243,7 +260,15 @@ fn output_format_label(rate: i64, channels: i64, format: &str, max_rate: i64, ma
 
 fn audio_device_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoElement {
     let mut devices = div().flex().flex_col().gap_2();
-    if app.output_devices.is_empty() {
+    let output_devices = app.output_devices.as_deref().unwrap_or_default();
+    if app.output_devices.is_none() {
+        devices = devices.child(
+            div()
+                .text_xs()
+                .text_color(text_tertiary())
+                .child(crate::i18n::text("settings-audio-device-loading", "正在读取音频输出设备…")),
+        );
+    } else if output_devices.is_empty() {
         devices = devices.child(
             div()
                 .text_xs()
@@ -251,7 +276,7 @@ fn audio_device_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoEl
                 .child(crate::i18n::text("ui-no-audio-output-devices-found-617e96", "未检测到可用音频输出设备")),
         );
     } else {
-        for device in &app.output_devices {
+        for device in output_devices {
             let id = device.id.clone();
             let active = app.config.output_device.as_deref() == Some(device.id.as_str());
             devices = devices.child(
@@ -260,6 +285,7 @@ fn audio_device_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoEl
                     .flex()
                     .items_center()
                     .justify_between()
+                    .when(cfg!(target_os = "android"), |row| row.w_full().min_w(px(0.0)).gap_3())
                     .px_4()
                     .py_2p5()
                     .rounded_xl()
@@ -277,18 +303,24 @@ fn audio_device_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoEl
                             .flex()
                             .flex_col()
                             .gap_0p5()
+                            .when(cfg!(target_os = "android"), |label| label.flex_1().min_w(px(0.0)))
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(text_primary())
+                                    .when(cfg!(target_os = "android"), |name| name.truncate())
                                     .child(device.name.clone()),
                             )
                             .child(div().text_xs().text_color(text_tertiary()).child(output_format_label(device.sample_rate.into(), device.channels.into(),
                                 if device.float_output { "F32" } else { device.sample_format.as_str() },
                                 device.max_sample_rate.into(), device.max_channels.into()))),
                     )
-                    .child(value_badge(if active { crate::i18n::text("ui-in-use-fa48e8", "使用中") } else { crate::i18n::text("ui-switch-eff514", "切换") }))
+                    .child(div().flex_none().child(value_badge(if active {
+                        crate::i18n::text("ui-in-use-fa48e8", "使用中")
+                    } else {
+                        crate::i18n::text("ui-switch-eff514", "切换")
+                    })))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(move |this, _, _, cx| this.set_output_device(id.clone(), cx)),
@@ -352,7 +384,8 @@ fn smart_audio_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoEle
             });
         },
     )
-    .w(px(280.0));
+    .when(cfg!(target_os = "android"), |slider| slider.flex_1().min_w(px(0.0)))
+    .when(!cfg!(target_os = "android"), |slider| slider.w(px(280.0)));
 
     card(
         crate::i18n::text("ui-smart-audio-automatic-genre-matching-437444", "智能音效 · 自动曲风匹配"),
@@ -399,6 +432,7 @@ fn smart_audio_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoEle
                     .items_center()
                     .justify_between()
                     .gap_6()
+                    .when(cfg!(target_os = "android"), |row| row.flex_col().items_start().gap_2())
                     .child(label_block(
                         crate::i18n::text("ui-automatic-tuning-strength-2c45b2","自动调音强度"),
                         crate::i18n::text("ui-lower-values-keep-more-of-your-manual-settin-77684e", "低强度保留更多手动基线，高强度更接近曲风推荐参数"),
@@ -408,6 +442,7 @@ fn smart_audio_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoEle
                             .flex()
                             .items_center()
                             .gap_3()
+                            .when(cfg!(target_os = "android"), |controls| controls.w_full().min_w(px(0.0)))
                             .child(intensity_slider)
                             .child(value_badge(format!(
                                 "{}%",
@@ -1059,7 +1094,7 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
     }
     let mut motion = div().flex().gap_2();
     for (value, label) in [
-        (StageLyricMotion::Full, crate::i18n::text("ui-full-088b27","完整")),
+        (StageLyricMotion::Full, crate::i18n::text("stage-lyric-motion-custom", "自定义")),
         (StageLyricMotion::Simplified, crate::i18n::text("ui-reduced-eafbcb","简化")),
     ] {
         let active = config.lyrics.motion == value;
@@ -1117,9 +1152,18 @@ fn stage_settings_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl Into
                     .items_center()
                     .justify_between()
                     .gap_4()
-                    .child(label_block(crate::i18n::text("ui-lyric-animation-be8047","歌词动效"), crate::i18n::text("ui-full-motion-animates-sustained-syllables-red-1bdf36", "完整保留长音字形动画，简化只保留基础揭示")))
+                    .child(label_block(crate::i18n::text("ui-lyric-animation-be8047","歌词动效"), crate::i18n::text("stage-lyric-motion-description", "简化模式与系统减少动态效果均会暂停下面的装饰动效，逐字同步和翻译仍然保留。")))
                     .child(motion),
             )
+            .children(StageLyricEffect::ALL.into_iter().map(|effect| {
+                toggle_row(
+                    effect.label(),
+                    effect.description(),
+                    effect.id(),
+                    config.lyrics.effects.enabled(effect),
+                    cx.listener(move |app, _, _, cx| app.toggle_stage_lyric_effect(effect, cx)),
+                )
+            }))
             .child(step_row(
                 crate::i18n::text("ui-background-brightness-544406","背景亮度"),
                 crate::i18n::text("ui-stage-background-brightness-64c08f","沉浸舞台流体背景亮度"),
@@ -1498,7 +1542,53 @@ fn shortcut_row(label: &'static str, shortcut: &'static str) -> impl IntoElement
         )
 }
 
+fn storage_directory_rows(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoElement {
+    use crate::settings::StorageDirectory;
+    let download = app.storage_directory(StorageDirectory::Downloads);
+    let cache = app.storage_directory(StorageDirectory::Cache);
+    let cache_pending = cache != app.active_cache_root;
+    let label = crate::i18n::text("storage-change-folder", "更改目录");
+    let row = |title, path: std::path::PathBuf, kind, id, cx: &mut Context<MusicApp>| {
+        div().flex().min_w(px(0.0)).flex_wrap().items_center().justify_between().gap_3()
+            .child(div().flex_1().min_w(px(120.0))
+                .child(label_block(title, path.to_string_lossy().into_owned())))
+            .child(action_button(id, label, cx.listener(move |app, _, _, cx| {
+                app.choose_storage_directory(kind, cx);
+            })))
+    };
+    div().flex().flex_col().gap_4()
+        .child(row(crate::i18n::text("storage-download-folder", "下载目录"), download,
+            StorageDirectory::Downloads, "settings-download-folder", cx))
+        .child(div().h(px(1.0)).bg(border_hairline()))
+        .child(row(crate::i18n::text("storage-cache-folder", "缓存目录"), cache,
+            StorageDirectory::Cache, "settings-cache-folder", cx))
+        .child(div().text_xs().text_color(text_tertiary()).child(
+            if cache_pending {
+                crate::i18n::text("storage-cache-restart", "重启后启用新缓存目录，旧文件不会移动或删除。")
+            } else {
+                crate::i18n::text("storage-cache-hint", "用于封面、歌词和在线播放缓存，旧目录的数据不会迁移。")
+            }
+        ))
+        .when(cache_pending, |row| row.child(div().text_xs().text_color(text_tertiary())
+            .child(format!("{} {}", crate::i18n::text("storage-cache-active", "当前使用："),
+                app.active_cache_root.display()))))
+}
+
+fn storage_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoElement {
+    card(
+        crate::i18n::text("storage-folders-title", "存储目录"),
+        crate::i18n::text("storage-folders-hint", "管理下载位置和在线播放缓存位置"),
+        div().flex().flex_col().gap_4()
+            .child(storage_directory_rows(app, cx))
+            .child(super::storage_chart::render(app, cx)),
+    )
+}
+
 fn directories_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoElement {
+    // Android can read only user-selected documents, not monitor music folders.
+    if cfg!(target_os = "android") {
+        return storage_group(app, cx).into_any_element();
+    }
     let mut list = div().flex().flex_col().gap_2();
     if app.config.music_dirs.is_empty() {
         list = list.child(
@@ -1521,7 +1611,8 @@ fn directories_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoEle
             );
         }
     }
-    card(
+    let storage = storage_group(app, cx).into_any_element();
+    let music = card(
         crate::i18n::text("ui-music-folders-and-monitoring-7f2917","本地音乐目录与监控"),
         crate::i18n::text("ui-watch-folders-for-changes-and-rebuild-the-lo-e13b56", "目录变化自动增量同步；必要时可重建本地索引"),
         div().flex().flex_col().gap_4().child(list).child(
@@ -1545,7 +1636,8 @@ fn directories_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoEle
                     cx.listener(|this, _, _, cx| this.reset_library_index(cx)),
                 )),
         ),
-    )
+    );
+    div().flex().flex_col().gap_4().child(storage).child(music).into_any_element()
 }
 
 fn online_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoElement {
@@ -1625,6 +1717,7 @@ fn appearance_group(app: &MusicApp, cx: &mut Context<MusicApp>) -> impl IntoElem
             .flex()
             .flex_col()
             .gap_4()
+            .child(interface_preferences(app, cx))
             .child(toggle_row(
                 crate::i18n::text("ui-floating-player-bar-0ea989","悬浮播放条"),
                 crate::i18n::text("ui-float-the-player-bar-away-from-the-window-ed-b09e0a", "改用与窗口边缘分离的播放条；关闭后保留原版布局"),
@@ -1742,6 +1835,7 @@ fn card(title: &str, subtitle: &str, content: impl IntoElement) -> impl IntoElem
 fn label_block(title: &str, subtitle: impl Into<SharedString>) -> impl IntoElement {
     let subtitle = subtitle.into();
     div()
+        .when(cfg!(target_os = "android"), |label| label.min_w(px(0.0)))
         .flex()
         .flex_col()
         .gap_0p5()
@@ -1769,6 +1863,7 @@ fn step_row(
         .items_center()
         .justify_between()
         .gap_5()
+        .when(cfg!(target_os = "android"), |row| row.flex_col().items_start().gap_2())
         .child(label_block(title, subtitle.to_owned()))
         .child(
             div()
@@ -1853,7 +1948,7 @@ fn step_button(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .size(px(26.0))
+        .size(px(if cfg!(target_os = "android") { 44.0 } else { 26.0 }))
         .flex()
         .items_center()
         .justify_center()

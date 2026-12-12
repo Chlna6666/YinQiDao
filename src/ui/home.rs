@@ -1,10 +1,13 @@
-use std::collections::HashSet;
+pub(super) mod discovery;
+
+use std::{cell::{Cell, RefCell}, collections::HashSet};
 
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, ElementId, IntoElement, ObjectFit, SharedString, WeakEntity, div, img, linear_color_stop,
-    linear_gradient, point, prelude::*, px, rgb,
+    Animation, AnimationExt as _, AnimationProperty, AnimationSpec, Context, Easing,
+    ElementId, IntoElement, ObjectFit, SharedString, WeakEntity, div, img, linear_color_stop,
+    linear_gradient, point, prelude::*, px,
 };
 use lucide_gpui::icon;
 
@@ -60,6 +63,95 @@ impl HomeLibrarySummary {
 }
 
 pub(super) const FEATURE_CARD_COUNT: usize = 6;
+
+/// Account-scoped startup presentation only. No saved playlists, credentials,
+/// playable streams, or authorization flags are taken from the snapshot.
+pub(crate) struct CachedHomePreview {
+    daily: std::sync::Arc<[crate::plugin::abi::RemoteTrack]>,
+    playlists: Vec<crate::plugin::abi::CollectionRecommendationItem>,
+    new_tracks: Vec<crate::plugin::abi::RemoteTrack>,
+}
+
+impl CachedHomePreview {
+    pub(super) fn from_catalog(catalog: crate::online_cache::WarmCatalog) -> Option<Self> {
+        if catalog.daily_tracks.is_empty()
+            && catalog.recommended_playlists.is_empty()
+            && catalog.new_tracks.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            daily: catalog.daily_tracks.into(),
+            playlists: catalog.recommended_playlists,
+            new_tracks: catalog.new_tracks,
+        })
+    }
+
+    pub(super) fn cover_urls(&self) -> Vec<String> {
+        let urls = self.daily.iter().take(6).filter_map(|track| track.cover_url.as_ref())
+            .chain(self.playlists.iter().take(5).filter_map(|entry| entry.collection.artwork_url.as_ref()))
+            .chain(self.new_tracks.first().and_then(|track| track.cover_url.as_ref()));
+        let mut unique = HashSet::new();
+        urls.filter(|url| !url.is_empty() && unique.insert(*url)).cloned().collect()
+    }
+}
+
+impl MusicApp {
+    fn home_daily_tracks(&self) -> &std::sync::Arc<[crate::plugin::abi::RemoteTrack]> {
+        self.home_cache_preview.as_ref()
+            .map_or(&self.online_daily_tracks, |preview| &preview.daily)
+    }
+
+    fn home_playlists(&self) -> &[crate::plugin::abi::CollectionRecommendationItem] {
+        self.home_cache_preview.as_ref()
+            .map_or(self.online_playlists.as_slice(), |preview| &preview.playlists)
+    }
+
+    fn home_new_tracks(&self) -> &[crate::plugin::abi::RemoteTrack] {
+        self.home_cache_preview.as_ref()
+            .map_or(self.online_new_tracks.as_slice(), |preview| &preview.new_tracks)
+    }
+
+    fn home_catalog_controls_ready(&self) -> bool {
+        self.online_authenticated && self.home_cache_preview.is_none()
+    }
+
+}
+
+#[derive(Default)]
+pub(super) struct CoverFades {
+    slots: RefCell<[Option<(String, Instant)>; FEATURE_CARD_COUNT]>,
+    active: Cell<bool>,
+}
+
+impl CoverFades {
+    fn opacity(&self, index: usize, url: &str, now: Instant, reduced: bool) -> f32 {
+        let mut slots = self.slots.borrow_mut();
+        let slot = &mut slots[index];
+        if slot.as_ref().is_none_or(|(current, _)| current != url) {
+            *slot = Some((url.to_owned(), if reduced { now - theme::DURATION_STANDARD } else { now }));
+        }
+        let Some((_, started)) = slot else { return 1.0 };
+        if reduced {
+            *started = now - theme::DURATION_STANDARD;
+            return 1.0;
+        }
+        let progress = now.saturating_duration_since(*started).as_secs_f32()
+            / theme::DURATION_STANDARD.as_secs_f32();
+        if progress < 1.0 {
+            self.active.set(true);
+        }
+        theme::ease_out_cubic(progress.clamp(0.0, 1.0))
+    }
+
+    pub(super) fn take_active(&self) -> bool {
+        self.active.replace(false)
+    }
+}
+const CAROUSEL_CARD_WIDTH: f32 = 168.0;
+const FEATURE_CARD_HEIGHT: f32 = 200.0;
+const FEATURE_CAPTION_HEIGHT: f32 = 76.0;
+const PLAYLIST_CAPTION_HEIGHT: f32 = 64.0;
 const CAROUSEL_GAP: f32 = 16.0;
 const CAROUSEL_GUTTER: f32 = 36.0;
 const CAROUSEL_MOTION: Duration = Duration::from_millis(260);
@@ -100,6 +192,10 @@ struct CarouselGeometry {
 
 impl CarouselGeometry {
     fn new(width: f32, card: f32, count: usize) -> Self {
+        if cfg!(target_os = "android") {
+            let card = card.min((width * 0.46).max(1.0));
+            return Self { card, step: card + CAROUSEL_GAP, viewport: width.max(1.0), last: 0 };
+        }
         let viewport = (width - 2.0 * CAROUSEL_GUTTER).max(0.0);
         let fit = ((viewport + CAROUSEL_GAP) / (card + CAROUSEL_GAP)).floor() as usize;
         // Show whole cards only, rather than inviting interaction with a sliver.
@@ -118,54 +214,106 @@ impl CarouselGeometry {
     }
 }
 
+fn lock_android_scroll_axis<E: gpui::Styled>(mut element: E) -> E {
+    if cfg!(target_os = "android") {
+        element.style().restrict_scroll_to_axis = Some(true);
+    }
+    element
+}
+
 pub(super) fn render<V: 'static>(
     app: &MusicApp,
     view: &WeakEntity<MusicApp>,
     cx: &gpui::Context<V>,
     catalog: &HomeLibrarySummary,
+    cover_fades: &CoverFades,
     page_width: f32,
     now: Instant,
 ) -> gpui::AnyElement {
     let has_online_plugin = app.has_online_plugins;
     let is_authenticated = app.online_authenticated;
-    let has_online_content = !app.online_daily_tracks.is_empty()
-        || !app.online_playlists.is_empty()
-        || !app.online_new_tracks.is_empty();
-
-    let mut home = div()
+    let restoring = app.home_restoring_provider.is_some() && !is_authenticated;
+    let padding = if cfg!(target_os = "android") { 16.0 } else { 32.0 };
+    let width = (page_width - 2.0 * padding).max(0.0);
+    let mut home = lock_android_scroll_axis(div()
         .id("home-scroll")
         .size_full()
         .overflow_y_scroll()
         .track_scroll(&app.home_scroll)
         .flex()
         .flex_col()
-        .p_8()
+        .p(px(padding))
         .gap_8()
-        .child(header(app, view));
+        .when(cfg!(target_os = "android"), |content| content.pt(px(8.0)).gap_5())
+        .children((!cfg!(target_os = "android") || app.home_restoring_provider.is_some()
+            || app.home_sources.len() >= 2 || (has_online_plugin && !is_authenticated))
+            .then(|| header(app, view))));
 
-    if has_online_plugin && is_authenticated {
-        // 在线服务已登录：优先显示在线音乐推荐
+    if cfg!(target_os = "android") && !app.tracks.is_empty() && app.home_source_filter.is_none() {
+        home = home.child(mobile_recent_section(app, view));
+    }
+
+    if has_online_plugin && (is_authenticated || restoring) {
+        let feed = discovery::HomeFeed::new(app);
         home = home
-            .child(discover_feature_cards(app, view, cx, (page_width - 64.0).max(0.0), now))
-            .children(recommended_playlists_section(app, view, cx, (page_width - 64.0).max(0.0), now))
-            .children(daily_recommended_tracks_section(app, view, cx));
+            .children(discover_feature_cards(app, view, cx, cover_fades, &feed, width, now))
+            .children(recommended_playlists_section(app, view, cx, width, now, &feed))
+            .children(daily_recommended_tracks_section(app, view, cx, &feed));
 
-        if !app.tracks.is_empty() {
+        if app.home_source_filter.is_none() && !app.tracks.is_empty() {
             home = home.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_8()
-                    .child(stats_overview(catalog))
-                    .child(featured_albums_section(app, view, catalog))
-                    .child(recent_tracks_section(app, view)),
+                    .children((!cfg!(target_os = "android")).then(|| stats_overview(catalog)))
+                    .child(featured_albums_section(app, view, catalog, width))
+                    .children((!cfg!(target_os = "android")).then(|| recent_tracks_section(app, view))),
             );
-        } else if !has_online_content && !app.online_recommendations_loading {
-            home = home.child(empty_state(app, view));
+        } else if !feed.has_content() && !feed.loading {
+            let message = if app.online_recommendations_failed && app.home_source_filter.is_none() {
+                crate::i18n::text("home-source-refresh-failed", "推荐加载失败，稍后可以重试。")
+            } else {
+                crate::i18n::text("home-source-empty", "此来源暂无推荐。")
+            };
+            let weak = view.clone();
+            home = home.child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(180.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .text_center()
+                    .child(themed_icon(icon!(list_music), 32.0, text_tertiary().into()))
+                    .child(div().text_sm().text_color(text_secondary()).child(message))
+                    .child(
+                        div()
+                            .id("retry-home-recommendations")
+                            .cursor_pointer()
+                            .min_h(px(44.0))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(ACCENT_RED)
+                            .child(themed_icon(icon!(refresh_cw), 14.0, ACCENT_RED.into()))
+                            .child(crate::i18n::text("home-source-retry", "重新加载"))
+                            .on_click(move |_, _, cx| {
+                                let _ = weak.update(cx, |app, cx| app.refresh_discovery(true, cx));
+                            }),
+                    ),
+            );
         }
     } else if has_online_plugin && !is_authenticated {
         // 在线服务可用但未登录：提供登录引导卡片与本地音乐展示
-        home = home.child(login_invitation_card(view));
+        if !cfg!(target_os = "android") {
+            home = home.child(login_invitation_card(view));
+        }
 
         if !app.tracks.is_empty() {
             home = home.child(
@@ -173,9 +321,9 @@ pub(super) fn render<V: 'static>(
                     .flex()
                     .flex_col()
                     .gap_8()
-                    .child(stats_overview(catalog))
-                    .child(featured_albums_section(app, view, catalog))
-                    .child(recent_tracks_section(app, view)),
+                    .children((!cfg!(target_os = "android")).then(|| stats_overview(catalog)))
+                    .child(featured_albums_section(app, view, catalog, width))
+                    .children((!cfg!(target_os = "android")).then(|| recent_tracks_section(app, view))),
             );
         } else {
             home = home.child(empty_state(app, view));
@@ -188,9 +336,9 @@ pub(super) fn render<V: 'static>(
                     .flex()
                     .flex_col()
                     .gap_8()
-                    .child(stats_overview(catalog))
-                    .child(featured_albums_section(app, view, catalog))
-                    .child(recent_tracks_section(app, view)),
+                    .children((!cfg!(target_os = "android")).then(|| stats_overview(catalog)))
+                    .child(featured_albums_section(app, view, catalog, width))
+                    .children((!cfg!(target_os = "android")).then(|| recent_tracks_section(app, view))),
             );
         } else {
             home = home.child(empty_state(app, view));
@@ -202,8 +350,12 @@ pub(super) fn render<V: 'static>(
         .group("home-scroll")
         .relative()
         .size_full()
-        .child(home)
-        .child(home_scrollbar(app, view))
+        .child(home.when(cfg!(target_os = "android"), |content| {
+            // Keep the final item reachable above the overlaid transport.
+            content.child(div().flex_none().h(px(super::control_glass::MOBILE_CAPSULE_RESERVE)))
+        }))
+        .children((!cfg!(target_os = "android")).then(|| home_scrollbar(app, view)))
+        .children(app.home_source_menu.then(|| source_menu(app, view)))
         .into_any_element()
 }
 
@@ -356,7 +508,8 @@ fn login_invitation_card(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
         .id("home-login-card")
         .w_full()
         .flex_none()
-        .p_6()
+        .when(cfg!(target_os = "android"), |el| el.p_4())
+        .when(!cfg!(target_os = "android"), |el| el.p_6())
         .rounded_2xl()
         .bg(theme::bg_card())
         .border_1()
@@ -365,8 +518,11 @@ fn login_invitation_card(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
         .items_center()
         .justify_between()
         .gap_6()
+        .when(cfg!(target_os = "android"), |el| el.flex_col().items_start().gap_3())
         .child(
             div()
+                .min_w(px(0.0))
+                .when(cfg!(target_os = "android"), |el| el.w_full())
                 .flex()
                 .items_center()
                 .gap_4()
@@ -385,6 +541,8 @@ fn login_invitation_card(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
                 )
                 .child(
                     div()
+                        .min_w(px(0.0))
+                        .when(cfg!(target_os = "android"), |el| el.flex_1())
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -403,7 +561,7 @@ fn login_invitation_card(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
                         ),
                 ),
         )
-        .child(
+        .children((!cfg!(target_os = "android")).then(|| {
             div()
                 .id("home-login-card-btn")
                 .flex_none()
@@ -431,31 +589,26 @@ fn login_invitation_card(view: &WeakEntity<MusicApp>) -> gpui::AnyElement {
                     app_listener(view, |this, _, _, cx| {
                         this.open_modal(crate::ui::components::modal::GlobalModal::ServiceAuth, cx);
                     }),
-                ),
-        )
+                )
+        }))
         .into_any_element()
 }
 
-fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
-    let greeting = current_time_greeting();
-    let platform_name = available_platform_routes(app)
-        .into_iter()
-        .find(|(route, _)| {
-            app.online_route.as_ref().is_some_and(|current| {
-                current.plugin_id == route.plugin_id
-                    && current.provider_id == route.provider_id
-                    && current.account_id == route.account_id
-            })
-        })
-        .map(|(_, label)| label)
-        .unwrap_or_else(|| "在线音乐".to_string());
+fn home_online_loading(app: &MusicApp) -> bool {
+    app.online_recommendations_loading || app.home_restoring_provider.is_some()
+}
 
+fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
+    let greeting = crate::i18n::text("home-source-discover-title", "发现音乐");
     div()
+        .when(cfg!(target_os = "android"), |row| row.w_full().min_w(px(0.0)).justify_end())
         .flex()
         .items_center()
-        .justify_between()
-        .child(
+        .when(!cfg!(target_os = "android") || app.home_restoring_provider.is_some(), |row| row.justify_between())
+        .gap_4()
+        .children((!cfg!(target_os = "android") || app.home_restoring_provider.is_some()).then(||
             div()
+                .when(cfg!(target_os = "android"), |title| title.flex_1().min_w(px(0.0)))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -467,16 +620,22 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                         .child(greeting),
                 )
                 .child(div().text_sm().text_color(text_secondary()).child(
-                    if app.has_online_plugins && app.online_authenticated {
-                        if app.online_recommendations_loading {
-                            format!("正在同步{platform_name}每日推荐与个性化歌单…")
-                        } else if !app.online_daily_tracks.is_empty()
-                            || !app.online_playlists.is_empty()
-                        {
-                            format!("{platform_name}推荐已同步 · 畅享高品质音乐")
-                        } else {
-                            "畅享海量云端曲库与每日个性化推荐".to_string()
-                        }
+                    if let Some(provider) = &app.home_restoring_provider {
+                        crate::i18n::format_dynamic(
+                            if app.home_cache_preview.is_some() {
+                                "home-cached-provider"
+                            } else {
+                                "home-restoring-provider"
+                            },
+                            &egpui::MessageArguments::new().with("provider", provider.as_str()),
+                            || if app.home_cache_preview.is_some() {
+                                format!("{provider} · 上次推荐")
+                            } else {
+                                format!("正在恢复{provider}会话…")
+                            },
+                        )
+                    } else if app.has_online_plugins && app.online_authenticated {
+                         crate::i18n::text("home-source-discover-subtitle", "探索为你推荐的音乐").to_owned()
                     } else if app.scan_in_progress {
                         "正在高速扫描音乐目录元数据…".to_string()
                     } else if app.has_online_plugins {
@@ -485,15 +644,16 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                         "本地音乐库 · 离线畅享高品质音乐".to_string()
                     },
                 )),
-        )
+        ))
         .child(
             div()
+                .when(cfg!(target_os = "android"), |actions| actions.flex_none())
                 .flex()
                 .items_center()
                 .gap_3()
                 .children(platform_switcher(app, view))
                 .children(
-                    (app.has_online_plugins && !app.online_authenticated).then(|| {
+                    (app.has_online_plugins && !app.online_authenticated && app.home_restoring_provider.is_none()).then(|| {
                         div()
                             .id("home-login-header")
                             .flex()
@@ -530,109 +690,124 @@ fn header(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
                 ),
         )
 }
-fn available_platform_routes(app: &MusicApp) -> Vec<(PluginRoute, String)> {
-    let Ok(services) = crate::plugin::accounts::service_summaries() else {
-        return app
-            .online_route
-            .clone()
-            .map(|route| (route, "当前平台".to_string()))
-            .into_iter()
-            .collect();
-    };
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct PlatformSource {
+    pub route: PluginRoute,
+    pub label: String,
+}
+
+pub(super) fn route_identity(route: &PluginRoute) -> (String, String, String) {
+    (route.plugin_id.clone(), route.provider_id.clone(), route.account_id.clone())
+}
+
+impl PlatformSource {
+    pub(super) fn key(&self) -> (String, String) {
+        (self.route.plugin_id.clone(), self.route.provider_id.clone())
+    }
+
+    pub(super) fn matches(&self, route: &PluginRoute) -> bool {
+        self.route.plugin_id == route.plugin_id
+            && self.route.provider_id == route.provider_id
+            && self.route.account_id == route.account_id
+    }
+}
+
+pub(super) fn platform_sources(
+    services: &[crate::plugin::accounts::PluginServiceSummary],
+    primary: Option<&PluginRoute>,
+) -> Vec<PlatformSource> {
+    use crate::plugin::accounts::PluginAccountSessionStatus as State;
     let mut routes = Vec::new();
-    for service in services.into_iter().filter(|service| service.enabled) {
-        for provider in service.providers {
-            for account in &provider.accounts {
-                if account.state
-                    != crate::plugin::accounts::PluginAccountSessionStatus::Authenticated
-                {
-                    continue;
-                }
-                let label = if provider.accounts.len() > 1 {
-                    format!("{} · {}", provider.display_name, account.display_name)
-                } else {
-                    provider.display_name.clone()
-                };
-                routes.push((
-                    PluginRoute {
+    for service in services.iter().filter(|service| service.enabled) {
+        for provider in &service.providers {
+            let account = provider.accounts.iter().filter(|account| account.state == State::Authenticated)
+                .max_by_key(|account| {
+                    let primary = primary.is_some_and(|r| r.plugin_id == service.plugin_id &&
+                        r.provider_id == provider.provider_id && r.account_id == account.account_id);
+                    (primary, account.is_default, account.priority)
+                });
+            if let Some(account) = account {
+                routes.push(PlatformSource {
+                    route: PluginRoute {
                         plugin_id: service.plugin_id.clone(),
                         provider_id: provider.provider_id.clone(),
                         account_id: account.account_id.clone(),
                         priority: account.priority,
                         is_default: account.is_default,
                     },
-                    label,
-                ));
+                    label: provider.display_name.clone(),
+                });
             }
         }
     }
-    routes.sort_by(|left, right| left.1.cmp(&right.1));
-    routes.dedup_by(|left, right| left.1 == right.1);
-    if routes.is_empty()
-        && let Some(route) = &app.online_route
-    {
-        routes.push((route.clone(), "当前平台".to_string()));
-    }
+    routes.sort_by(|a,b| a.label.cmp(&b.label));
     routes
 }
 
 fn platform_switcher(app: &MusicApp, view: &WeakEntity<MusicApp>) -> Option<gpui::AnyElement> {
-    if !app.online_authenticated {
+    if app.home_sources.len() < 2 {
         return None;
     }
-    let routes = available_platform_routes(app);
-    if routes.is_empty() {
-        return None;
-    }
-    let current = app.online_route.as_ref();
-    Some(
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .children(routes.into_iter().map(|(route, label)| {
-                let active = current.is_some_and(|current| {
-                    current.plugin_id == route.plugin_id
-                        && current.provider_id == route.provider_id
-                        && current.account_id == route.account_id
-                });
-                let route = route.clone();
-                div()
-                    .id(SharedString::from(format!(
-                        "home-platform-{}-{}",
-                        route.provider_id, route.account_id
-                    )))
-                    .px_3()
-                    .py_1p5()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(if active {
-                        theme::accent_red_muted()
-                    } else {
-                        theme::bg_card().into()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        theme::accent_red_border()
-                    } else {
-                        border_card().into()
-                    })
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if active { ACCENT_RED } else { text_secondary() })
-                    .hover(|style| style.bg(theme::accent_red_active()))
-                    .transition(press_transition())
-                    .child(label)
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        app_listener(view, move |this, _, _, cx| {
-                            this.switch_online_route(route.clone(), cx);
-                        }),
-                    )
-                    .into_any_element()
-            }))
-            .into_any_element(),
-    )
+    let label = app.home_sources.iter()
+        .find(|source| app.home_source_filter.as_ref().is_some_and(|key| *key == source.key()))
+        .map(|source| source.label.clone())
+        .unwrap_or_else(|| crate::i18n::text("home-source-all", "全部").to_owned());
+    Some(div()
+        .id("home-source-selector")
+        .flex().flex_none().items_center().gap_2()
+        .h(px(32.0)).px_3().rounded_lg()
+        .cursor_pointer().border_1().border_color(border_card())
+        .text_sm().text_color(text_primary()).bg(theme::bg_card())
+        .transition(press_transition())
+        .hover(|s| s.bg(theme::bg_hover()))
+        .active(|s| s.scale(theme::PRESS_STANDARD))
+        .child(label)
+        .child(themed_icon(icon!(chevron_down), 14.0, text_secondary().into()))
+        .on_click(app_listener(view, |app, _, _, cx| {
+            cx.stop_propagation();
+            app.toggle_home_sources(cx);
+        }))
+        .into_any_element())
+}
+
+fn source_menu(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
+    let options = std::iter::once((None, crate::i18n::text("home-source-all", "全部").to_owned()))
+        .chain(app.home_sources.iter().map(|source| (Some(source.key()), source.label.clone())));
+    let top = (80.0 + f32::from(app.home_scroll.offset().y)).max(8.0);
+    let options = div().id("home-source-options").w(px(168.0)).max_h(px(240.0)).overflow_y_scroll()
+        .flex().flex_col().gap_1().p_1p5().rounded_xl().when(crate::ui::theme::BOX_SHADOWS_ENABLED, |element| element.shadow_lg())
+        .bg(theme::bg_card()).border_1().border_color(border_card())
+        .children(options.enumerate().map(|(index, (key, label))| {
+            let selected = key == app.home_source_filter;
+            div().id(("home-source-option", index)).flex().flex_none().items_center().justify_between()
+                .h(px(32.0)).px_2p5().rounded_md().cursor_pointer().text_sm()
+                .text_color(if selected { ACCENT_RED } else { text_primary() })
+                .hover(|style| style.bg(theme::bg_hover()))
+                .child(label)
+                .children(selected.then(|| themed_icon(icon!(check), 14.0, ACCENT_RED.into())))
+                .on_click(app_listener(view, move |app, _, _, cx| {
+                    cx.stop_propagation();
+                    app.select_home_source(key.clone(), cx);
+                }))
+        }));
+    let options = if theme::prefers_reduced_motion() {
+        options.into_any_element()
+    } else {
+        options.with_animation(
+            ElementId::NamedInteger(SharedString::new_static("home-filter-reveal"), app.home_source_menu_epoch),
+            Animation::from_spec(AnimationSpec::new(theme::DURATION_POPOVER).ease(Easing::OutCubic))
+                .with_property(AnimationProperty::opacity(0.0, 1.0)),
+            |element, _| element,
+        ).into_any_element()
+    };
+    div()
+        .absolute().inset_0()
+        .child(div().id("home-source-dismiss").absolute().inset_0().occlude()
+            .on_mouse_down(gpui::MouseButton::Left, app_listener(view, |app, _, _, cx| {
+                cx.stop_propagation();
+                app.toggle_home_sources(cx);
+            })))
+        .child(div().id("home-source-menu").absolute().top(px(top)).right(px(32.0)).occlude().child(options))
 }
 
 fn format_play_count(score: Option<f32>) -> String {
@@ -667,358 +842,109 @@ fn discover_feature_cards<V: 'static>(
     app: &MusicApp,
     view: &WeakEntity<MusicApp>,
     cx: &gpui::Context<V>,
+    cover_fades: &CoverFades,
+    feed: &discovery::HomeFeed<'_>,
     width: f32,
     now: Instant,
-) -> impl IntoElement {
-    let route = app
-        .online_route
-        .clone()
-        .unwrap_or_else(|| fallback_online_route(app));
-
-    // Card 1: 每日推荐
-    let card1_subtitle = if let Some(track) = app.online_daily_tracks.first() {
-        format!("每日推荐 | 从 [{}] 听起", track.title)
-    } else {
-        "每日 6:00 更新 · 专属精选".to_string()
-    };
-    let card1_cover = app
-        .online_daily_tracks
-        .first()
-        .and_then(|t| t.cover_url.as_deref());
-    let card1_tracks = app.online_daily_tracks.clone();
-    let card1_route = route.clone();
-
-    // Card 2: 心动模式
-    let card2_cover = app
-        .online_daily_tracks
-        .get(1)
-        .and_then(|t| t.cover_url.as_deref());
-    let card2_track = app
-        .online_daily_tracks
-        .get(1)
-        .cloned()
-        .or_else(|| app.online_daily_tracks.first().cloned());
-    let card2_route = route.clone();
-    let card2_track_rc = card2_track.clone();
-    let card2_route_rc = card2_route.clone();
-
-    // Card 3: 私人雷达
-    let card3_subtitle = if let Some(pl) = app.online_playlists.first() {
-        format!("今天《{}》爱不释耳", pl.collection.title)
-    } else {
-        "发掘你的专属音乐".to_string()
-    };
-    let card3_cover = app
-        .online_playlists
-        .first()
-        .and_then(|pl| pl.collection.artwork_url.as_deref());
-    let card3_title = app
-        .online_playlists
-        .first()
-        .map(|pl| pl.collection.title.clone())
-        .unwrap_or_else(|| "私人雷达".to_string());
-    let card3_collection = app
-        .online_playlists
-        .first()
-        .map(|pl| pl.collection.source.clone());
-    let card3_route = route.clone();
-    let card3_col_rc = card3_collection.clone();
-    let card3_route_rc = card3_route.clone();
-    let card3_title_rc = card3_title.clone();
-    let card3_sub_rc = card3_subtitle.clone();
-    let card3_cov_rc = card3_cover.map(String::from);
-
-    // Card 4: 私人漫游
-    let card4_cover = app
-        .online_daily_tracks
-        .get(2)
-        .and_then(|t| t.cover_url.as_deref());
-    let card4_track = app
-        .online_daily_tracks
-        .get(2)
-        .cloned()
-        .or_else(|| app.online_new_tracks.first().cloned());
-    let card4_route = route.clone();
-    let card4_track_rc = card4_track.clone();
-    let card4_route_rc = card4_route.clone();
-
-    // Card 5: 新歌速递
-    let card5_subtitle = if let Some(track) = app.online_new_tracks.first() {
-        format!("最新《{}》新鲜出炉", track.title)
-    } else {
-        "精选最新上线新歌".to_string()
-    };
-    let card5_cover = app
-        .online_new_tracks
-        .first()
-        .and_then(|t| t.cover_url.as_deref());
-    let card5_track = app.online_new_tracks.first().cloned();
-    let card5_route = route.clone();
-    let card5_track_rc = card5_track.clone();
-    let card5_route_rc = card5_route.clone();
-
-    // Card 6: 歌单精选
-    let card6_subtitle = if let Some(pl) = app.online_playlists.get(1) {
-        format!("热门《{}》超高人气", pl.collection.title)
-    } else {
-        "超十万用户正在收听".to_string()
-    };
-    let card6_cover = app
-        .online_playlists
-        .get(1)
-        .and_then(|pl| pl.collection.artwork_url.as_deref());
-    let card6_title = app
-        .online_playlists
-        .get(1)
-        .map(|pl| pl.collection.title.clone())
-        .unwrap_or_else(|| "精选歌单".to_string());
-    let card6_collection = app
-        .online_playlists
-        .get(1)
-        .map(|pl| pl.collection.source.clone());
-    let card6_route = route.clone();
-    let card6_col_rc = card6_collection.clone();
-    let card6_route_rc = card6_route.clone();
-    let card6_title_rc = card6_title.clone();
-    let card6_sub_rc = card6_subtitle.clone();
-    let card6_cov_rc = card6_cover.map(String::from);
-
-    // One horizontal track, moved by the renderer-owned compositor. The
-    // viewport clips off-screen cards without nesting a wheel scroller inside
-    // the vertically scrolling home page.
-    let geometry = CarouselGeometry::new(width, 168.0, FEATURE_CARD_COUNT);
-    let cards = div()
-        .id("discover-feature-cards")
-        .flex()
-        .flex_none()
-        .gap_4()
-        .child(feature_card(
-            app,
-            0,
-            geometry.card,
-            now,
-            "每日推荐",
-            card1_subtitle,
-            icon!(calendar_heart),
-            card1_cover,
-            (rgb(0x3a1c1c), rgb(0x6b2222)),
-            view,
-            cx,
-            move |this, cx| {
-                if !card1_tracks.is_empty() {
-                    this.play_online_playlist_track_shared(
-                        card1_route.clone(),
-                        "每日歌曲推荐".into(),
-                        card1_tracks.clone(),
-                        0,
-                        cx,
-                    );
+) -> Option<gpui::AnyElement> {
+    use discovery::FeatureContent;
+    let features = feed.features();
+    if features.is_empty() && !feed.loading {
+        return None;
+    }
+    let loading = features.is_empty();
+    let count = if loading { FEATURE_CARD_COUNT } else { features.len() };
+    let geometry = CarouselGeometry::new(width, CAROUSEL_CARD_WIDTH, count);
+    let mut cards = div().id("discover-feature-cards").flex().flex_none().gap_4();
+    if loading {
+        for _ in 0..count {
+            cards = cards.child(div().flex_none().w(px(geometry.card)).h(px(FEATURE_CARD_HEIGHT))
+                .rounded(px(theme::RADIUS_XL)).bg(theme::bg_card()));
+        }
+    }
+    for (index, feature) in features {
+        let (title, badge) = match index {
+            0 => (crate::i18n::text("home-feature-daily", "每日推荐"), icon!(calendar_heart)),
+            1 | 3 => (crate::i18n::text("home-feature-song", "为你推荐"), icon!(music)),
+            2 | 5 => (crate::i18n::text("home-source-playlists", "推荐歌单"), icon!(list_music)),
+            _ => (crate::i18n::text("home-feature-new", "新歌速递"), icon!(sparkles)),
+        };
+        let (name, artwork, preview, collection) = match feature.content {
+            FeatureContent::Daily(tracks) => (&tracks[0].title, tracks[0].cover_url.as_deref(), tracks, None),
+            FeatureContent::Song { track, preview } => (&track.title, track.cover_url.as_deref(), preview, None),
+            FeatureContent::Playlist(item) => (
+                &item.collection.title,
+                item.collection.artwork_url.as_deref(),
+                &[][..],
+                Some(&item.collection.source),
+            ),
+        };
+        let route = feature.feed.route.as_ref().clone();
+        let action = match feature.content {
+            FeatureContent::Daily(tracks) => FeatureAction::Daily(
+                if std::ptr::eq(tracks, app.home_daily_tracks().as_ref()) {
+                    app.home_daily_tracks().clone()
                 } else {
-                    this.refresh_online_recommendations(cx);
-                }
+                    tracks.to_vec().into()
+                },
+            ),
+            FeatureContent::Song { track, .. } => FeatureAction::Song(track.clone()),
+            FeatureContent::Playlist(item) => FeatureAction::Playlist(item.collection.source.clone()),
+        };
+        let menu_action = action.clone();
+        let menu_route = route.clone();
+        let play_route = route.clone();
+        let play_name = name.clone();
+        let menu_name = name.clone();
+        let menu_cover = artwork.map(str::to_owned);
+        let label = feed.mixed.then(|| feature.feed.label.to_owned());
+        let menu_label = label.clone().unwrap_or_default();
+        let fallback = (theme::bg_card(), theme::bg_canvas());
+        cards = cards.child(feature_card(
+            app, cover_fades, index, geometry.card, now, title, name.clone(), label,
+            badge, artwork, fallback, route, preview, collection, view, cx,
+            move |this, cx| match &action {
+                FeatureAction::Daily(tracks) => this.play_online_playlist_track_shared(
+                    play_route.clone(), title.into(), tracks.clone(), 0, cx,
+                ),
+                FeatureAction::Song(track) => this.play_online_remote_track(
+                    play_route.clone(), track.clone(), cx,
+                ),
+                FeatureAction::Playlist(collection) => this.load_and_play_online_playlist(
+                    play_route.clone(), collection.clone(), play_name.clone(), cx,
+                ),
             },
             move |this, pos, cx| {
-                this.open_context_menu(
-                    pos,
-                    "每日推荐".into(),
-                    crate::ui::components::modal::ContextMenuTarget::DailyRecommendations,
-                    cx,
-                );
-            },
-        ))
-        .child(feature_card(
-            app,
-            1,
-            geometry.card,
-            now,
-            "心动模式",
-            "你的红心歌曲和更多相似推荐".to_string(),
-            icon!(heart),
-            card2_cover,
-            (rgb(0x3b1120), rgb(0x701a38)),
-            view,
-            cx,
-            move |this, cx| {
-                if let Some(track) = card2_track.clone() {
-                    this.play_online_remote_track(card2_route.clone(), track, cx);
-                } else {
-                    this.refresh_online_recommendations(cx);
-                }
-            },
-            move |this, pos, cx| {
-                if let Some(track) = card2_track_rc.clone() {
-                    this.open_context_menu(
-                        pos,
-                        track.title.clone(),
-                        crate::ui::components::modal::ContextMenuTarget::OnlineTrack {
-                            route: card2_route_rc.clone(),
-                            track,
-                        },
-                        cx,
-                    );
-                }
-            },
-        ))
-        .child(feature_card(
-            app,
-            2,
-            geometry.card,
-            now,
-            "私人雷达",
-            card3_subtitle,
-            icon!(radio),
-            card3_cover,
-            (rgb(0x23193d), rgb(0x43286e)),
-            view,
-            cx,
-            move |this, cx| {
-                if let Some(col) = card3_collection.clone() {
-                    this.load_and_play_online_playlist(
-                        card3_route.clone(),
-                        col,
-                        card3_title.clone(),
-                        cx,
-                    );
-                } else {
-                    this.refresh_online_recommendations(cx);
-                }
-            },
-            move |this, pos, cx| {
-                if let Some(col) = card3_col_rc.clone() {
-                    this.open_context_menu(
-                        pos,
-                        card3_title_rc.clone(),
-                        crate::ui::components::modal::ContextMenuTarget::OnlinePlaylist {
-                            route: card3_route_rc.clone(),
-                            collection: col,
-                            title: card3_title_rc.clone(),
-                            subtitle: card3_sub_rc.clone(),
-                            cover_url: card3_cov_rc.clone(),
-                        },
-                        cx,
-                    );
-                }
-            },
-        ))
-        .child(feature_card(
-            app,
-            3,
-            geometry.card,
-            now,
-            "私人漫游",
-            "开启无限漫游随心听".to_string(),
-            icon!(compass),
-            card4_cover,
-            (rgb(0x13283d), rgb(0x1e486b)),
-            view,
-            cx,
-            move |this, cx| {
-                if let Some(track) = card4_track.clone() {
-                    this.play_online_remote_track(card4_route.clone(), track, cx);
-                } else {
-                    this.refresh_online_recommendations(cx);
-                }
-            },
-            move |this, pos, cx| {
-                if let Some(track) = card4_track_rc.clone() {
-                    this.open_context_menu(
-                        pos,
-                        track.title.clone(),
-                        crate::ui::components::modal::ContextMenuTarget::OnlineTrack {
-                            route: card4_route_rc.clone(),
-                            track,
-                        },
-                        cx,
-                    );
-                }
-            },
-        ))
-        .child(feature_card(
-            app,
-            4,
-            geometry.card,
-            now,
-            "新歌速递",
-            card5_subtitle,
-            icon!(sparkles),
-            card5_cover,
-            (rgb(0x3a2912), rgb(0x6e4819)),
-            view,
-            cx,
-            move |this, cx| {
-                if let Some(track) = card5_track.clone() {
-                    this.play_online_remote_track(card5_route.clone(), track, cx);
-                } else {
-                    this.refresh_online_recommendations(cx);
-                }
-            },
-            move |this, pos, cx| {
-                if let Some(track) = card5_track_rc.clone() {
-                    this.open_context_menu(
-                        pos,
-                        track.title.clone(),
-                        crate::ui::components::modal::ContextMenuTarget::OnlineTrack {
-                            route: card5_route_rc.clone(),
-                            track,
-                        },
-                        cx,
-                    );
-                }
-            },
-        ))
-        .child(feature_card(
-            app,
-            5,
-            geometry.card,
-            now,
-            "精选歌单",
-            card6_subtitle,
-            icon!(list_music),
-            card6_cover,
-            (rgb(0x123227), rgb(0x1d5c47)),
-            view,
-            cx,
-            move |this, cx| {
-                if let Some(col) = card6_collection.clone() {
-                    this.load_and_play_online_playlist(
-                        card6_route.clone(),
-                        col,
-                        card6_title.clone(),
-                        cx,
-                    );
-                } else {
-                    this.refresh_online_recommendations(cx);
-                }
-            },
-            move |this, pos, cx| {
-                if let Some(col) = card6_col_rc.clone() {
-                    this.open_context_menu(
-                        pos,
-                        card6_title_rc.clone(),
-                        crate::ui::components::modal::ContextMenuTarget::OnlinePlaylist {
-                            route: card6_route_rc.clone(),
-                            collection: col,
-                            title: card6_title_rc.clone(),
-                            subtitle: card6_sub_rc.clone(),
-                            cover_url: card6_cov_rc.clone(),
-                        },
-                        cx,
-                    );
-                }
+                use crate::ui::components::modal::ContextMenuTarget;
+                let target = match &menu_action {
+                    FeatureAction::Daily(tracks) => ContextMenuTarget::DailyRecommendations {
+                        route: menu_route.clone(),
+                        tracks: tracks.clone(),
+                    },
+                    FeatureAction::Song(track) => ContextMenuTarget::OnlineTrack {
+                        route: menu_route.clone(),
+                        track: track.clone(),
+                    },
+                    FeatureAction::Playlist(collection) => ContextMenuTarget::OnlinePlaylist {
+                        route: menu_route.clone(),
+                        collection: collection.clone(),
+                        title: menu_name.clone(),
+                        subtitle: menu_label.clone(),
+                        cover_url: menu_cover.clone(),
+                    },
+                };
+                this.open_context_menu(pos, menu_name.clone(), target, cx);
             },
         ));
+    }
+    Some(render_carousel(app, view, &geometry, cards, now, false))
+}
 
-    let max_index = geometry.last;
-    let current = app.home_carousel_index.min(max_index);
-    div()
-        .id("discover-feature-carousel")
-        .w_full()
-        .flex_none()
-        .flex()
-        .items_center()
-        .child(carousel_slot(current > 0, "home-feature-prev", false, max_index, false, view))
-        .child(geometry.track("home-feature-viewport", 200.0, cards, app.home_carousel_motion, now))
-        .child(carousel_slot(current < max_index, "home-feature-next", true, max_index, false, view))
+#[derive(Clone)]
+enum FeatureAction {
+    Daily(std::sync::Arc<[crate::plugin::abi::RemoteTrack]>),
+    Song(crate::plugin::abi::RemoteTrack),
+    Playlist(crate::plugin::abi::MediaCollectionRef),
 }
 
 fn carousel_slot(
@@ -1026,12 +952,14 @@ fn carousel_slot(
     id: &'static str,
     forward: bool,
     max_index: usize,
+    artwork_height: f32,
     playlists: bool,
     view: &WeakEntity<MusicApp>,
 ) -> impl IntoElement {
     let parent = view.clone();
     div()
         .w(px(CAROUSEL_GUTTER))
+        .h(px(artwork_height))
         .flex_none()
         .flex()
         .items_center()
@@ -1078,16 +1006,56 @@ fn carousel_slot(
         )
 }
 
+fn feature_artwork<V: 'static>(
+    url: &str,
+    index: usize,
+    fades: &CoverFades,
+    now: Instant,
+    allow_fetch: bool,
+    cx: &gpui::Context<V>,
+) -> Option<gpui::AnyElement> {
+    if url.trim().is_empty() {
+        return None;
+    }
+    let Some(bytes) = image_cache::get_cached(url) else {
+        if allow_fetch {
+            image_cache::request_remote_image(url, cx.weak_entity(), cx);
+        }
+        return None;
+    };
+    // Use the page-owned clock, not an element mount. Unrelated recommendation
+    // updates may recreate the subtree, but must never replay this fade.
+    // Mobile does not repaint the feed on a per-cover fade clock while swiping.
+    let mobile = cfg!(target_os = "android");
+    let alpha = fades.opacity(index, url, now, mobile || theme::prefers_reduced_motion());
+    let art = img(image_cache::encoded_png(bytes))
+        .absolute()
+        .inset_0()
+        .size_full()
+        .object_fit(ObjectFit::Cover)
+        .opacity(alpha);
+    Some(if mobile {
+        art.render_to_bounds().id("home-feature-artwork").into_any_element()
+    } else {
+        art.into_any_element()
+    })
+}
+
 fn feature_card<V, F, R>(
     app: &MusicApp,
+    cover_fades: &CoverFades,
     index: usize,
     card_width: f32,
     now: Instant,
     title: &'static str,
     subtitle: String,
+    source_label: Option<String>,
     badge_icon: &'static str,
     cover_url: Option<&str>,
     fallback_gradient: (gpui::Rgba, gpui::Rgba),
+    route: PluginRoute,
+    preview: &[crate::plugin::abi::RemoteTrack],
+    collection: Option<&crate::plugin::abi::MediaCollectionRef>,
     view: &WeakEntity<MusicApp>,
     cx: &gpui::Context<V>,
     on_click: F,
@@ -1098,54 +1066,27 @@ where
     F: Fn(&mut MusicApp, &mut Context<MusicApp>) + 'static,
     R: Fn(&mut MusicApp, gpui::Point<gpui::Pixels>, &mut Context<MusicApp>) + 'static,
 {
-    let bg_element = if let Some(url) = cover_url {
-        image_cache::render_remote_cover_fill(Some(url), 0.0, cx)
-    } else {
-        div()
-            .absolute()
-            .inset_0()
-            .bg(linear_gradient(
-                135.0,
-                linear_color_stop(fallback_gradient.0, 0.0),
-                linear_color_stop(fallback_gradient.1, 1.0),
-            ))
-            .into_any_element()
-    };
+    let interactive = app.home_catalog_controls_ready();
+    let bg_element = div()
+        .absolute()
+        .inset_0()
+        .bg(linear_gradient(
+            135.0,
+            linear_color_stop(fallback_gradient.0, 0.0),
+            linear_color_stop(fallback_gradient.1, 1.0),
+        ))
+        .children(cover_url.and_then(|url| feature_artwork(url, index, cover_fades, now, interactive, cx)));
     let hovered = app.home_feature_hovered == Some(index);
     let face = app.home_feature_motion[index].sample(now).clamp(0.0, 1.0);
     // Only one text face is visible at a time; the photo never moves.
     let base_alpha = (1.0 - 2.0 * face).clamp(0.0, 1.0);
     let preview_alpha = (2.0 * face - 1.0).clamp(0.0, 1.0);
-    let route = app
-        .online_route
-        .clone()
-        .unwrap_or_else(|| fallback_online_route(app));
-    let mut preview_tracks = match index {
-        0 | 1 | 3 => app
-            .online_daily_tracks
-            .iter()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>(),
-        4 => app
-            .online_new_tracks
-            .iter()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
+    let preview_collection = collection.cloned();
+    let preview_tracks = if let Some(collection) = collection {
+        app.feature_preview(&route, collection).unwrap_or_default()
+    } else {
+        preview
     };
-    if preview_tracks.is_empty()
-        && let Some(tracks) = app.feature_preview(index)
-    {
-        preview_tracks = tracks.to_vec();
-    }
-    let preview_collection = match index {
-        2 => app.online_playlists.first(),
-        5 => app.online_playlists.get(1),
-        _ => None,
-    }
-    .map(|item| item.collection.source.clone());
     let preview_route = route.clone();
 
     let mut card = div()
@@ -1153,12 +1094,16 @@ where
         .relative()
         .flex_none()
         .w(px(card_width))
-        .h(px(200.0))
+        .h(px(FEATURE_CARD_HEIGHT))
         .rounded(px(theme::RADIUS_XL))
         .overflow_hidden()
-        .cursor_pointer()
+        .when(interactive, |card| card.cursor_pointer())
         .transition(press_transition())
         .on_hover(app_listener(view, move |this, hovered: &bool, _, cx| {
+            // Android touch must never open the desktop hover preview mid-pan.
+            if cfg!(target_os = "android") || !interactive || !this.home_catalog_controls_ready() {
+                return;
+            }
             let next = if *hovered {
                 Some(index)
             } else if this.home_feature_hovered == Some(index) {
@@ -1170,22 +1115,23 @@ where
                 if next == Some(index)
                     && let Some(collection) = preview_collection.clone()
                 {
-                    this.ensure_feature_preview(index, preview_route.clone(), collection, cx);
+                    this.ensure_feature_preview(preview_route.clone(), collection, cx);
                 }
                 cx.notify();
             }
         }))
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            app_listener(view, move |this, _, _, cx| {
+        .on_click(app_listener(view, move |this, _, _, cx| {
+            if interactive && this.home_catalog_controls_ready() {
                 on_click(this, cx);
-            }),
-        )
+            }
+        }))
         .on_mouse_down(
             gpui::MouseButton::Right,
             app_listener(view, move |this, _, window, cx| {
-                let pos = window.mouse_position();
-                on_right_click(this, pos, cx);
+                if interactive && this.home_catalog_controls_ready() {
+                    let pos = window.mouse_position();
+                    on_right_click(this, pos, cx);
+                }
             }),
         )
         .child(
@@ -1227,8 +1173,14 @@ where
                         .left_0()
                         .right_0()
                         .opacity(base_alpha)
+                        .h(px(FEATURE_CAPTION_HEIGHT))
+                        .overflow_hidden()
+                        .flex().flex_col().gap_0p5()
                         .p_2p5()
                         .bg(dark::scrim(0.65))
+                        .children(source_label.map(|label|
+                            div().text_size(px(11.0)).text_color(dark::white(0.72)).truncate().child(label)
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -1272,7 +1224,7 @@ where
                     .line_clamp(1)
                     .child(subtitle),
             );
-        for track in preview_tracks {
+        for track in preview_tracks.iter().take(3) {
             let play_route = route.clone();
             let play_track = track.clone();
             content = content.child(
@@ -1318,7 +1270,11 @@ where
         card = card.child(overlay.child(content));
     }
 
-    card
+    card.when(interactive, |card| {
+        card.children(super::touch_feedback::layer(
+            ("home-feature", index), theme::RADIUS_XL, dark::scrim(0.18),
+        ))
+    })
 }
 
 fn recommended_playlists_section<V: 'static>(
@@ -1327,31 +1283,30 @@ fn recommended_playlists_section<V: 'static>(
     cx: &gpui::Context<V>,
     width: f32,
     now: Instant,
+    feed: &discovery::HomeFeed<'_>,
 ) -> Option<gpui::AnyElement> {
-    let provider_labels = crate::plugin::management::provider_display_labels();
-    if app.online_playlists.is_empty() && !app.online_recommendations_loading {
+    let items = feed.playlists(8);
+    let loading = feed.loading;
+    if items.is_empty() && !loading {
         return None;
     }
-
-    let route = app
-        .online_route
-        .clone()
-        .unwrap_or_else(|| fallback_online_route(app));
+    let count = if items.is_empty() { 8 } else { items.len() };
+    let geometry = CarouselGeometry::new(width, CAROUSEL_CARD_WIDTH, count);
 
     let mut grid = div().flex().flex_none().gap_4();
+    let interactive = app.home_catalog_controls_ready();
 
-    if app.online_playlists.is_empty() && app.online_recommendations_loading {
+    if items.is_empty() && loading {
         for _ in 0..8 {
             grid = grid.child(
                 div()
-                    .w(px(150.0))
-                    .h(px(190.0))
+                    .w(px(geometry.card))
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(
                         div()
-                            .size(px(150.0))
+                            .size(px(geometry.card))
                             .rounded_xl()
                             .bg(theme::bg_canvas())
                             .border_1()
@@ -1371,16 +1326,16 @@ fn recommended_playlists_section<V: 'static>(
             );
         }
     } else {
-        for item in app.online_playlists.iter().take(8) {
+        for (index, (source, item)) in items.into_iter().enumerate() {
             let collection_ref = item.collection.source.clone();
-            let route_clone = route.clone();
+            let route_clone = source.route.as_ref().clone();
             let cover_url = item.collection.artwork_url.as_deref();
             let title = item.collection.title.clone();
             let subtitle = item
                 .collection
                 .subtitle
                 .clone()
-                .unwrap_or_else(|| "网易云音乐".to_string());
+                .unwrap_or_else(|| source.label.to_owned());
             let score_str = format_play_count(item.score);
 
             let title_play = title.clone();
@@ -1390,31 +1345,34 @@ fn recommended_playlists_section<V: 'static>(
             let col_menu = collection_ref.clone();
             let route_menu = route_clone.clone();
 
-            let source_label = crate::ui::components::source_chip::provider_label_for(
-                &provider_labels,
-                &item.collection.source.provider_id,
-            );
+            let source_label = feed.mixed.then_some(source.label);
             grid = grid.child(
                 div()
-                    .w(px(150.0))
+                    .id(("home-recommended-playlist", index))
+                    .w(px(geometry.card))
                     .flex()
                     .flex_col()
                     .cursor_pointer()
-                    .hover(|s| s.scale(theme::HOVER_SCALE))
+                    .when(!cfg!(target_os = "android"), |card| {
+                        card.hover(|s| s.scale(theme::HOVER_SCALE))
+                    })
                     .transition(press_transition())
                     .child(
                         div()
-                            .size(px(150.0))
+                            .size(px(geometry.card))
                             .rounded_xl()
                             .relative()
                             .overflow_hidden()
                             .border_1()
                             .border_color(border_card())
-                            .child(image_cache::render_remote_cover(
-                                cover_url, 150.0, 150.0, 12.0, cx,
+                            .child(image_cache::render_remote_cover_scoped(
+                                cover_url, geometry.card, geometry.card, 12.0, interactive,
+                                Some("home-playlist-artwork"), cx,
                             ))
-                            .child(
-                                div()
+                            .when(interactive, |cover| cover.children(super::touch_feedback::layer(
+                                ("home-playlist", index), 12.0, dark::scrim(0.18),
+                            )))
+                            .children(item.score.filter(|score| score.is_finite() && *score > 0.0).map(|_| div()
                                     .absolute()
                                     .top_2()
                                     .right_2()
@@ -1432,13 +1390,12 @@ fn recommended_playlists_section<V: 'static>(
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(TEXT_WHITE)
                                             .child(score_str),
-                                    ),
-                            ),
+                                    ))),
                     )
                     .child(
                         div()
                             .mt_2()
-                            .w(px(150.0))
+                            .w(px(geometry.card))
                             .flex()
                             .flex_col()
                             .gap_0p5()
@@ -1447,37 +1404,30 @@ fn recommended_playlists_section<V: 'static>(
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(text_primary())
+                                    .h(px(34.0))
                                     .line_clamp(2)
                                     .child(title),
-                            )
-                            .children(
-                                source_label
-                                    .map(|label| crate::ui::components::source_chip(&label)),
                             ),
                     )
                     .child(
                         div()
                             .mt_0p5()
-                            .w(px(150.0))
+                            .w(px(geometry.card))
                             .text_xs()
                             .text_color(text_tertiary())
                             .truncate()
-                            .child(subtitle),
+                            .child(source_label.map_or(subtitle, str::to_owned)),
                     )
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        app_listener(view, move |this, _, _, cx| {
-                            this.load_and_play_online_playlist(
-                                route_clone.clone(),
-                                collection_ref.clone(),
-                                title_play.clone(),
-                                cx,
-                            );
-                        }),
-                    )
+                    .on_click(app_listener(view, move |this, _, _, cx| {
+                        if !interactive || !this.home_catalog_controls_ready() { return; }
+                        this.load_and_play_online_playlist(
+                            route_clone.clone(), collection_ref.clone(), title_play.clone(), cx,
+                        );
+                    }))
                     .on_mouse_down(
                         gpui::MouseButton::Right,
                         app_listener(view, move |this, _, window, cx| {
+                            if !interactive || !this.home_catalog_controls_ready() { return; }
                             let mouse_pos = window.mouse_position();
                             this.open_context_menu(
                                 mouse_pos,
@@ -1497,103 +1447,68 @@ fn recommended_playlists_section<V: 'static>(
         }
     }
 
-    Some(
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(text_primary())
-                                    .child("推荐歌单"),
-                            )
-                            .child(themed_icon(icon!(chevron_right), 18.0, text_primary().into())),
-                    )
-                    .child(
-                        div()
-                            .size(px(28.0))
-                            .rounded_full()
-                            .hover(|s| s.bg(theme::bg_hover()))
-                            .transition(theme::hover_transition())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .child(themed_icon(icon!(refresh_cw), 15.0, text_secondary().into()))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                app_listener(view, |this, _, _, cx| {
-                                    this.refresh_online_recommendations(cx);
-                                }),
-                            ),
-                    ),
-            )
-            .child(playlist_carousel(app, view, grid, width, now))
-            .into_any_element(),
-    )
+    Some(div().w_full().flex().flex_col().gap_3()
+        .child(div().pl(px(CAROUSEL_GUTTER)).child(section_title(crate::i18n::text("home-source-playlists", "推荐歌单"))))
+        .child(render_carousel(app, view, &geometry, grid.id("home-playlist-cards"), now, true))
+        .into_any_element())
 }
 
-fn playlist_carousel(
+fn section_title(label: &'static str) -> impl IntoElement {
+    div().text_size(px(17.0)).font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(text_primary()).child(label)
+}
+
+fn render_carousel(
     app: &MusicApp,
     view: &WeakEntity<MusicApp>,
-    cards: gpui::Div,
-    width: f32,
+    geometry: &CarouselGeometry,
+    cards: gpui::Stateful<gpui::Div>,
     now: Instant,
-) -> impl IntoElement {
-    let count = if app.online_playlists.is_empty() && app.online_recommendations_loading {
-        8
+    playlist: bool,
+) -> gpui::AnyElement {
+    let artwork_height = if playlist { geometry.card } else { FEATURE_CARD_HEIGHT };
+    let height = artwork_height + if playlist { PLAYLIST_CAPTION_HEIGHT } else { 0.0 };
+    let (id, viewport, prev, next, index, motion) = if playlist {
+        ("home-playlist-carousel", "home-playlist-viewport", "home-playlist-prev",
+            "home-playlist-next", app.home_playlist_index, app.home_playlist_motion)
     } else {
-        app.online_playlists.len().min(8)
+        ("discover-feature-carousel", "home-feature-viewport", "home-feature-prev",
+            "home-feature-next", app.home_carousel_index, app.home_carousel_motion)
     };
-    let cards = cards.id("home-playlist-cards");
-    let geometry = CarouselGeometry::new(width, 150.0, count);
-    let current = app.home_playlist_index.min(geometry.last);
-    div()
-        .id("home-playlist-carousel")
-        .w_full()
-        .flex_none()
-        .flex()
-        .items_center()
-        .child(carousel_slot(current > 0, "home-playlist-prev", false, geometry.last, true, view))
-        .child(geometry.track("home-playlist-viewport", 232.0, cards, app.home_playlist_motion, now))
-        .child(carousel_slot(current < geometry.last, "home-playlist-next", true, geometry.last, true, view))
+    if cfg!(target_os = "android") {
+        return lock_android_scroll_axis(div().id(viewport)
+            .w_full().h(px(height)).flex_none().flex().overflow_x_scroll().child(cards))
+            .into_any_element();
+    }
+    let current = index.min(geometry.last);
+    div().id(id).w_full().flex_none().flex().items_start()
+        .child(carousel_slot(current > 0, prev, false, geometry.last, artwork_height, playlist, view))
+        .child(geometry.track(viewport, height, cards, motion, now))
+        .child(carousel_slot(current < geometry.last, next, true, geometry.last, artwork_height, playlist, view))
+        .into_any_element()
 }
 
 fn daily_recommended_tracks_section<V: 'static>(
     app: &MusicApp,
     view: &WeakEntity<MusicApp>,
     cx: &gpui::Context<V>,
+    feed: &discovery::HomeFeed<'_>,
 ) -> Option<gpui::AnyElement> {
-    if app.online_daily_tracks.is_empty() && !app.online_recommendations_loading {
+    let tracks = feed.tracks(12);
+    let loading = feed.loading;
+    if tracks.is_empty() && !loading {
         return None;
     }
 
-    let route = app
-        .online_route
-        .clone()
-        .unwrap_or_else(|| fallback_online_route(app));
-
     let mut track_grid = div().w_full().flex().flex_wrap().gap_3();
+    let interactive = app.home_catalog_controls_ready();
 
-    if app.online_daily_tracks.is_empty() && app.online_recommendations_loading {
+    if tracks.is_empty() && loading {
         for _ in 0..6 {
             track_grid = track_grid.child(
                 div()
                     .flex_1()
-                    .min_w(px(320.0))
+                    .min_w(px(248.0))
                     .max_w(px(460.0))
                     .h(px(60.0))
                     .flex()
@@ -1601,9 +1516,7 @@ fn daily_recommended_tracks_section<V: 'static>(
                     .px_3()
                     .py_2()
                     .rounded_xl()
-                    .bg(theme::bg_card())
-                    .border_1()
-                    .border_color(border_card())
+
                     .gap_3()
                     .child(div().size(px(44.0)).rounded_lg().bg(theme::bg_canvas()))
                     .child(
@@ -1631,9 +1544,9 @@ fn daily_recommended_tracks_section<V: 'static>(
         }
     }
 
-    for track in app.online_daily_tracks.iter().take(12) {
+    for (index, (source, track)) in tracks.into_iter().enumerate() {
         let remote_track = track.clone();
-        let route_clone = route.clone();
+        let route_clone = source.route.as_ref().clone();
         let cover_url = track.cover_url.as_deref();
         let title = track.title.clone();
         let artist_line = if !track.album.is_empty() {
@@ -1649,21 +1562,23 @@ fn daily_recommended_tracks_section<V: 'static>(
 
         track_grid = track_grid.child(
             div()
+                .id(("home-recommended-track", index))
+                .relative()
                 .flex_1()
-                .min_w(px(320.0))
+                .min_w(px(248.0))
                 .max_w(px(460.0))
                 .h(px(60.0))
                 .flex()
                 .items_center()
-                .justify_between()
+                .gap_2()
                 .px_3()
                 .py_2()
                 .rounded_xl()
-                .bg(theme::bg_card())
-                .border_1()
-                .border_color(border_card())
-                .hover(|s| s.bg(theme::bg_hover()).border_color(ACCENT_RED))
+                .when(!cfg!(target_os = "android"), |row| row.hover(|style| style.bg(theme::bg_hover())))
                 .transition(press_transition())
+                .when(interactive, |row| row.children(super::touch_feedback::layer(
+                    ("home-recommended-track", index), theme::RADIUS_XL, theme::bg_hover(),
+                )))
                 .cursor_pointer()
                 .child(
                     div()
@@ -1672,8 +1587,9 @@ fn daily_recommended_tracks_section<V: 'static>(
                         .gap_3()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(image_cache::render_remote_cover(
-                            cover_url, 44.0, 44.0, 8.0, cx,
+                        .child(image_cache::render_remote_cover_scoped(
+                            cover_url, 44.0, 44.0, 8.0, interactive,
+                            Some("home-track-artwork"), cx,
                         ))
                         .child(
                             div()
@@ -1684,36 +1600,37 @@ fn daily_recommended_tracks_section<V: 'static>(
                                 .gap(px(1.0))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(text_primary())
-                                                .truncate()
-                                                .child(title),
-                                        )
-                                        .child(
-                                            div()
-                                                .px_1()
-                                                .py_0p5()
-                                                .rounded(px(theme::RADIUS_SM))
-                                                .bg(theme::accent_red_soft())
-                                                .border_1()
-                                                .border_color(theme::accent_red_soft_border())
-                                                .text_color(ACCENT_RED)
-                                                .text_xs()
-                                                .child("SQ"),
-                                        ),
+                                        .w_full()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(text_primary())
+                                        .truncate()
+                                        .child(title),
                                 )
                                 .child(
                                     div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
                                         .text_xs()
-                                        .text_color(text_secondary())
-                                        .truncate()
-                                        .child(artist_line),
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .text_color(text_secondary())
+                                                .truncate()
+                                                .child(artist_line),
+                                        )
+                                        .children(feed.mixed.then(|| {
+                                            div()
+                                                .flex_none()
+                                                .max_w(px(64.0))
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .text_color(text_tertiary())
+                                                .child(source.label.to_owned())
+                                        })),
                                 ),
                         ),
                 )
@@ -1721,32 +1638,19 @@ fn daily_recommended_tracks_section<V: 'static>(
                     div()
                         .flex()
                         .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .size(px(26.0))
-                                .rounded_full()
-                                .bg(theme::accent_red_muted())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(themed_icon(icon!(play), 13.0, ACCENT_RED.into())),
-                        )
-                        .child(div().text_xs().text_color(text_tertiary()).child(duration)),
+                        .flex_none()
+                        .gap_1p5()
+                        .child(themed_icon(icon!(play), 13.0, text_secondary().into()))
+                        .child(div().w(px(34.0)).text_right().text_xs().text_color(text_tertiary()).child(duration)),
                 )
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    app_listener(view, move |this, _, _, cx| {
-                        this.play_online_remote_track(
-                            route_clone.clone(),
-                            remote_track.clone(),
-                            cx,
-                        );
-                    }),
-                )
+                .on_click(app_listener(view, move |this, _, _, cx| {
+                    if !interactive || !this.home_catalog_controls_ready() { return; }
+                    this.play_online_remote_track(route_clone.clone(), remote_track.clone(), cx);
+                }))
                 .on_mouse_down(
                     gpui::MouseButton::Right,
                     app_listener(view, move |this, _, window, cx| {
+                        if !interactive || !this.home_catalog_controls_ready() { return; }
                         let pos = window.mouse_position();
                         this.open_context_menu(
                             pos,
@@ -1762,12 +1666,98 @@ fn daily_recommended_tracks_section<V: 'static>(
         );
     }
 
-    let first_track = app.online_daily_tracks.first().cloned();
-    let play_all_route = route.clone();
+    Some(div().w_full().flex().flex_col().gap_3()
+        .child(section_title(crate::i18n::text("home-source-tracks", "推荐歌曲")))
+        .child(track_grid)
+        .into_any_element())
+}
 
-    Some(
+fn stats_overview(catalog: &HomeLibrarySummary) -> impl IntoElement {
+    div().w_full().flex().justify_center().child(
         div()
             .w_full()
+            .max_w(px(720.0))
+            .flex()
+            .gap_3()
+            .child(stat_badge("歌曲总计", format!("{} 首", catalog.track_count), icon!(music)))
+            .child(stat_badge("已收录专辑", format!("{} 张", catalog.album_count), icon!(disc_3)))
+            .child(stat_badge("艺术家", format!("{} 位", catalog.artist_count), icon!(users_round))),
+    )
+}
+
+fn stat_badge(label: &'static str, value: String, icon: &'static str) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .h(px(76.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .rounded_xl()
+        .bg(theme::bg_card())
+        .border_1()
+        .border_color(border_card())
+        .child(
+            div()
+                .max_w_full()
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .child(themed_icon(icon, 14.0, ACCENT_RED.into()))
+                .child(div().min_w(px(0.0)).truncate().text_xs().text_color(text_secondary()).child(label)),
+        )
+        .child(
+            div()
+                .max_w_full()
+                .px_2()
+                .truncate()
+                .text_lg()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(text_primary())
+                .child(value),
+        )
+}
+
+fn album_grid_geometry(width: f32) -> (f32, f32) {
+    const MIN_CARD: f32 = 132.0;
+    const MAX_CARD: f32 = 188.0;
+    let columns = (((width + CAROUSEL_GAP) / (MIN_CARD + CAROUSEL_GAP)) as usize).clamp(1, 4);
+    let gaps = CAROUSEL_GAP * (columns - 1) as f32;
+    // Whole logical pixels leave no fractional overflow at a column breakpoint.
+    let card = ((width - gaps) / columns as f32).floor().clamp(1.0, MAX_CARD);
+    (card * columns as f32 + gaps, card)
+}
+
+fn featured_albums_section(
+    app: &MusicApp,
+    view: &WeakEntity<MusicApp>,
+    catalog: &HomeLibrarySummary,
+    width: f32,
+) -> impl IntoElement {
+    let (grid_width, card_size) = if cfg!(target_os = "android") {
+        (width, (width * 0.44).clamp(1.0, 202.0))
+    } else {
+        album_grid_geometry(width)
+    };
+    let mut grid = lock_android_scroll_axis(div()
+        .id("home-local-album-rail")
+        .w_full().flex()
+        .when(cfg!(target_os = "android"), |rail| rail.overflow_x_scroll())
+        .when(!cfg!(target_os = "android"), |grid| grid.flex_wrap().justify_center())
+        .gap(px(CAROUSEL_GAP)));
+    for track_index in catalog.featured_indices.into_iter().flatten() {
+        if let Some(track) = app.tracks.get(track_index) {
+            grid = grid.child(album_card(track, app, view, card_size));
+        }
+    }
+
+    div().w_full().flex().justify_center().child(
+        div()
+            .w(px(grid_width))
             .flex()
             .flex_col()
             .gap_3()
@@ -1778,214 +1768,37 @@ fn daily_recommended_tracks_section<V: 'static>(
                     .justify_between()
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(text_primary())
-                                    .child("每日推荐歌曲"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(text_secondary())
-                                    .child("基于你的音乐品味每日更新 · 精选高保真原声"),
-                            ),
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(text_primary())
+                            .child("精选与专辑推荐"),
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("home-play-all-daily")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .px_4()
-                                    .py_1p5()
-                                    .rounded_full()
-                                    .bg(ACCENT_RED)
-                                    .text_color(TEXT_WHITE)
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.90))
-                                    .transition(press_transition())
-                                    .child(themed_icon(icon!(play), 14.0, TEXT_WHITE.into()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .child("播放全部"),
-                                    )
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Left,
-                                        app_listener(view, move |this, _, _, cx| {
-                                            if let Some(track) = first_track.clone() {
-                                                this.play_online_remote_track(
-                                                    play_all_route.clone(),
-                                                    track,
-                                                    cx,
-                                                );
-                                            }
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("home-view-all-daily")
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_full()
-                                    .bg(theme::bg_canvas())
-                                    .border_1()
-                                    .border_color(border_card())
-                                    .text_color(text_primary())
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme::bg_hover()))
-                                    .transition(press_transition())
-                                    .child(themed_icon(icon!(eye), 13.0, text_secondary().into()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .child("查看列表"),
-                                    )
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Left,
-                                        app_listener(view, |this, _, _, cx| {
-                                            this.show_daily_recommendations_playlist(cx);
-                                        }),
-                                    ),
-                            ),
+                            .text_xs()
+                            .text_color(text_tertiary())
+                            .child("点击卡片畅享整张专辑"),
                     ),
             )
-            .child(track_grid)
-            .into_any_element(),
+            .child(grid),
     )
 }
 
-fn stats_overview(catalog: &HomeLibrarySummary) -> impl IntoElement {
-    let track_count = catalog.track_count;
-    let album_count = catalog.album_count;
-    let artist_count = catalog.artist_count;
-
-    div()
-        .flex()
-        .items_center()
-        .gap_4()
-        .child(stat_badge(
-            "歌曲总计",
-            format!("{track_count} 首"),
-            icon!(music),
-        ))
-        .child(stat_badge(
-            "已收录专辑",
-            format!("{album_count} 张"),
-            icon!(disc_3),
-        ))
-        .child(stat_badge(
-            "艺术家",
-            format!("{artist_count} 位"),
-            icon!(users_round),
-        ))
-}
-
-fn stat_badge(label: &'static str, val: String, icon: &'static str) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .px_4()
-        .py_2p5()
-        .rounded_xl()
-        .bg(theme::bg_card())
-        .border_1()
-        .border_color(border_card())
-        .child(
-            div()
-                .size(px(32.0))
-                .rounded_lg()
-                .bg(theme::accent_red_muted())
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(themed_icon(icon, 16.0, ACCENT_RED.into())),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .child(div().text_xs().text_color(text_tertiary()).child(label))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(text_primary())
-                        .child(val),
-                ),
-        )
-}
-
-fn featured_albums_section(
-    app: &MusicApp,
-    view: &WeakEntity<MusicApp>,
-    catalog: &HomeLibrarySummary,
-) -> impl IntoElement {
-    let mut grid = div().flex().flex_wrap().gap_5();
-    for track_index in catalog.featured_indices.into_iter().flatten() {
-        if let Some(track) = app.tracks.get(track_index) {
-            grid = grid.child(album_card(track, app, view));
-        }
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(text_primary())
-                        .child("精选与专辑推荐"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(text_tertiary())
-                        .child("点击卡片畅享整张专辑"),
-                ),
-        )
-        .child(grid)
-}
-
-fn album_card(track: &Track, app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
+fn album_card(track: &Track, app: &MusicApp, view: &WeakEntity<MusicApp>, size: f32) -> impl IntoElement {
     let track_id = track.id;
     let artwork = app.artwork_display_bytes(track_id);
 
     let cover = if let Some(bytes) = artwork {
         img(image_cache::encoded_png(bytes))
             .render_to_bounds()
-            .size(px(150.0))
+            .size(px(size))
             .rounded_xl()
             .object_fit(ObjectFit::Cover)
             .into_any_element()
     } else {
         let (c1, c2) = elegant_gradient_for(track_id);
         div()
-            .size(px(150.0))
+            .size(px(size))
             .rounded_xl()
             .bg(linear_gradient(
                 135.0,
@@ -2001,7 +1814,7 @@ fn album_card(track: &Track, app: &MusicApp, view: &WeakEntity<MusicApp>) -> imp
 
     div()
         .id(SharedString::from(format!("home-album-card-{track_id}")))
-        .w(px(150.0))
+        .w(px(size))
         .flex_none()
         .flex()
         .flex_col()
@@ -2012,7 +1825,7 @@ fn album_card(track: &Track, app: &MusicApp, view: &WeakEntity<MusicApp>) -> imp
         .active(|s| s.scale(theme::PRESS_STANDARD))
         .child(
             div()
-                .size(px(150.0))
+                .size(px(size))
                 .rounded_xl()
                 .overflow_hidden()
                 .relative()
@@ -2066,6 +1879,28 @@ fn album_card(track: &Track, app: &MusicApp, view: &WeakEntity<MusicApp>) -> imp
             gpui::MouseButton::Left,
             app_listener(view, move |this, _, _, cx| this.play_track(track_id, cx)),
         )
+}
+
+fn mobile_recent_section(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
+    let recent: Vec<_> = app.recent_plays.iter()
+        .filter_map(|id| app.tracks.iter().find(|track| track.id == *id))
+        .take(3)
+        .collect();
+    let mut list = div().flex().flex_col().gap_1p5();
+    if recent.is_empty() {
+        for track in app.tracks.iter().take(3) {
+            list = list.child(track_row(track, app, view));
+        }
+        list
+    } else {
+        for track in recent {
+            list = list.child(track_row(track, app, view));
+        }
+        div().flex().flex_col().gap_2()
+            .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(crate::i18n::text("ui-recently-played-c35040", "最近播放")))
+            .child(list)
+    }
 }
 
 fn recent_tracks_section(app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
@@ -2170,7 +2005,7 @@ pub(super) fn track_row(
         } else {
             border_card().into()
         })
-        .hover(|s| s.bg(theme::bg_hover()))
+        .when(!cfg!(target_os = "android"), |row| row.hover(|style| style.bg(theme::bg_hover())))
         .transition(press_transition())
         .active(|s| s.scale(theme::PRESS_SUBTLE))
         .child(
@@ -2220,7 +2055,7 @@ pub(super) fn track_row(
                 .child(
                     div()
                         .id(SharedString::from(format!("home-add-queue-{track_id}")))
-                        .size(px(26.0))
+                        .size(px(if cfg!(target_os = "android") { 44.0 } else { 26.0 }))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2230,6 +2065,9 @@ pub(super) fn track_row(
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             app_listener(view, move |this, _, _, cx| {
+                                if cfg!(target_os = "android") {
+                                    cx.stop_propagation();
+                                }
                                 this.add_to_queue(track_id, cx);
                             }),
                         ),
@@ -2248,6 +2086,11 @@ pub(super) fn track_row(
 }
 
 fn empty_state(_app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement {
+    if cfg!(target_os = "android") {
+        return div().w_full().py_4().text_sm().text_color(text_secondary())
+            .child(crate::i18n::text("mobile-discover-empty", "本地歌曲在「我的」里管理。"))
+            .into_any_element();
+    }
     div()
         .w_full()
         .p_12()
@@ -2281,7 +2124,11 @@ fn empty_state(_app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement
             div()
                 .text_sm()
                 .text_color(text_secondary())
-                .child("选择一个包含音频的文件夹，音栖岛会自动提取元数据并建立本地音乐索引库"),
+                .child(if cfg!(target_os = "android") {
+                    "从系统文件选择器添加音频，音栖岛会把选中的文件收录到本地歌库。"
+                } else {
+                    "选择一个包含音频的文件夹，音栖岛会自动提取元数据并建立本地音乐索引库"
+                }),
         )
         .child(
             div()
@@ -2303,7 +2150,7 @@ fn empty_state(_app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("立即选择音乐目录"),
+                        .child(if cfg!(target_os = "android") { "选择音频文件" } else { "立即选择音乐目录" }),
                 )
                 .on_mouse_down(
                     gpui::MouseButton::Left,
@@ -2316,22 +2163,7 @@ fn empty_state(_app: &MusicApp, view: &WeakEntity<MusicApp>) -> impl IntoElement
                 .text_color(text_tertiary())
                 .child("全面支持 FLAC、WAV、APE、ALAC、MP3、M4A、AAC、OGG 等高保真无损格式"),
         )
-}
-
-fn current_time_greeting() -> &'static str {
-    use std::time::SystemTime;
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let hour = ((now + 8 * 3600) % 86400) / 3600;
-    if hour < 12 {
-        "早上好，开启今日动听旋律"
-    } else if hour < 18 {
-        "下午好，来一段惬意音乐时光"
-    } else {
-        "晚上好，让音乐为你卸下疲惫"
-    }
+        .into_any_element()
 }
 
 #[cfg(test)]
