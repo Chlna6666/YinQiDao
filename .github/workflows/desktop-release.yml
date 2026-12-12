@@ -1,34 +1,98 @@
-name: Desktop builds and releases
+name: Weekly and stable builds
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '23 19 * * 0' # Monday 03:23 Asia/Shanghai (UTC+8)
   push:
-    branches: [main]
     tags: ['v*']
-  pull_request:
-    branches: [main]
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'src/**'
-      - 'assets/**'
-      - 'build.rs'
-      - 'plugins/**'
-      - 'vendor/**'
-      - '.github/workflows/desktop-release.yml'
 
 permissions:
   contents: read
 
-# A main-branch build must be allowed to finish and publish its own SHA.
-# Only obsolete PR builds may be cancelled by subsequent commits.
 concurrency:
-  group: desktop-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: yinqidao-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  eligibility:
+    name: Check for releasable changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.gate.outputs.build }}
+      channel: ${{ steps.gate.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compare to last published release
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release_eligibility.py
+
+  android:
+    name: Verify the locally signed Android APK
+    needs: eligibility
+    if: needs.eligibility.outputs.channel == 'stable'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # draft release files are visible to release maintainers
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the Android assets from the unpublished release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          draft="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft) | [.tag_name, .id] | @tsv' | awk -F '	' -v tag="$GITHUB_REF_NAME" '$1 == tag {print $2}')"
+          [[ "$draft" =~ ^[0-9]+$ ]] || { echo 'Create one release draft for this tag and attach the signed Android APK first.'; exit 1; }
+          mkdir -p android-release
+          for file in YinQiDao-android-arm64-v8a.apk YinQiDao-android-arm64-v8a.apk.sha256; do
+            id="$(gh api "repos/$GITHUB_REPOSITORY/releases/$draft" --jq '.assets[] | [.name, .id] | @tsv' | awk -F '	' -v file="$file" '$1 == file {print $2}')"
+            [[ "$id" =~ ^[0-9]+$ ]] || { echo "Missing draft asset $file"; exit 1; }
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "android-release/$file"
+          done
+      - name: Verify release package and pinned signing certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            sdkmanager --install 'build-tools;36.0.0'
+          fi
+          expected="$(tr -d '[:space:]' < packaging/android/release-certificate.sha256)"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          cd android-release
+          apk=YinQiDao-android-arm64-v8a.apk
+          read -r checksum filename < "$apk.sha256"
+          [[ "$checksum" =~ ^[0-9a-f]{64}$ && "$filename" == "$apk" ]]
+          printf '%s  %s\n' "$checksum" "$filename" | sha256sum --strict --check -
+          "$tools/apksigner" verify --verbose --print-certs "$apk" > verification
+          actual="$(sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' verification)"
+          [[ "$actual" == "$expected" ]]
+          ! grep -qi 'certificate DN:.*Android Debug' verification
+          "$tools/aapt2" dump badging "$apk" > badging
+          [[ "$(head -n 1 badging)" == "package: name='io.yinqidao.app' versionCode="*"versionName='${GITHUB_REF_NAME#v}'"* ]]
+          ! grep -q '^application-debuggable' badging
+          unzip -Z1 "$apk" | grep -Fx 'lib/arm64-v8a/libyinqidao_android_host.so' > /dev/null
+          rm verification badging
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YinQiDao-android-arm64-v8a
+          path: android-release/*
+          if-no-files-found: error
+          retention-days: 30
+
   desktop:
-    needs: plugins
+    needs: [eligibility, android, plugins]
+    if: >-
+      ${{ always() && !cancelled() && needs.eligibility.outputs.build == 'true'
+          && needs.plugins.result == 'success'
+          && (needs.eligibility.outputs.channel == 'weekly' || needs.android.result == 'success') }}
     name: YinQiDao (${{ matrix.platform }})
     strategy:
       fail-fast: false
@@ -104,6 +168,10 @@ jobs:
           retention-days: 30
 
   plugins:
+    needs: [eligibility, android]
+    if: >-
+      ${{ always() && !cancelled() && needs.eligibility.outputs.build == 'true'
+          && (needs.eligibility.outputs.channel == 'weekly' || needs.android.result == 'success') }}
     name: Shared WASM plug-in (${{ matrix.plugin }})
     strategy:
       fail-fast: false
@@ -157,16 +225,19 @@ jobs:
           retention-days: 30
 
   github-release:
-    name: Publish Windows and Linux desktop release
-    needs: [desktop, plugins]
-    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+    name: Publish verified release
+    needs: [eligibility, desktop, plugins, android]
+    if: >-
+      ${{ always() && !cancelled() && needs.eligibility.outputs.build == 'true'
+          && needs.desktop.result == 'success' && needs.plugins.result == 'success'
+          && (needs.eligibility.outputs.channel == 'weekly' || needs.android.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Verify version for stable tagged release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Verify version for stable tag
+        if: needs.eligibility.outputs.channel == 'stable'
         shell: bash
         run: |
           python3 - <<'PY'
@@ -179,29 +250,35 @@ jobs:
           pattern: YinQiDao-*
           path: release-files
           merge-multiple: true
-      - name: Verify release payload
+      - name: Verify all expected release assets
+        env:
+          CHANNEL: ${{ needs.eligibility.outputs.channel }}
         shell: bash
         run: |
           set -euo pipefail
           cd release-files
-          for file in *.sha256; do sha256sum --check "$file"; done
-          test -s YinQiDao-windows-x64.zip
-          test -s YinQiDao-linux-x64.tar.gz
-          test -s YinQiDao-netease-plugin.zip
-          test -s YinQiDao-qqmusic-plugin.zip
-      - name: Publish stable tagged desktop release
-        if: startsWith(github.ref, 'refs/tags/v')
+          files=(YinQiDao-windows-x64.zip YinQiDao-linux-x64.tar.gz YinQiDao-netease-plugin.zip YinQiDao-qqmusic-plugin.zip)
+          if [[ "$CHANNEL" == stable ]]; then files+=(YinQiDao-android-arm64-v8a.apk); fi
+          for file in "${files[@]}"; do
+            test -s "$file"
+            test -s "$file.sha256"
+            sha256sum --strict --check "$file.sha256"
+          done
+      - name: Publish three-platform stable release
+        if: needs.eligibility.outputs.channel == 'stable'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" release-files/* --verify-tag --generate-notes --title "YinQiDao ${GITHUB_REF_NAME}"
-      - name: Publish main branch prerelease after verified build
-        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload "$GITHUB_REF_NAME" release-files/* --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest --title "YinQiDao $GITHUB_REF_NAME"
+      - name: Publish changed weekly build
+        if: needs.eligibility.outputs.channel == 'weekly'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
           short_sha="${GITHUB_SHA:0:8}"
-          gh release create "nightly-${short_sha}" release-files/* \
-            --target "${GITHUB_SHA}" --prerelease --generate-notes \
-            --title "YinQiDao nightly ${short_sha}"
+          gh release create "nightly-${short_sha}" release-files/* --target "$GITHUB_SHA" --prerelease --generate-notes --title "YinQiDao weekly ${short_sha}"
