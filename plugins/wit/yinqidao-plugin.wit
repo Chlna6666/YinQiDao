@@ -414,6 +414,15 @@ interface provider {
     report-playback: func(provider-id: string, account-id: string, signal: playback-signal) -> result<bool, string>;
 }
 
+/// Additive export. Hosts must still accept components implementing only music-plugin.
+world music-plugin-with-account-details {
+    include music-plugin;
+    use types.{user-profile};
+    /// profile, optional membership (active, optional tier, optional level, optional expiry date).
+    /// A missing membership is unknown, not a confirmed non-member.
+    export get-account-details: func(provider-id: string, account-id: string) -> result<tuple<user-profile, option<tuple<bool, option<string>, option<u32>, option<string>>>>, string>;
+}
+
 world music-plugin {
     import host;
     export provider;

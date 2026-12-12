@@ -528,6 +528,10 @@ fn validate_user_profile(route: &PluginRoute, profile: &UserProfile) -> Result<(
         profile.bio.as_deref(),
         MAX_PROFILE_BIO_BYTES,
     )?;
+    if let Some(membership) = &profile.membership {
+        validate_optional_text("membership tier", membership.tier.as_deref(), 64)?;
+        validate_optional_text("membership expiration", membership.expires_on.as_deref(), 32)?;
+    }
     Ok(())
 }
 

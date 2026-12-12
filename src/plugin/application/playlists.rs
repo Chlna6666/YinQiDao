@@ -47,7 +47,24 @@ impl PluginServiceFrontend {
     /// Each call still passes through the normal session/health/permit/deadline gates; guest output
     /// is bounded and validated before it reaches application/UI code.
     pub async fn playlists(&self, policy: &RoutingPolicy) -> Result<PluginPlaylistFanout> {
-        let plan = self.plan(ServiceKind::Playlists, policy)?;
+        self.playlists_for_routes(policy, None).await
+    }
+
+    pub(crate) async fn playlists_for_routes(
+        &self,
+        policy: &RoutingPolicy,
+        selected: Option<&[PluginRoute]>,
+    ) -> Result<PluginPlaylistFanout> {
+        let mut plan = self.plan(ServiceKind::Playlists, policy)?;
+        if let Some(selected) = selected {
+            plan.eligible_routes.retain(|route| {
+                selected.iter().any(|candidate| {
+                    route.plugin_id == candidate.plugin_id
+                        && route.provider_id == candidate.provider_id
+                        && route.account_id == candidate.account_id
+                })
+            });
+        }
         let clients = client::global().unwrap_or_else(client::initialize);
         let Some(client) = clients.client()? else {
             return Ok(PluginPlaylistFanout {
@@ -108,9 +125,7 @@ impl PluginServiceFrontend {
             match result {
                 Ok(playlists) => match validate_playlist_batch(&route, &playlists) {
                     Ok(()) => {
-                        if !playlists.is_empty() {
-                            batches.push((rank, PluginPlaylistBatch { route, playlists }));
-                        }
+                        batches.push((rank, PluginPlaylistBatch { route, playlists }));
                     }
                     Err(error) => failures.push(PluginCallFailure {
                         route,

@@ -1362,11 +1362,11 @@ async fn cleanup_temp_dir(path: PathBuf) {
     let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(path)).await;
 }
 
-pub fn initialize(base_dir: &Path) -> Arc<PluginStreamCache> {
+pub(crate) fn initialize(cache_root: &Path) -> Arc<PluginStreamCache> {
     PLUGIN_STREAM_CACHE
         .get_or_init(|| {
             Arc::new(PluginStreamCache::new(
-                base_dir.join("cache").join("plugins").join("streams"),
+                cache_root.join("plugins").join("streams"),
             ))
         })
         .clone()

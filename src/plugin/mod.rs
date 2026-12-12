@@ -80,7 +80,7 @@ pub(crate) mod host;
 pub(crate) mod routing;
 
 /// Initialize the complete plugin control plane.
-pub(crate) fn initialize(base_dir: &Path) -> Result<()> {
+pub(crate) fn initialize(base_dir: &Path, cache_root: &Path) -> Result<()> {
     let engine_policy = component::policy::PluginEnginePolicy::default();
     engine_policy.validate()?;
     host::state_guard::validate_preload_state_files(base_dir)?;
@@ -100,7 +100,7 @@ pub(crate) fn initialize(base_dir: &Path) -> Result<()> {
         );
     }
     let package_manager = host::package_manager::initialize(base_dir);
-    let stream_cache = host::stream_cache::initialize(base_dir);
+    let stream_cache = host::stream_cache::initialize(cache_root);
     let initial_stream_cache_gc = host::stream_cache_gc::prune(
         stream_cache.root(),
         host::stream_cache_gc::PluginStreamCacheGcPolicy::default(),

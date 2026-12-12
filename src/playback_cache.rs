@@ -1,7 +1,12 @@
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -17,13 +22,44 @@ use crate::{
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const MAX_CACHE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ENTRIES: usize = 256;
+const PRUNE_WRITE_BATCH: usize = 16;
+const PRUNE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug)]
 pub(crate) struct PlaybackAssetCache {
     directory: PathBuf,
     entries_directory: PathBuf,
     lyrics_directory: PathBuf,
-    write_lock: Arc<Mutex<()>>,
+    write_state: Arc<Mutex<WriteState>>,
+}
+
+#[derive(Debug, Default)]
+struct WriteState {
+    playback: PruneGate,
+    lyrics: PruneGate,
+}
+
+#[derive(Debug, Default)]
+struct PruneGate {
+    last_pruned: Option<Instant>,
+    writes: usize,
+}
+
+impl PruneGate {
+    fn record_write(&mut self, now: Instant) -> bool {
+        self.writes += 1;
+        if self.writes < PRUNE_WRITE_BATCH
+            && self
+                .last_pruned
+                .is_some_and(|last| now.saturating_duration_since(last) < PRUNE_INTERVAL)
+        {
+            return false;
+        }
+        self.last_pruned = Some(now);
+        self.writes = 0;
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -85,7 +121,7 @@ impl PlaybackAssetCache {
             directory,
             entries_directory,
             lyrics_directory,
-            write_lock: Arc::new(Mutex::new(())),
+            write_state: Arc::new(Mutex::new(WriteState::default())),
         })
     }
 
@@ -109,7 +145,7 @@ impl PlaybackAssetCache {
         let Some(entry) = self.read_playback_entry(&path)? else {
             return Ok(None);
         };
-        if entry.schema_version != CACHE_SCHEMA_VERSION {
+        if entry.schema_version != CACHE_SCHEMA_VERSION || entry.source != *source {
             return Ok(None);
         }
         validate_playback_entry(&entry)?;
@@ -137,8 +173,8 @@ impl PlaybackAssetCache {
         remote: &RemoteTrack,
         cover_url: Option<&str>,
     ) -> Result<()> {
-        let _guard = self
-            .write_lock
+        let mut state = self
+            .write_state
             .lock()
             .map_err(|_| anyhow!("在线播放资源缓存写锁已损坏"))?;
 
@@ -154,9 +190,13 @@ impl PlaybackAssetCache {
                 .map(str::to_owned),
         };
         validate_playback_entry(&entry)?;
-        write_json_atomic(&self.playback_entry_path(source), &entry)?;
-        write_json_atomic(&self.directory.join("last.json"), &entry)?;
-        prune_directory(&self.entries_directory);
+        let bytes = serialize_entry(&entry)?;
+        if write_if_changed(&self.playback_entry_path(source), &bytes)?
+            && state.playback.record_write(Instant::now())
+        {
+            prune_directory(&self.entries_directory);
+        }
+        write_if_changed(&self.directory.join("last.json"), &bytes)?;
         Ok(())
     }
 
@@ -165,8 +205,8 @@ impl PlaybackAssetCache {
         source: &SourceTrackRef,
         lyrics: &LyricsDocument,
     ) -> Result<()> {
-        let _guard = self
-            .write_lock
+        let mut state = self
+            .write_state
             .lock()
             .map_err(|_| anyhow!("在线播放资源缓存写锁已损坏"))?;
 
@@ -176,8 +216,12 @@ impl PlaybackAssetCache {
             source: source.clone(),
             lyrics: DiskLyrics::from(lyrics),
         };
-        write_json_atomic(&self.lyrics_entry_path(source), &entry)?;
-        prune_directory(&self.lyrics_directory);
+        let bytes = serialize_entry(&entry)?;
+        if write_if_changed(&self.lyrics_entry_path(source), &bytes)?
+            && state.lyrics.record_write(Instant::now())
+        {
+            prune_directory(&self.lyrics_directory);
+        }
         Ok(())
     }
 
@@ -322,30 +366,56 @@ where
     }
 }
 
-fn write_json_atomic<T>(path: &Path, value: &T) -> Result<()>
-where
-    T: Serialize,
-{
+fn serialize_entry<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value).context("序列化在线播放资源缓存失败")?;
     if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
         bail!("在线播放资源缓存条目超过 {} 字节", MAX_CACHE_FILE_BYTES);
     }
+    Ok(bytes)
+}
 
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, &bytes).with_context(|| format!("写入临时缓存失败: {}", tmp.display()))?;
-    if let Err(first_error) = fs::rename(&tmp, path) {
-        // Windows rename does not replace an existing destination. Writes are serialized, so the
-        // remove+rename fallback cannot race another writer inside this cache instance.
-        if path.exists() {
-            fs::remove_file(path).with_context(|| format!("替换旧缓存失败: {}", path.display()))?;
-            fs::rename(&tmp, path)
-                .with_context(|| format!("提交在线播放缓存失败: {}", path.display()))?;
-        } else {
-            return Err(first_error)
-                .with_context(|| format!("提交在线播放缓存失败: {}", path.display()));
+fn file_matches(path: &Path, expected: &[u8]) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() != expected.len() as u64 {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    for chunk in expected.chunks(buf.len()) {
+        if file.read_exact(&mut buf[..chunk.len()]).is_err() || buf[..chunk.len()] != *chunk {
+            return false;
         }
     }
-    Ok(())
+    file.read(&mut buf[..1]).is_ok_and(|n| n == 0)
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
+    if file_matches(path, bytes) {
+        return Ok(false);
+    }
+    let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{nonce}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .with_context(|| format!("创建临时缓存失败: {}", tmp.display()))?;
+    let written = file.write_all(bytes);
+    drop(file);
+    let result = written
+        .with_context(|| format!("写入临时缓存失败: {}", tmp.display()))
+        .and_then(|_| {
+            fs::rename(&tmp, path)
+                .with_context(|| format!("提交在线播放缓存失败: {}", path.display()))
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map(|_| true)
 }
 
 fn prune_directory(directory: &Path) {
@@ -355,8 +425,13 @@ fn prune_directory(directory: &Path) {
     let mut entries = read_dir
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
-            let metadata = entry.metadata().ok()?;
-            if !metadata.is_file() {
+            let name = entry.file_name();
+            let stem = name.to_str()?.strip_suffix(".json")?;
+            if stem.len() != 16 || !stem.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            let metadata = fs::symlink_metadata(entry.path()).ok()?;
+            if !metadata.file_type().is_file() {
                 return None;
             }
             let modified = metadata.modified().ok()?;
@@ -387,4 +462,70 @@ fn stable_hash(value: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        loop {
+            let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "yinqidao-playback-cache-{}-{nonce}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create scratch: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn equal_content_does_not_replace_file_and_changed_content_replaces_it() {
+        let root = scratch();
+        let path = root.join("last.json");
+        let initial = vec![b'a'; 12_000];
+        assert!(write_if_changed(&path, &initial).unwrap());
+        assert!(!write_if_changed(&path, &initial).unwrap());
+        let mut changed = initial;
+        changed[10_000] = b'b';
+        assert!(write_if_changed(&path, &changed).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn pruning_is_coalesced_by_batch_and_time() {
+        let start = Instant::now();
+        let mut gate = PruneGate::default();
+        assert!(gate.record_write(start));
+        for _ in 1..PRUNE_WRITE_BATCH {
+            assert!(!gate.record_write(start));
+        }
+        assert!(gate.record_write(start));
+        assert!(!gate.record_write(start));
+        assert!(gate.record_write(start + PRUNE_INTERVAL));
+    }
+
+    #[test]
+    fn pruning_only_considers_managed_cache_entries() {
+        let root = scratch();
+        let unrelated = root.join("keep.mp3");
+        fs::write(&unrelated, b"keep").unwrap();
+        for index in 0..(MAX_ENTRIES + 2) {
+            fs::write(root.join(format!("{index:016x}.json")), b"{}").unwrap();
+        }
+        prune_directory(&root);
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), MAX_ENTRIES + 1);
+        for entry in fs::read_dir(&root).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
 }

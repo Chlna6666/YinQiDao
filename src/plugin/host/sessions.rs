@@ -11,7 +11,7 @@ use anyhow::{Result, anyhow};
 use crate::{
     plugin_host::PluginHostState,
     plugin_secrets::SecretStoreProtection,
-    plugins::{AccountState, PluginAccount},
+    plugins::{AccountState, PluginAccount, PluginCapability},
 };
 
 static PLUGIN_SESSIONS: OnceLock<Arc<RwLock<PluginSessionCoordinator>>> = OnceLock::new();
@@ -214,6 +214,33 @@ impl PluginSessionCoordinator {
         Ok(changed)
     }
 
+    /// Persist corrected provider-reported metadata only for a still-pending account.
+    /// Holding the session write lock prevents a late restore reviving logout.
+    pub(crate) fn restore_with_reported_capabilities(
+        &mut self,
+        host: &Arc<RwLock<PluginHostState>>,
+        key: &PluginAccountKey,
+        capabilities: Vec<PluginCapability>,
+    ) -> Result<bool> {
+        if !self.pending_validation.contains(key) {
+            return Ok(false);
+        }
+        let current = host
+            .read()
+            .map_err(|_| anyhow!("插件宿主状态锁已损坏"))?
+            .router()
+            .accounts()
+            .iter()
+            .find(|account| PluginAccountKey::from(*account) == *key)
+            .cloned();
+        let Some(mut account) = current else {
+            return Ok(false);
+        };
+        account.capabilities = capabilities;
+        self.register_authenticated_account(host, account)?;
+        Ok(true)
+    }
+
     /// Finish one restore attempt without enabling the provider. The account stays `Expired` so UI
     /// can still show it. A future application start retries only when the active Secret backend is
     /// persistent and can still contain refresh material.
@@ -222,6 +249,9 @@ impl PluginSessionCoordinator {
         host: &Arc<RwLock<PluginHostState>>,
         key: &PluginAccountKey,
     ) -> Result<bool> {
+        if !self.pending_validation.contains(key) {
+            return Ok(false);
+        }
         let changed = mark_host_account_state(host, key, AccountState::Expired)?;
         let pending_removed = self.pending_validation.remove(key);
         if changed || pending_removed {

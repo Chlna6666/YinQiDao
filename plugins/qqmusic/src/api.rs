@@ -145,7 +145,8 @@ pub fn auth_begin(provider_id: &str, method: types::AuthMethod) -> ApiResult<typ
                 "QQ Music web cookie (copy after signing in at music.y.qq.com)"
             } else {
                 "QQ音乐 Web Cookie（music.y.qq.com 登录后复制）"
-            }.into(),
+            }
+            .into(),
         }],
         expires_at_ms: None,
     })
@@ -265,12 +266,7 @@ pub fn validate_account(provider_id: &str, account_id: &str) -> ApiResult<bool> 
     let cookie = account_cookie(account_id)?;
     let qm_keyst = cookie_value(&cookie, "qm_keyst");
     let g_tk = crypto::g_tk(qm_keyst.as_deref());
-    let session = Session::logged_in(
-        cookie,
-        account.account_id.clone(),
-        qm_keyst,
-        host::now_ms(),
-    );
+    let session = Session::logged_in(cookie, account.account_id.clone(), qm_keyst, host::now_ms());
     let url = format!(
         "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?g_tk={g_tk}&format=json&cid=205360838&needNewCode=0&loginUin={uin}&hostUin=0&userid={uin}&reqfrom=1",
         uin = account.account_id
@@ -356,7 +352,7 @@ pub fn logout(provider_id: &str, account_id: &str) -> ApiResult<bool> {
 
 pub fn search(
     provider_id: &str,
-    account_id: Option<&str>,
+    _account_id: Option<&str>,
     query: &str,
     limit: u16,
 ) -> ApiResult<Vec<types::RemoteTrack>> {
@@ -368,31 +364,58 @@ pub fn search(
     if limit == 0 || limit > MAX_SEARCH_LIMIT {
         return Err(format!("搜索 limit 必须位于 1..={MAX_SEARCH_LIMIT}"));
     }
-    let now_ms = host::now_ms();
-    let session = session_for(account_id, now_ms)?;
-    let page_num = 1_u32;
-    let num_per_page = u32::from(limit).max(20);
+    // Catalog search is public. Never send provider account cookies to this endpoint.
+    let session = guest_session(host::now_ms());
+    let primary = protocol::web_search(&session, query, limit)
+        .and_then(|response| web_search_tracks(&response, limit));
+    match primary {
+        Ok(tracks) => Ok(tracks),
+        Err(web_error) => musicu_search(&session, query, limit)
+            .map_err(|gateway_error| format!("{web_error}；备用搜索：{gateway_error}")),
+    }
+}
 
-    // `code 2001` 为搜索瞬时错误：立即重试一次（社区口径 300ms 退避，这里以单次重试兜底）。
-    let mut attempt = 0;
-    let response = loop {
-        attempt += 1;
-        let raw = protocol::musicu_search_raw(&session, query, page_num, num_per_page)?;
-        let code = raw.get("code").and_then(Value::as_i64).unwrap_or(0);
-        if code == 2001 && attempt < 2 {
-            continue;
-        }
-        if !(200..300).contains(&code) {
-            return Err(format!("QQ音乐搜索错误 code={code}"));
-        }
-        break raw;
-    };
+fn web_search_tracks(response: &Value, limit: u16) -> ApiResult<Vec<types::RemoteTrack>> {
+    if protocol::module_code(response) != Some(0) {
+        return Err(format!(
+            "QQ音乐 Web 搜索错误 code={:?}",
+            protocol::module_code(response)
+        ));
+    }
+    parse_search_list(response.pointer("/data/song/list"), limit)
+}
 
-    let songs = response
-        .pointer("/music.search.SearchCgiService/body/song/list")
+fn musicu_search(session: &Session, query: &str, limit: u16) -> ApiResult<Vec<types::RemoteTrack>> {
+    const SEARCH_MODULE: &str = "music.search.SearchCgiService";
+    for attempt in 0..2 {
+        let response = protocol::musicu_search_raw(session, query, 1, u32::from(limit).max(20))?;
+        let block = response.get(SEARCH_MODULE);
+        let data = block.and_then(|block| block.get("data"));
+        let error = [Some(&response), block, data]
+            .into_iter()
+            .flatten()
+            .filter_map(protocol::module_code)
+            .find(|code| *code != 0);
+        match error {
+            Some(2001) if attempt == 0 => continue,
+            Some(code) => return Err(format!("QQ音乐搜索错误 code={code}")),
+            None => {
+                let songs = block.and_then(|block| {
+                    block
+                        .pointer("/data/body/song/list")
+                        .or_else(|| block.pointer("/body/song/list"))
+                });
+                return parse_search_list(songs, limit);
+            }
+        }
+    }
+    unreachable!("search loop returns after the second attempt")
+}
+
+fn parse_search_list(songs: Option<&Value>, limit: u16) -> ApiResult<Vec<types::RemoteTrack>> {
+    let songs = songs
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .ok_or_else(|| "QQ音乐搜索响应缺少歌曲列表".to_string())?;
     songs
         .iter()
         .take(usize::from(limit))
@@ -506,44 +529,48 @@ pub fn playlists(provider_id: &str, account_id: &str) -> ApiResult<Vec<types::Pl
     let account = require_stored_account(account_id)?;
     let now_ms = host::now_ms();
     let session = session_for(Some(account_id), now_ms)?;
-    let g_tk = crypto::g_tk(None);
+    let g_tk = crypto::g_tk(session.qm_keyst.as_deref());
     let mut output = Vec::new();
 
-    // 创建的歌单（uin 为 QQ 号）
-    let url = format!(
-        "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin={}&hostUin=0&sin=0&size=200&g_tk={g_tk}&loginUin=0&format=json&platform=yqq.json&needNewCode=0",
-        account.account_id
-    );
-    if let Ok(created) = protocol::fcgi_get(&session, Some(account_id), &url)
-        && let Some(items) = first_array(&created, &["/data/disslist"])
-    {
-        for value in items {
-            if let Some(playlist) = parse_diss_summary(value, true) {
-                output.push(playlist);
+    let created = created_playlists(&session, account_id)?;
+    let favorite_tid = favorite_playlist_tid(&created);
+    for value in &created {
+        if let Some(mut playlist) = parse_diss_summary(value, true) {
+            if value_u64(value, &["dirid"]) == Some(u64::from(DIRID_FAVOURITE)) {
+                if favorite_tid.is_none() {
+                    continue;
+                }
+                playlist.editable = false;
             }
+            output.push(playlist);
         }
     }
 
-    // 收藏的歌单（euin 为加密 UIN）
-    if let Some(euin) = account.euin.as_deref().filter(|value| !value.is_empty()) {
+    if account
+        .euin
+        .as_deref()
+        .is_some_and(|value| !value.is_empty())
+    {
         let url = format!(
             "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid={}&reqtype=3&sin=0&ein=100&g_tk={g_tk}&loginUin=0&format=json&platform=yqq.json&needNewCode=0",
             account.account_id
         );
-        if let Ok(fav) = protocol::fcgi_get(&session, Some(account_id), &url)
-            && let Some(items) = first_array(&fav, &["/data/getplaylist"])
-        {
-            for value in items {
-                if let Some(playlist) = parse_diss_summary(value, false) {
-                    output.push(playlist);
-                }
-            }
+        let fav = protocol::fcgi_get(&session, Some(account_id), &url)?;
+        if protocol::module_code(&fav) != Some(0) {
+            return Err("QQ音乐收藏歌单返回业务错误".into());
         }
-        let _ = euin; // enc_host_uin 在“我喜欢”读取时使用（ euin cookie 亦随会话携带）
+        let items = first_array(&fav, &["/data/getplaylist"])
+            .ok_or_else(|| "QQ音乐收藏歌单响应缺少 getplaylist".to_string())?;
+        output.extend(
+            items
+                .iter()
+                .filter_map(|value| parse_diss_summary(value, false)),
+        );
     }
 
-    // “我喜欢”（dirid 201，需要 enc_host_uin）
-    if let Some(euin) = account.euin.as_deref().filter(|value| !value.is_empty()) {
+    if favorite_tid.is_none()
+        && let Some(euin) = account.euin.as_deref().filter(|value| !value.is_empty())
+    {
         output.push(types::Playlist {
             provider_id: PROVIDER_ID.into(),
             source_id: format!("fav-{euin}"),
@@ -553,13 +580,69 @@ pub fn playlists(provider_id: &str, account_id: &str) -> ApiResult<Vec<types::Pl
             editable: false,
         });
     }
-    Ok(output)
+
+    // Fold aliases before crossing the Host ABI. A created playlist wins over a
+    // duplicate from the separately returned favorites list.
+    Ok(unique_playlist_summaries(output))
+}
+
+fn unique_playlist_summaries(mut rows: Vec<types::Playlist>) -> Vec<types::Playlist> {
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|item| seen.insert(item.source_id.clone()));
+    rows
+}
+
+#[test]
+fn playlist_summary_uses_addressable_id_and_keeps_first_duplicate() {
+    let created = serde_json::json!({"tid":0, "disstid":9, "dirid":201, "diss_name":"built in"});
+    let collected = serde_json::json!({"tid":9, "diss_name":"alias"});
+    let invalid = serde_json::json!({"dirid":201, "diss_name":"wrong identity"});
+    let rows = unique_playlist_summaries(vec![
+        parse_diss_summary(&created, true).unwrap(),
+        parse_diss_summary(&collected, false).unwrap(),
+    ]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].source_id, "9");
+    assert!(rows[0].editable);
+    assert!(parse_diss_summary(&invalid, false).is_none());
+}
+
+fn created_playlists(session: &Session, account_id: &str) -> ApiResult<Vec<Value>> {
+    let g_tk = crypto::g_tk(session.qm_keyst.as_deref());
+    let url = format!(
+        "https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin={account_id}&hostUin={account_id}&sin=0&size=200&g_tk={g_tk}&loginUin={account_id}&format=json&platform=yqq.json&needNewCode=0"
+    );
+    let response = protocol::fcgi_get(session, Some(account_id), &url)?;
+    if protocol::module_code(&response) != Some(0) {
+        return Err(format!(
+            "QQ音乐创建的歌单读取失败 code={:?}",
+            protocol::module_code(&response)
+        ));
+    }
+    response
+        .pointer("/data/disslist")
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| "QQ音乐创建的歌单响应缺少 disslist".to_string())
+}
+
+fn favorite_playlist_tid(playlists: &[Value]) -> Option<u64> {
+    // dirid identifies the built-in favorite within this account; tid is the
+    // globally addressable playlist. Never guess from a user-editable name.
+    playlists
+        .iter()
+        .filter(|item| value_u64(item, &["dirid"]) == Some(u64::from(DIRID_FAVOURITE)))
+        .find_map(|item| {
+            value_u64(item, &["tid"])
+                .or_else(|| value_u64(item, &["disstid"]))
+                .filter(|id| *id != 0)
+        })
 }
 
 fn parse_diss_summary(value: &Value, editable: bool) -> Option<types::Playlist> {
     let source_id = value_u64(value, &["tid"])
-        .or_else(|| value_u64(value, &["disstid"]))
-        .or_else(|| value_u64(value, &["dirid"]))?;
+        .filter(|id| *id != 0)
+        .or_else(|| value_u64(value, &["disstid"]).filter(|id| *id != 0))?;
     let name = value_string(value, &["diss_name"])
         .or_else(|| value_string(value, &["dissname"]))
         .or_else(|| value_string(value, &["title"]))
@@ -796,12 +879,16 @@ pub fn liked_tracks(
 ) -> ApiResult<Vec<types::RemoteTrack>> {
     ensure_provider(provider_id)?;
     let account = require_stored_account(account_id)?;
-    let euin = account
-        .euin
-        .clone()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "QQ音乐 Cookie 缺少 euin，无法读取“我喜欢”".to_string())?;
-    let fav_id = format!("fav-{euin}");
+    let fav_id = if let Some(euin) = account.euin.as_deref().filter(|value| !value.is_empty()) {
+        format!("fav-{euin}")
+    } else {
+        // QQ QR login can supply a valid session without an euin cookie.
+        // Resolve the built-in playlist from the same authenticated account.
+        let session = session_for(Some(account_id), host::now_ms())?;
+        favorite_playlist_tid(&created_playlists(&session, account_id)?)
+            .ok_or_else(|| "QQ音乐没有返回“我喜欢”的歌单 ID；请重新登录 QQ 音乐后再试".to_string())?
+            .to_string()
+    };
     playlist_tracks(provider_id, account_id, &fav_id, offset, limit)
 }
 
@@ -1084,6 +1171,45 @@ mod tests {
         let track = parse_remote_track(&legacy).expect("legacy shape");
         assert_eq!(track.source.source_id, "M2");
         assert_eq!(track.album, "老专辑");
+    }
+
+    #[test]
+    fn favorite_playlist_requires_builtin_dir_and_nonzero_tid() {
+        let entries = [
+            serde_json::json!({"dirid": 202, "tid": 99, "diss_name": "我喜欢"}),
+            serde_json::json!({"dirid": 201, "tid": 0}),
+            serde_json::json!({"dirid": "201", "tid": "1234"}),
+        ];
+        assert_eq!(favorite_playlist_tid(&entries), Some(1234));
+        assert_eq!(favorite_playlist_tid(&entries[..2]), None);
+    }
+
+    #[test]
+    fn web_search_parses_live_shape_and_distinguishes_empty_from_errors() {
+        let response = serde_json::json!({
+            "code": 0,
+            "data": {"song": {"list": [
+                {"songmid": "M1", "songname": "First"},
+                {"songmid": "M2", "songname": "Second"}
+            ]}}
+        });
+        let tracks = web_search_tracks(&response, 1).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].source.source_id, "M1");
+        assert!(
+            web_search_tracks(
+                &serde_json::json!({"code": 0, "data": {"song": {"list": []}}}),
+                20
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(web_search_tracks(&serde_json::json!({"code": 0, "data": {}}), 20).is_err());
+        assert!(web_search_tracks(&serde_json::json!({"code": 2001}), 20).is_err());
+        assert_eq!(
+            protocol::percent_encode("夜 & a+b"),
+            "%E5%A4%9C%20%26%20a%2Bb"
+        );
     }
 
     #[test]

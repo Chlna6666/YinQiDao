@@ -650,6 +650,10 @@ fn provider_capabilities() -> Vec<types::Capability> {
         types::Capability::Playlists,
         types::Capability::CloudLibrary,
         types::Capability::LikeSync,
+        types::Capability::MediaCollections,
+        types::Capability::Recommendations,
+        types::Capability::UserProfile,
+        types::Capability::PlaybackEvents,
     ]
 }
 

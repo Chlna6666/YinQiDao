@@ -82,6 +82,15 @@ lossless = "Lossless"
 
 其中 `example` / `lossless` 引用同一清单内已声明的 Provider ID 和音质档位 ID。
 
+## 可选账号详情
+
+插件可使用 `music-plugin-with-account-details` world 导出 `get-account-details`。原有
+`music-plugin` 和 `get-user-profile` 保持不变；旧插件仍能显示基础资料。Host 仅在
+用户打开某个已认证账号的资料时按原账号作用域调用，不因查看资料变更默认账号或授权。
+
+返回值的会员部分可缺省（平台未提供或请求失败），不能当作非会员。账号等级来自
+原有 `user-profile.level`，与会员等级无关。会员到期日使用 `YYYY-MM-DD`。
+
 ## Provider 显式路由
 
 一个 component 可以同时实现多个 Provider，例如同一个插件同时暴露 `netease` 与 `qqmusic`。因此开发期 v1 已直接修正为所有 Provider operation 显式携带 `provider-id`：
@@ -209,3 +218,11 @@ yinqidao:music-plugin@0.1.0
 设计说明：`docs/PLUGIN_SYSTEM.md`
 
 项目实施顺序：`docs/PROJECT_PLAN.md`
+
+### Android 网络与 Clash Fake-IP
+
+插件的 HTTPS 域名仍需通过清单和用户授权。若 Android 系统 DNS 仅返回
+198.18.0.0/15 的 Fake-IP，宿主会向阿里公共 DNS 的 HTTPS 接口重新查询这个已获授权的域名。
+只发送域名，不发送 Cookie、账号、请求路径或正文。解析结果仍须通过公网地址过滤，
+HTTPS 仍校验原始域名，重定向仍需重新授权；不会连接 Fake-IP 或内网地址。
+该兼容路径不更改系统代理或 VPN 设置。

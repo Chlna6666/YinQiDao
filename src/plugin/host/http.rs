@@ -246,7 +246,7 @@ impl PluginHttpExecutor {
         &self,
         manifest: &PluginManifest,
         grant: &PluginPermissionGrant,
-        request: PluginHttpRequest,
+        mut request: PluginHttpRequest,
     ) -> Result<Response> {
         if request.body.len() > self.limits.max_request_body {
             bail!(
@@ -261,6 +261,23 @@ impl PluginHttpExecutor {
             header.key.eq_ignore_ascii_case("x-yinqidao-redirect-mode")
                 && header.value.eq_ignore_ascii_case("manual")
         });
+        let mut original_auth_cookies = None;
+        let mut capture = if manifest.id == "io.yinqidao.netease"
+            && super::auth_http::active()
+        {
+            // Validate the original target before applying a flow-local auth cookie.
+            authorize_http_target(manifest, grant, &url)?;
+            original_auth_cookies = Some(
+                build_request_headers(&request.headers, &self.limits)?
+                    .get_all(COOKIE)
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            super::auth_http::prepare(&mut request)
+        } else {
+            None
+        };
         let mut headers = build_request_headers(&request.headers, &self.limits)?;
         // This is a Host-only control, never forwarded to third-party servers.
         headers.remove("x-yinqidao-redirect-mode");
@@ -284,6 +301,13 @@ impl PluginHttpExecutor {
                 .with_context(|| format!("插件 HTTP 请求失败: {}", authorized.url))?;
 
             let status = response.status().as_u16();
+            if redirect_count == 0 && let Some(capture) = capture.take() {
+                capture.capture(
+                    response.url(),
+                    status,
+                    response.headers().get_all(reqwest::header::SET_COOKIE).iter(),
+                );
+            }
             if manual_redirect || !is_followable_redirect(status) {
                 return Ok(response);
             }
@@ -311,6 +335,13 @@ impl PluginHttpExecutor {
             // caller-visible state or cause another DNS lookup.
             authorize_redirect(manifest, grant, &next_url)?;
 
+            // Auth-session cookies are only valid for the initial request, never redirects.
+            if let Some(original) = original_auth_cookies.take() {
+                headers.remove(COOKIE);
+                for value in original {
+                    headers.append(COOKIE, value);
+                }
+            }
             let host_changed = authorized.url.host_str() != next_url.host_str();
             if host_changed {
                 strip_cross_origin_credentials(&mut headers);
@@ -470,6 +501,9 @@ fn rewrite_redirect_request(
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+mod fake_ip_dns;
+
 async fn resolve_public_addresses(host: &str) -> Result<Vec<SocketAddr>> {
     let host = host.to_owned();
     let display_host = host.clone();
@@ -484,6 +518,12 @@ async fn resolve_public_addresses(host: &str) -> Result<Vec<SocketAddr>> {
 
     // Pin only the vetted subset. A DNS answer containing both public and private addresses cannot
     // make reqwest fall back to a private address because those addresses are never passed to it.
+    #[cfg(target_os = "android")]
+    if fake_ip_dns::only_fake_ipv4(&addresses) {
+        return fake_ip_dns::recover_public_addresses(&display_host)
+            .await
+            .with_context(|| format!("插件 HTTP DNS 解析结果没有可访问的公网地址: {display_host}"));
+    }
     let mut public = addresses
         .into_iter()
         .filter(|address| ip_is_public(address.ip()))

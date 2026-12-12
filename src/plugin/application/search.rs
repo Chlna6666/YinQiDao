@@ -51,8 +51,21 @@ impl PluginServiceFrontend {
         limit: u16,
         policy: &RoutingPolicy,
     ) -> Result<PluginSearchFanout> {
+        self.search_in_provider(query, limit, policy, None).await
+    }
+
+    pub async fn search_in_provider(
+        &self,
+        query: &str,
+        limit: u16,
+        policy: &RoutingPolicy,
+        provider_id: Option<&str>,
+    ) -> Result<PluginSearchFanout> {
         validate_search_request(query, limit)?;
-        let plan = self.plan(ServiceKind::Search, policy)?;
+        let mut plan = self.plan(ServiceKind::Search, policy)?;
+        if let Some(provider) = provider_id {
+            plan.eligible_routes.retain(|route| route.provider_id == provider);
+        }
         let clients = client::global().unwrap_or_else(client::initialize);
         let Some(client) = clients.client()? else {
             return Ok(PluginSearchFanout {
@@ -91,12 +104,20 @@ impl PluginServiceFrontend {
                 let plugin_id = route.plugin_id.clone();
                 let provider_id = route.provider_id.clone();
                 let account_id = route.account_id.clone();
+                let started = std::time::Instant::now();
                 let result = runtime
                     .execute_guest_call(
                         PluginCallKey::provider(&plugin_id, &provider_id),
                         client.search(&plugin_id, &provider_id, Some(&account_id), &query, limit),
                     )
                     .await;
+                tracing::debug!(
+                    target: "yinqidao_plugin_perf",
+                    provider_id,
+                    elapsed_us = started.elapsed().as_micros() as u64,
+                    ok = result.is_ok(),
+                    "plugin search"
+                );
                 (rank, route, result)
             });
         }

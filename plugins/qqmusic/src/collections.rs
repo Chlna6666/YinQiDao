@@ -546,13 +546,28 @@ pub fn collection_recommendations(
     let list = object
         .pointer("/square/data/List")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(list
+        .ok_or_else(|| "QQ音乐推荐歌单响应缺少 List".to_string())?;
+    Ok(parse_recommended_playlists(list, request))
+}
+
+fn parse_recommended_playlists(
+    list: &[Value],
+    request: &types::CollectionRecommendationRequest,
+) -> Vec<types::CollectionRecommendationItem> {
+    let mut seen = std::collections::HashSet::new();
+    let excluded = request
+        .exclude
         .iter()
+        .filter(|source| source.provider_id == PROVIDER_ID)
+        .filter_map(|source| source.source_id.parse::<u64>().ok())
+        .collect::<std::collections::HashSet<_>>();
+    list.iter()
         .filter_map(|item| {
             let basic = item.pointer("/Playlist/basic")?;
             let tid = value_u64(basic, &["tid"])?;
+            if tid == 0 || excluded.contains(&tid) || !seen.insert(tid) {
+                return None;
+            }
             Some(types::CollectionRecommendationItem {
                 collection: types::MediaCollection {
                     source: types::MediaCollectionRef {
@@ -565,10 +580,7 @@ pub fn collection_recommendations(
                         .pointer("/Playlist/creator/nick")
                         .and_then(Value::as_str)
                         .map(str::to_owned),
-                    artwork_url: item
-                        .pointer("/Playlist/cover/medium_url")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
+                    artwork_url: recommended_playlist_artwork(item),
                     item_count: value_u64(basic, &["song_cnt"])
                         .and_then(|count| u32::try_from(count).ok()),
                     editable: false,
@@ -578,7 +590,87 @@ pub fn collection_recommendations(
                 reason: None,
             })
         })
-        .collect())
+        .take(usize::from(request.limit))
+        .collect()
+}
+
+fn recommended_playlist_artwork(item: &Value) -> Option<String> {
+    // PlaylistSquare puts the cover under basic. Keep the older shape readable.
+    ["/Playlist/basic/cover", "/Playlist/cover"]
+        .into_iter()
+        .filter_map(|path| item.pointer(path))
+        .flat_map(|cover| {
+            ["medium_url", "default_url", "small_url", "big_url"]
+                .into_iter()
+                .filter_map(move |key| cover.get(key)?.as_str())
+        })
+        .find_map(|value| {
+            let raw = value.trim();
+            let address = raw.strip_prefix("https://")
+                .or_else(|| raw.strip_prefix("http://"))
+                .or_else(|| raw.strip_prefix("//"))?;
+            let (host, path) = address.split_once('/')?;
+            if host.is_empty() || path.is_empty() || raw.contains(['\\', ' ', '\r', '\n', '\t']) {
+                return None;
+            }
+            // The anonymous QQ artwork CDNs serve the same resource over HTTPS.
+            if !host.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')) {
+                return None;
+            }
+            let host = host.to_ascii_lowercase();
+            (host.ends_with(".y.qq.com") || host.ends_with(".gtimg.cn"))
+                .then(|| format!("https://{address}"))
+        })
+}
+
+#[test]
+fn playlist_square_cover_reads_basic_and_upgrades_http() {
+    let row = serde_json::json!({"Playlist":{"basic":{"cover":{
+        "medium_url":"http://qpic.y.qq.com/music_cover/example/600?n=1"
+    }}}});
+    assert_eq!(
+        recommended_playlist_artwork(&row).as_deref(),
+        Some("https://qpic.y.qq.com/music_cover/example/600?n=1")
+    );
+}
+
+#[test]
+fn playlist_square_cover_skips_blank_and_keeps_legacy_shape() {
+    let row = serde_json::json!({"Playlist":{
+        "basic":{"cover":{"medium_url":"https://not-qq.example#pic.y.qq.com/cover","default_url":""}},
+        "cover":{"small_url":"//music-file.y.qq.com/songlist/example.jpg"}
+    }});
+    assert_eq!(
+        recommended_playlist_artwork(&row).as_deref(),
+        Some("https://music-file.y.qq.com/songlist/example.jpg")
+    );
+}
+
+#[test]
+fn recommended_playlists_obey_host_limit_and_identity() {
+    let rows: Vec<_> = [1, 0, 2, 2, 3, 4]
+        .into_iter()
+        .map(|tid| serde_json::json!({"Playlist":{"basic":{"tid":tid,"title":"Test"}}}))
+        .collect();
+    let request = types::CollectionRecommendationRequest {
+        kind: types::MediaCollectionKind::Playlist,
+        surface: types::CollectionRecommendationSurface::Daily,
+        limit: 2,
+        seed: None,
+        exclude: vec![types::MediaCollectionRef {
+            provider_id: PROVIDER_ID.into(),
+            kind: types::MediaCollectionKind::Playlist,
+            source_id: "1".into(),
+        }],
+    };
+    let result = parse_recommended_playlists(&rows, &request);
+    assert_eq!(
+        result
+            .iter()
+            .map(|item| item.collection.source.source_id.as_str())
+            .collect::<Vec<_>>(),
+        ["2", "3"]
+    );
 }
 
 pub fn user_profile(provider_id: &str, account_id: &str) -> ApiResult<types::UserProfile> {
@@ -608,6 +700,89 @@ pub fn user_profile(provider_id: &str, account_id: &str) -> ApiResult<types::Use
             .and_then(|count| u32::try_from(count).ok()),
         listen_count: value_u64(&data, &["listen_total"]),
     })
+}
+
+type Membership = (bool, Option<String>, Option<u32>, Option<String>);
+pub type AccountDetails = (types::UserProfile, Option<Membership>);
+
+pub fn account_details(provider_id: &str, account_id: &str) -> ApiResult<AccountDetails> {
+    let profile = user_profile(provider_id, account_id)?;
+    let session = session_for(Some(account_id), host::now_ms())?;
+    let membership = protocol::musicu(
+        &session,
+        Some(account_id),
+        &[(
+            "membership",
+            "VipLogin.VipLoginInter",
+            "vip_login_base",
+            serde_json::json!({}),
+        )],
+        true,
+    )
+    .ok()
+    .as_ref()
+    .and_then(|value| {
+        let response = value.get("membership")?;
+        if protocol::module_code(response) != Some(0) {
+            return None;
+        }
+        response.get("data").and_then(parse_membership)
+    });
+    Ok((profile, membership))
+}
+
+fn parse_membership(data: &Value) -> Option<Membership> {
+    let identity = data.get("identity")?;
+    let vip = value_u64(identity, &["vip"]);
+    let svip = value_u64(identity, &["svip"]).or_else(|| value_u64(data, &["svip"]));
+    let deluxe = value_u64(identity, &["HugeVip"]);
+    let tier = if svip == Some(1) {
+        "qq-svip"
+    } else if deluxe == Some(1) {
+        "qq-deluxe"
+    } else if vip == Some(1) {
+        "qq-green"
+    } else if vip == Some(0) && svip.unwrap_or(0) == 0 && deluxe.unwrap_or(0) == 0 {
+        return Some((false, None, None, None));
+    } else {
+        return None;
+    };
+    let level = value_u64(identity, &["level"])
+        .and_then(|level| u32::try_from(level).ok())
+        .filter(|level| *level > 0);
+    let expires_on = value_string(identity, &["overdate"]).and_then(|date| {
+        let first = date.get(..10)?;
+        let valid = first.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        });
+        (valid && first >= "2000-01-01").then(|| first.to_owned())
+    });
+    Some((true, Some(tier.into()), level, expires_on))
+}
+
+#[test]
+fn membership_prefers_identity_and_never_infers_from_profile_level() {
+    use serde_json::json;
+    assert_eq!(
+        parse_membership(
+            &json!({"identity":{"vip":1, "HugeVip":1,"level":7,"overdate":"2027-06-01 00:00:00"}, "userinfo":{"music_level":0}})
+        ),
+        Some((
+            true,
+            Some("qq-deluxe".into()),
+            Some(7),
+            Some("2027-06-01".into())
+        ))
+    );
+    assert_eq!(
+        parse_membership(&json!({"identity":{"vip":0}})),
+        Some((false, None, None, None))
+    );
+    assert!(parse_membership(&json!({"userinfo":{"music_level":7}})).is_none());
 }
 
 fn first_array<'a>(value: &'a Value, pointers: &[&str]) -> Option<&'a Vec<Value>> {

@@ -107,7 +107,7 @@ fn quality_candidates(quality: Option<&str>) -> &'static [(&'static str, &'stati
     let requested = quality.unwrap_or("").trim().to_ascii_lowercase();
     match requested.as_str() {
         "low" | "standard" | "128k" => &[("M500", "mp3")],
-        "high" | "higher" | "320k" | "hq" => &[("M800", "mp3"), ("M500", "mp3")],
+        "high" | "higher" | "exhigh" | "320k" | "hq" => &[("M800", "mp3"), ("M500", "mp3")],
         "lossless" | "flac" | "sq" | "hires" => {
             &[("F000", "flac"), ("M800", "mp3"), ("M500", "mp3")]
         }
@@ -144,7 +144,11 @@ pub fn stream(
     param.insert("guid".into(), Value::from(session.guid.clone()));
     param.insert(
         "songmid".into(),
-        Value::Array((0..filenames.len()).map(|_| Value::from(mid.clone())).collect()),
+        Value::Array(
+            (0..filenames.len())
+                .map(|_| Value::from(mid.clone()))
+                .collect(),
+        ),
     );
     param.insert(
         "songtype".into(),
@@ -174,12 +178,11 @@ pub fn stream(
     let candidates_returned = object
         .pointer("/vkey/data/midurlinfo")
         .and_then(Value::as_array);
-    let chosen = candidates_returned
-        .and_then(|items| {
-            items.iter().find(|item| {
-                value_string(item, &["purl"]).is_some_and(|purl| !purl.is_empty())
-            })
-        });
+    let chosen = candidates_returned.and_then(|items| {
+        items
+            .iter()
+            .find(|item| value_string(item, &["purl"]).is_some_and(|purl| !purl.is_empty()))
+    });
     let midurlinfo = chosen
         .or_else(|| candidates_returned.and_then(|items| items.first()))
         .cloned()
@@ -194,22 +197,7 @@ pub fn stream(
             other => format!("QQ音乐未返回播放地址（result={other}）"),
         });
     }
-    // 优先 https 前缀：过滤明文 ws 前缀，回退 isure 域。
-    let base = sip
-        .iter()
-        .filter_map(Value::as_str)
-        .find(|sip| sip.starts_with("https://"))
-        .or_else(|| {
-            sip.iter()
-                .filter_map(Value::as_str)
-                .find(|sip| !sip.starts_with("http://ws"))
-        })
-        .unwrap_or("https://isure.stream.qqmusic.qq.com/");
-    let url = if base.ends_with('/') {
-        format!("{base}{purl}")
-    } else {
-        format!("{base}/{purl}")
-    };
+    let url = secure_stream_url(&sip, &purl)?;
 
     // vkey may pick a lower quality than requested; the actual returned filename
     // decides the stream codec and bitrate. Never advertise FLAC as MP3.
@@ -236,6 +224,43 @@ pub fn stream(
         channels: None,
         expires_at_ms: None,
     })
+}
+
+fn secure_stream_url(origins: &[Value], purl: &str) -> ApiResult<String> {
+    let relative = purl.trim_start_matches('/');
+    if relative.is_empty()
+        || purl.starts_with("//")
+        || relative.contains("://")
+        || relative.bytes().any(|b| b.is_ascii_control() || b == b'\\')
+    {
+        return Err("QQ音乐返回了无效的音频相对地址".into());
+    }
+    let hosts_for = |prefix: &'static str| {
+        origins.iter().filter_map(move |origin| {
+            let host = origin.as_str()?.strip_prefix(prefix)?.trim_end_matches('/');
+            if !host
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+            {
+                return None;
+            }
+            if host.ends_with(".music.tc.qq.com")
+                || host == "aqqmusic.tc.qq.com"
+                || (host.ends_with(".stream.qqmusic.qq.com") && !host.starts_with("ws."))
+            {
+                Some(host)
+            } else {
+                None
+            }
+        })
+    };
+    // The gateway still lists HTTP origins for TLS-capable CDN hosts.
+    // Keep the provider token/path intact and never send it over plaintext.
+    let host = hosts_for("https://")
+        .next()
+        .or_else(|| hosts_for("http://").next())
+        .unwrap_or("isure.stream.qqmusic.qq.com");
+    Ok(format!("https://{host}/{relative}"))
 }
 
 fn vkey_filename(prefix: &str, media_mid: &str, extension: &str) -> String {
@@ -476,10 +501,7 @@ mod tests {
 
     #[test]
     fn enhanced_lrc_preserves_real_word_timestamps_without_guessing() {
-        let lines = merge_lrc(
-            "[00:10.00]<00:10.00>你<00:10.40>好<00:10.70>世界",
-            "",
-        );
+        let lines = merge_lrc("[00:10.00]<00:10.00>你<00:10.40>好<00:10.70>世界", "");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "你好世界");
         assert_eq!(lines[0].words.len(), 3);
@@ -506,6 +528,28 @@ mod tests {
     }
 
     #[test]
+    fn stream_origin_upgrades_known_qq_cdn_and_keeps_signed_path() {
+        let origins = [
+            Value::from("http://aqqmusic.tc.qq.com/"),
+            Value::from("http://sjy6.stream.qqmusic.qq.com/"),
+        ];
+        assert_eq!(
+            secure_stream_url(&origins, "M500Track.mp3?vkey=demo&guid=1").unwrap(),
+            "https://aqqmusic.tc.qq.com/M500Track.mp3?vkey=demo&guid=1"
+        );
+        let unusual = [
+            Value::from("https://attacker.example/"),
+            Value::from("http://ws.stream.qqmusic.qq.com/"),
+            Value::from("https://aqqmusic.tc.qq.com@attacker.example/"),
+        ];
+        assert_eq!(
+            secure_stream_url(&unusual, "M500Track.mp3").unwrap(),
+            "https://isure.stream.qqmusic.qq.com/M500Track.mp3"
+        );
+        assert!(secure_stream_url(&origins, "//attacker.example/file").is_err());
+    }
+
+    #[test]
     fn vkey_uses_only_media_mid() {
         assert_eq!(
             vkey_filename("M800", "002MediaMid", "mp3"),
@@ -521,6 +565,7 @@ mod tests {
     fn quality_candidates_cover_tiers() {
         assert_eq!(quality_candidates(Some("128k")), &[("M500", "mp3")]);
         assert_eq!(quality_candidates(Some("lossless"))[0], ("F000", "flac"));
+        assert_eq!(quality_candidates(Some("exhigh"))[0], ("M800", "mp3"));
         assert_eq!(
             quality_candidates(None),
             &[("M800", "mp3"), ("M500", "mp3")]

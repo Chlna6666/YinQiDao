@@ -10,7 +10,7 @@ mod protocol;
 
 pub mod bindings {
     wit_bindgen::generate!({
-        world: "music-plugin",
+        world: "music-plugin-with-account-details",
         path: "../wit",
         pub_export_macro: true,
     });
@@ -23,6 +23,17 @@ use bindings::yinqidao::music_plugin::types;
 
 #[cfg(target_arch = "wasm32")]
 struct QqMusicPlugin;
+
+#[cfg(target_arch = "wasm32")]
+impl bindings::Guest for QqMusicPlugin {
+    fn get_account_details(
+        provider_id: String,
+        account_id: String,
+    ) -> Result<collections::AccountDetails, String> {
+        collections::account_details(&provider_id, &account_id)
+    }
+}
+
 
 #[cfg(target_arch = "wasm32")]
 impl provider::Guest for QqMusicPlugin {

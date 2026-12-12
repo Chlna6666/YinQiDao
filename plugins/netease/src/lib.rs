@@ -13,7 +13,7 @@ mod unblock;
 
 pub mod bindings {
     wit_bindgen::generate!({
-        world: "music-plugin",
+        world: "music-plugin-with-account-details",
         path: "../wit",
         pub_export_macro: true,
     });
@@ -26,32 +26,15 @@ use bindings::yinqidao::music_plugin::types;
 struct NeteasePlugin;
 
 #[cfg(target_arch = "wasm32")]
-fn add_extended_capabilities(capabilities: &mut Vec<types::Capability>) {
-    if !capabilities
-        .iter()
-        .any(|capability| matches!(capability, types::Capability::MediaCollections))
-    {
-        capabilities.push(types::Capability::MediaCollections);
-    }
-    if !capabilities
-        .iter()
-        .any(|capability| matches!(capability, types::Capability::Recommendations))
-    {
-        capabilities.push(types::Capability::Recommendations);
-    }
-    if !capabilities
-        .iter()
-        .any(|capability| matches!(capability, types::Capability::UserProfile))
-    {
-        capabilities.push(types::Capability::UserProfile);
-    }
-    if !capabilities
-        .iter()
-        .any(|capability| matches!(capability, types::Capability::PlaybackEvents))
-    {
-        capabilities.push(types::Capability::PlaybackEvents);
+impl bindings::Guest for NeteasePlugin {
+    fn get_account_details(
+        provider_id: String,
+        account_id: String,
+    ) -> Result<collections::AccountDetails, String> {
+        collections::account_details(&provider_id, &account_id)
     }
 }
+
 
 #[cfg(target_arch = "wasm32")]
 fn add_extended_auth_methods(methods: &mut Vec<types::AuthMethod>) {
@@ -75,7 +58,6 @@ impl provider::Guest for NeteasePlugin {
         let mut manifest = api::manifest();
         for descriptor in &mut manifest.providers {
             if descriptor.id == "netease" {
-                add_extended_capabilities(&mut descriptor.capabilities);
                 add_extended_auth_methods(&mut descriptor.auth_methods);
             }
         }
@@ -83,11 +65,7 @@ impl provider::Guest for NeteasePlugin {
     }
 
     fn accounts(provider_id: String) -> Result<Vec<types::Account>, String> {
-        let mut accounts = api::accounts(&provider_id)?;
-        for account in &mut accounts {
-            add_extended_capabilities(&mut account.capabilities);
-        }
-        Ok(accounts)
+        api::accounts(&provider_id)
     }
 
     fn validate_account(provider_id: String, account_id: String) -> Result<bool, String> {

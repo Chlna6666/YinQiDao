@@ -466,7 +466,16 @@ impl PluginHostServices {
             .grant_for(plugin_id)
             .cloned()
             .ok_or_else(|| anyhow!("插件 {plugin_id} 尚未获得网络权限"))?;
-        let response = self.http.execute(&plugin.manifest, &grant, request).await?;
+        let started = std::time::Instant::now();
+        let response = self.http.execute(&plugin.manifest, &grant, request).await;
+        tracing::debug!(
+            target: "yinqidao_plugin_perf",
+            provider_id,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            status = response.as_ref().ok().map(|value| value.status),
+            "plugin HTTP completed"
+        );
+        let response = response?;
         if response.status == 429 {
             let key = PluginCallKey::provider(plugin_id, provider_id);
             self.record_rate_limit(&key, retry_after_delay(&response))?;

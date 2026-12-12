@@ -449,7 +449,17 @@ pub struct CollectionRecommendationItem {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AccountMembership {
+    pub active: bool,
+    pub tier: Option<String>,
+    pub level: Option<u32>,
+    pub expires_on: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct UserProfile {
+    #[serde(default)]
+    pub membership: Option<AccountMembership>,
     pub provider_id: String,
     pub account_id: String,
     pub display_name: String,

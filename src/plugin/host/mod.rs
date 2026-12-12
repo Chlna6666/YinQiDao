@@ -1,3 +1,4 @@
+pub(crate) mod auth_http;
 pub(crate) mod cache;
 pub(crate) mod catalog;
 pub(crate) mod http;

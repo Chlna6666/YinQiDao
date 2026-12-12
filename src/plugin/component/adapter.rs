@@ -14,8 +14,8 @@ use super::{
 };
 use crate::plugin::{
     abi::{
-        ArtworkDescriptor, AuthChallenge, AuthChallengeKind, AuthMethod, AuthPollResult,
-        CollectionRecommendationItem, CollectionRecommendationRequest,
+        AccountMembership, ArtworkDescriptor, AuthChallenge, AuthChallengeKind, AuthMethod,
+        AuthPollResult, CollectionRecommendationItem, CollectionRecommendationRequest,
         CollectionRecommendationSurface, KeyValue, MediaCollection, MediaCollectionKind,
         MediaCollectionRef, PlaybackSignal, PlaybackSignalKind, PlaylistDescriptor,
         PluginCapability, PluginLyricDocument, PluginManifest, ProviderAccount, ProviderDescriptor,
@@ -32,7 +32,7 @@ pub(crate) struct WasmtimeComponentAdapter {
     runtime: Arc<PluginWasmtimeRuntime>,
     components: Arc<PluginComponentRegistry>,
     host: Arc<RwLock<PluginHostState>>,
-    compiled_cache: Arc<LazyCompiledComponentCache<wasmtime::component::Component>>,
+    compiled_cache: Arc<LazyCompiledComponentCache<bindings::MusicPluginPre<PluginStoreData>>>,
 }
 
 impl WasmtimeComponentAdapter {
@@ -65,6 +65,30 @@ impl WasmtimeComponentAdapter {
         &self,
         plugin_id: &str,
     ) -> Result<(Store<PluginStoreData>, bindings::MusicPlugin)> {
+        let (mut store, prepared, started) = self.prepare_instance(plugin_id).await?;
+        let prep_us = started.elapsed().as_micros() as u64;
+        let instance = prepared
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|error| anyhow!("实例化插件 Component 失败: {error}"))?;
+        tracing::debug!(
+            target: "yinqidao_plugin_perf",
+            plugin_id,
+            prep_us,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "plugin instance ready"
+        );
+        Ok((store, instance))
+    }
+
+    async fn prepare_instance(
+        &self,
+        plugin_id: &str,
+    ) -> Result<(
+        Store<PluginStoreData>,
+        Arc<bindings::MusicPluginPre<PluginStoreData>>,
+        std::time::Instant,
+    )> {
         let plugin = {
             let host = self
                 .host
@@ -77,28 +101,28 @@ impl WasmtimeComponentAdapter {
         };
 
         // Component snapshot validation performs filesystem metadata/read work, while
-        // Component::from_binary may spend significant CPU compiling a cold guest. Neither belongs
-        // on the shared async workers that also drive plugin HTTP/lyrics/stream futures.
+        // Component::from_binary may spend significant CPU compiling a cold guest.
         let components = self.components.clone();
         let compiled_cache = self.compiled_cache.clone();
         let engine = self.runtime.engine().clone();
-        let component = tokio::task::spawn_blocking(move || -> Result<_> {
+        let linker = self.runtime.linker()?;
+        let started = std::time::Instant::now();
+        let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
             let snapshot = components.snapshot(&plugin)?;
             compiled_cache.get_or_try_compile(&snapshot, |snapshot| {
-                wasmtime::component::Component::from_binary(&engine, &snapshot.bytes)
-                    .map_err(|error| anyhow!("编译插件 Component 失败: {error}"))
+                let component =
+                    wasmtime::component::Component::from_binary(&engine, &snapshot.bytes)
+                        .map_err(|error| anyhow!("编译插件 Component 失败: {error}"))?;
+                let imports = linker
+                    .instantiate_pre(&component)
+                    .map_err(|error| anyhow!("链接插件 Component imports 失败: {error}"))?;
+                bindings::MusicPluginPre::new(imports)
+                    .map_err(|error| anyhow!("解析插件 Component exports 失败: {error}"))
             })
         })
         .await
         .map_err(|error| anyhow!("插件 Component 编译任务异常退出: {error}"))??;
-
-        let mut store = self.runtime.store(plugin_id)?;
-        let linker = self.runtime.linker()?;
-        let instance = bindings::MusicPlugin::instantiate_async(&mut store, &component, &linker)
-            .await
-            .map_err(|error| anyhow!("实例化插件 Component 失败: {error}"))?;
-
-        Ok((store, instance))
+        Ok((self.runtime.store(plugin_id)?, prepared, started))
     }
 }
 
@@ -665,7 +689,37 @@ impl PluginProviderClient for WasmtimeComponentAdapter {
         account_id: &'a str,
     ) -> PluginClientFuture<'a, UserProfile> {
         Box::pin(async move {
-            let (mut store, instance) = self.instantiate(plugin_id).await?;
+            let (mut store, prepared, _) = self.prepare_instance(plugin_id).await?;
+            let raw = prepared
+                .instance_pre()
+                .instantiate_async(&mut store)
+                .await
+                .map_err(|error| anyhow!("实例化插件 Component 失败: {error}"))?;
+            if let Some(export) = raw.get_export_index(&mut store, None, "get-account-details") {
+                type Membership = (bool, Option<String>, Option<u32>, Option<String>);
+                type Details =
+                    std::result::Result<(wit_types::UserProfile, Option<Membership>), String>;
+                let func = raw
+                    .get_typed_func::<(&str, &str), (Details,)>(&mut store, &export)
+                    .map_err(|error| anyhow!("插件账号资料接口类型错误: {error}"))?;
+                let (result,) = func
+                    .call_async(&mut store, (provider_id, account_id))
+                    .await
+                    .map_err(|error| anyhow!("读取插件账号资料失败: {error}"))?;
+                let (profile, membership) =
+                    result.map_err(|error| anyhow!("读取插件账号资料失败: {error}"))?;
+                let mut profile: UserProfile = profile.into();
+                profile.membership =
+                    membership.map(|(active, tier, level, expires_on)| AccountMembership {
+                        active,
+                        tier,
+                        level,
+                        expires_on,
+                    });
+                return Ok(profile);
+            }
+            let instance = bindings::MusicPlugin::new(&mut store, &raw)
+                .map_err(|error| anyhow!("解析插件 Component exports 失败: {error}"))?;
             let profile = instance
                 .yinqidao_music_plugin_provider()
                 .call_get_user_profile(&mut store, provider_id, account_id)
@@ -1194,6 +1248,7 @@ impl From<wit_types::CollectionRecommendationItem> for CollectionRecommendationI
 impl From<wit_types::UserProfile> for UserProfile {
     fn from(p: wit_types::UserProfile) -> Self {
         UserProfile {
+            membership: None,
             provider_id: p.provider_id,
             account_id: p.account_id,
             display_name: p.display_name,
@@ -1346,13 +1401,169 @@ mod tests {
         },
     };
 
+    /// Uses real guest binaries but no network, user credentials, or app state.
+    #[test]
+    #[ignore = "local performance test; needs built NetEase and QQ Music WASM fixtures"]
+    fn benchmark_plugin_instantiation() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            struct TempRoot(PathBuf);
+            impl Drop for TempRoot {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let temp = TempRoot(std::env::temp_dir().join(format!(
+                "yinqidao-plugin-perf-{}-{nonce}",
+                std::process::id(),
+            )));
+            let root = temp.0.as_path();
+            for name in ["netease", "qqmusic"] {
+                let dir = root.join("plugins").join(format!("io.yinqidao.{name}"));
+                fs::create_dir_all(&dir).unwrap();
+                for file in ["plugin.toml", "provider.wasm"] {
+                    fs::copy(
+                        PathBuf::from("plugins").join(name).join(file),
+                        dir.join(file),
+                    )
+                    .unwrap();
+                }
+            }
+            let host = Arc::new(RwLock::new(PluginHostState::load(root)));
+            let catalog = host.read().unwrap().catalog().clone();
+            let permissions = Arc::new(RwLock::new(PluginPermissionState::load(root, &catalog)));
+            let services = Arc::new(PluginHostServices::new(
+                catalog,
+                permissions,
+                PluginHttpExecutor::default(),
+                Arc::new(MemorySecretStore::default()),
+                Arc::new(crate::plugin::host::cache::PluginDataCache::new(
+                    root.join("cache"),
+                )),
+                PluginRuntimeLimits::default(),
+            ));
+            let runtime = Arc::new(
+                PluginWasmtimeRuntime::new(services, PluginEnginePolicy::default()).unwrap(),
+            );
+            let registry = Arc::new(PluginComponentRegistry::new(root, Default::default()));
+            let adapter =
+                WasmtimeComponentAdapter::new(runtime.clone(), registry.clone(), host.clone(), 4);
+            let linker = runtime.linker().unwrap();
+            for name in ["netease", "qqmusic"] {
+                let id = format!("io.yinqidao.{name}");
+                let plugin = host.read().unwrap().catalog().plugin(&id).unwrap().clone();
+                let cold = std::time::Instant::now();
+                assert_eq!(adapter.manifest(&id).await.unwrap().id, id);
+                let cold_ms = cold.elapsed().as_secs_f64() * 1000.0;
+                let snapshot = registry.snapshot(&plugin).unwrap();
+                let component =
+                    wasmtime::component::Component::from_binary(runtime.engine(), &snapshot.bytes)
+                        .unwrap();
+                let prepared =
+                    bindings::MusicPluginPre::new(linker.instantiate_pre(&component).unwrap())
+                        .unwrap();
+                let mut samples = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+                for i in 0..64 {
+                    // Rotate order so warmup, scheduling, and temporal effects do not favour one path.
+                    for mode in [i % 4, (i + 1) % 4, (i + 2) % 4, (i + 3) % 4] {
+                        let started = std::time::Instant::now();
+                        match mode {
+                            0 | 1 => {
+                                let mut store = runtime.store(&id).unwrap();
+                                let instance = if mode == 0 {
+                                    bindings::MusicPlugin::instantiate_async(
+                                        &mut store, &component, &linker,
+                                    )
+                                    .await
+                                    .unwrap()
+                                } else {
+                                    prepared.instantiate_async(&mut store).await.unwrap()
+                                };
+                                assert_eq!(
+                                    instance
+                                        .yinqidao_music_plugin_provider()
+                                        .call_manifest(&mut store)
+                                        .await
+                                        .unwrap()
+                                        .id,
+                                    id
+                                );
+                            }
+                            2 => assert_eq!(adapter.manifest(&id).await.unwrap().id, id),
+                            3 => {
+                                // Former adapter: same source revalidation and blocking dispatch,
+                                // but imports/exports are linked on every call.
+                                let plugin = plugin.clone();
+                                let registry = registry.clone();
+                                let component = component.clone();
+                                let component = tokio::task::spawn_blocking(move || {
+                                    registry.snapshot(&plugin).unwrap();
+                                    component
+                                })
+                                .await
+                                .unwrap();
+                                let mut store = runtime.store(&id).unwrap();
+                                let instance = bindings::MusicPlugin::instantiate_async(
+                                    &mut store, &component, &linker,
+                                )
+                                .await
+                                .unwrap();
+                                assert_eq!(
+                                    instance
+                                        .yinqidao_music_plugin_provider()
+                                        .call_manifest(&mut store)
+                                        .await
+                                        .unwrap()
+                                        .id,
+                                    id
+                                );
+                            }
+                            _ => unreachable!(),
+                        }
+                        if i >= 4 {
+                            samples[mode].push(started.elapsed().as_secs_f64() * 1_000_000.0);
+                        }
+                    }
+                }
+                println!("{name}: cold_ms={cold_ms:.2}");
+                for (label, times) in ["unprepared", "prepared", "adapter", "former_adapter_model"]
+                    .into_iter()
+                    .zip(&mut samples)
+                {
+                    times.sort_by(f64::total_cmp);
+                    println!(
+                        "  {label} n={} p50_us={:.1} p95_us={:.1}",
+                        times.len(),
+                        times[(times.len() - 1) / 2],
+                        times[(times.len() * 95).div_ceil(100) - 1]
+                    );
+                }
+                adapter.refresh_plugin(&id).unwrap();
+                assert_eq!(adapter.manifest(&id).await.unwrap().id, id);
+            }
+        });
+    }
+
     #[test]
     fn wasmtime_adapter_instantiates_netease_fixture() {
         let rebuilt = std::env::var_os("YINQIDAO_TEST_I18N_GUEST");
         let rebuilt_fixture = rebuilt.is_some();
-        let wasm_file = rebuilt.map_or_else(|| PathBuf::from("plugins/netease/provider.wasm"), PathBuf::from);
+        let wasm_file = rebuilt.map_or_else(
+            || PathBuf::from("plugins/netease/provider.wasm"),
+            PathBuf::from,
+        );
         if !wasm_file.is_file() {
-            assert!(!rebuilt_fixture, "explicit fixture does not exist: {wasm_file:?}");
+            assert!(
+                !rebuilt_fixture,
+                "explicit fixture does not exist: {wasm_file:?}"
+            );
             return;
         }
 
@@ -1417,16 +1628,19 @@ mod tests {
 
             if rebuilt_fixture {
                 // Keep a single Store and instance alive across both selections.
-                let (mut store, instance) = adapter.instantiate("io.yinqidao.netease").await.unwrap();
+                let (mut store, instance) =
+                    adapter.instantiate("io.yinqidao.netease").await.unwrap();
                 let provider = instance.yinqidao_music_plugin_provider();
                 for (language, label) in [
                     (crate::i18n::Language::English, "NetEase Music web cookie"),
                     (crate::i18n::Language::Chinese, "网易云音乐 Web Cookie"),
                 ] {
                     crate::i18n::apply(language).unwrap();
-                    let challenge = provider.call_auth_begin(
-                        &mut store, "netease", wit_types::AuthMethod::CookieImport
-                    ).await.unwrap().unwrap();
+                    let challenge = provider
+                        .call_auth_begin(&mut store, "netease", wit_types::AuthMethod::CookieImport)
+                        .await
+                        .unwrap()
+                        .unwrap();
                     assert_eq!(challenge.fields[0].key, "cookie");
                     assert_eq!(challenge.fields[0].value, label);
                 }

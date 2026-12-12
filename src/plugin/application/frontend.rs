@@ -28,6 +28,13 @@ use super::{
 
 const STREAM_ROUTE_HEDGE_DELAY: Duration = Duration::from_millis(120);
 const MAX_STREAM_ROUTE_RACES: usize = 3;
+const STARTUP_RESTORE_CONCURRENCY: usize = 2;
+const STARTUP_RESTORE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) struct StartupAccountRestore {
+    pub preferred: bool,
+    pub validated: bool,
+}
 const MAX_PLUGIN_LYRIC_LINES: usize = 10_000;
 const MAX_PLUGIN_LYRIC_WORDS_PER_LINE: usize = 4_096;
 const MAX_PLUGIN_LYRIC_INPUT_BYTES: usize = 4 * 1024 * 1024;
@@ -210,6 +217,9 @@ impl PluginServiceFrontend {
 
     /// Query provider-owned sessions and validate a previously quarantined account.
     pub async fn restore_pending_account(&self, key: &PluginAccountKey) -> Result<bool> {
+        if super::host::package_manager::global().is_some_and(|m| !m.is_enabled(&key.plugin_id)) {
+            return Ok(false);
+        }
         self.validate_auth_provider(&key.plugin_id, &key.provider_id)?;
         let client = self.require_client()?;
         // The persisted account index only proves that metadata exists. Ask the
@@ -219,12 +229,32 @@ impl PluginServiceFrontend {
         let valid = client
             .validate_account(&key.plugin_id, &key.provider_id, &key.account_id)
             .await?;
+        if super::host::package_manager::global().is_some_and(|m| !m.is_enabled(&key.plugin_id)) {
+            return Ok(false);
+        }
 
         if valid {
-            self.sessions
-                .write()
-                .map_err(|error| anyhow!("插件会话状态锁已损坏: {error}"))?
-                .mark_validated(&self.host, key)?;
+            let missing_recommendations = key.plugin_id == "io.yinqidao.netease"
+                && self.host.read().ok().is_some_and(|host| {
+                    host.router().accounts().iter().any(|account| {
+                        PluginAccountKey::from(account) == *key
+                            && !account.capabilities.contains(&PluginCapability::Recommendations)
+                    })
+                });
+            let capabilities = if missing_recommendations {
+                self.reported_netease_capabilities(key).await
+            } else {
+                None
+            };
+            if super::host::package_manager::global().is_some_and(|m| !m.is_enabled(&key.plugin_id)) {
+                return Ok(false);
+            }
+            let mut sessions = self.sessions.write()
+                .map_err(|_| anyhow!("插件会话状态锁已损坏"))?;
+            if let Some(capabilities) = capabilities {
+                return sessions.restore_with_reported_capabilities(&self.host, key, capabilities);
+            }
+            sessions.mark_validated(&self.host, key)?;
             return Ok(true);
         }
 
@@ -235,26 +265,115 @@ impl PluginServiceFrontend {
         Ok(false)
     }
 
-    /// Attempt to restore every quarantined pending account across all providers.
-    /// This is typically called once on startup after the async runtime is initialized.
-    pub async fn restore_all_pending_accounts(&self) -> Vec<(PluginAccountKey, Result<bool>)> {
-        let pending: Vec<PluginAccountKey> = {
-            let Ok(sessions) = self.sessions.read() else {
-                return Vec::new();
-            };
-            sessions.pending_accounts().cloned().collect()
-        };
-        let mut results = Vec::with_capacity(pending.len());
-        for key in pending {
-            if super::host::package_manager::global().is_some_and(|m| !m.is_enabled(&key.plugin_id))
-            {
-                // Skip disabled plugins so their accounts are not failed closed during startup quarantine.
-                continue;
-            }
-            let res = self.restore_pending_account(&key).await;
-            results.push((key, res));
+    /// Older NetEase login results omitted extended capabilities even though the
+    /// same guest reports them from its local account list. Reconcile only that
+    /// exact account; the host still validates metadata against its manifest.
+    pub(crate) async fn reported_netease_capabilities(
+        &self,
+        key: &PluginAccountKey,
+    ) -> Option<Vec<PluginCapability>> {
+        if key.plugin_id != "io.yinqidao.netease" || key.provider_id != "netease" {
+            return None;
         }
-        results
+        let client = self.require_client().ok()?;
+        let accounts = tokio::time::timeout(Duration::from_millis(700), self.runtime.execute_guest_call(
+            PluginCallKey::provider(&key.plugin_id, &key.provider_id),
+            client.accounts(&key.plugin_id, &key.provider_id),
+        )).await.ok()?.ok()?;
+        validate_provider_accounts(&accounts, &key.provider_id).ok()?;
+        let mut matches = accounts.into_iter().filter(|account| account.account_id == key.account_id);
+        let account = matches.next()?;
+        if matches.next().is_some() || !account.capabilities.contains(&PluginCapability::Recommendations) {
+            return None;
+        }
+        Some(account.capabilities)
+    }
+
+    /// Run distinct plugins independently but keep each plugin's account restores
+    /// ordered. Publish outcomes before joining the slower providers.
+    pub(crate) async fn restore_startup_accounts(
+        self: &Arc<Self>,
+        preferred: Option<PluginAccountKey>,
+        outcomes: tokio::sync::mpsc::Sender<StartupAccountRestore>,
+    ) {
+        let pending = {
+            let Ok(sessions) = self.sessions.read() else { return };
+            sessions.pending_accounts().cloned().collect::<Vec<_>>()
+        };
+        let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+        for key in pending {
+            groups.entry(key.plugin_id.clone()).or_default().push(key);
+        }
+        let mut groups = groups.into_values().collect::<Vec<_>>();
+        let has_preference = preferred.is_some();
+        let preferred = preferred.filter(|key| groups.iter().any(|group| group.contains(key)));
+        if has_preference && preferred.is_none() {
+            // A route can already be authenticated (or removed) before the
+            // startup task snapshots pending accounts. Do not wait for it.
+            if outcomes.send(StartupAccountRestore { preferred: true, validated: false })
+                .await.is_err()
+            {
+                return;
+            }
+        }
+        if let Some(key) = &preferred
+            && let Some(index) = groups.iter().position(|group| group.contains(key))
+        {
+            groups.swap(0, index);
+        }
+        for group in &mut groups {
+            group.sort_by(|left, right| {
+                (Some(right) == preferred.as_ref())
+                    .cmp(&(Some(left) == preferred.as_ref()))
+                    .then_with(|| left.provider_id.cmp(&right.provider_id))
+                    .then_with(|| left.account_id.cmp(&right.account_id))
+            });
+        }
+
+        let mut groups = groups.into_iter();
+        let mut running = tokio::task::JoinSet::new();
+        loop {
+            while running.len() < STARTUP_RESTORE_CONCURRENCY {
+                let Some(group) = groups.next() else { break };
+                let frontend = self.clone();
+                let preferred = preferred.clone();
+                let outcomes = outcomes.clone();
+                running.spawn(async move {
+                    for key in group {
+                        if outcomes.is_closed() {
+                            break;
+                        }
+                        let started = std::time::Instant::now();
+                        let result = tokio::time::timeout(
+                            STARTUP_RESTORE_TIMEOUT,
+                            frontend.restore_pending_account(&key),
+                        )
+                        .await;
+                        let validated = matches!(&result, Ok(Ok(true)));
+                        tracing::debug!(
+                            target: "yinqidao_plugin_perf",
+                            plugin_id = %key.plugin_id,
+                            preferred = Some(&key) == preferred.as_ref(),
+                            validated,
+                            transport_error = matches!(&result, Err(_) | Ok(Err(_))),
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "startup account validation finished"
+                        );
+                        if outcomes.send(StartupAccountRestore {
+                            preferred: Some(&key) == preferred.as_ref(),
+                            validated,
+                        }).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            match running.join_next().await {
+                Some(Err(_)) => tracing::warn!("插件启动会话恢复任务异常结束"),
+                Some(Ok(())) => {}
+                None => break,
+            }
+        }
     }
 
     /// Attempt to restore sessions for a specific plugin after it is enabled.

@@ -137,7 +137,10 @@ pub fn collection_tracks(
                     return Ok(Vec::new());
                 }
                 let songs = music::song_detail(None, &page_ids)?;
-                Ok(songs.iter().filter_map(|s| music::parse_remote_track(s).ok()).collect())
+                Ok(songs
+                    .iter()
+                    .filter_map(|s| music::parse_remote_track(s).ok())
+                    .collect())
             }
         }
         types::MediaCollectionKind::Album => {
@@ -215,7 +218,10 @@ pub fn collection_tracks(
                     .filter_map(|s| music::parse_remote_track(s).ok())
                     .collect())
             } else {
-                Ok(songs.iter().filter_map(|s| music::parse_remote_track(s).ok()).collect())
+                Ok(songs
+                    .iter()
+                    .filter_map(|s| music::parse_remote_track(s).ok())
+                    .collect())
             }
         }
         types::MediaCollectionKind::Video => Ok(Vec::new()),
@@ -449,6 +455,13 @@ pub fn collection_recommendations(
 }
 
 pub fn user_profile(provider_id: &str, account_id: &str) -> Result<types::UserProfile, String> {
+    account_details(provider_id, account_id).map(|(profile, _)| profile)
+}
+
+type Membership = (bool, Option<String>, Option<u32>, Option<String>);
+pub type AccountDetails = (types::UserProfile, Option<Membership>);
+
+pub fn account_details(provider_id: &str, account_id: &str) -> Result<AccountDetails, String> {
     ensure_provider(provider_id)?;
     validate_account_id(account_id)?;
     let path = format!("/api/v1/user/detail/{account_id}");
@@ -461,7 +474,7 @@ pub fn user_profile(provider_id: &str, account_id: &str) -> Result<types::UserPr
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| "网易云用户资料缺少 nickname".to_string())?;
 
-    Ok(types::UserProfile {
+    let details = types::UserProfile {
         provider_id: PROVIDER_ID.into(),
         account_id: account_id.into(),
         display_name,
@@ -472,7 +485,27 @@ pub fn user_profile(provider_id: &str, account_id: &str) -> Result<types::UserPr
         following_count: value_u32(profile, &["follows"]),
         playlist_count: value_u32(profile, &["playlistCount"]),
         listen_count: value_u64(&json, &["listenSongs"]),
-    })
+    };
+    Ok((details, parse_membership(profile)))
+}
+
+fn parse_membership(profile: &Value) -> Option<Membership> {
+    let kind = value_u32(profile, &["vipType"])?;
+    // Membership type codes are not levels.
+    Some((kind != 0, None, None, None))
+}
+
+#[test]
+fn membership_type_is_not_an_account_or_vip_level() {
+    assert_eq!(
+        parse_membership(&json!({"vipType": 11})),
+        Some((true, None, None, None))
+    );
+    assert_eq!(
+        parse_membership(&json!({"vipType": 0})),
+        Some((false, None, None, None))
+    );
+    assert!(parse_membership(&json!({})).is_none());
 }
 
 fn playlist_collections(
@@ -651,8 +684,7 @@ fn parse_recommended_playlist(
     let reason = value_string(value, &["copywriter"])
         .filter(|value| !value.trim().is_empty())
         .or_else(|| Some("网易云每日推荐歌单".into()));
-    let play_count = value_u64(value, &["playcount"])
-        .or_else(|| value_u64(value, &["playCount"]));
+    let play_count = value_u64(value, &["playcount"]).or_else(|| value_u64(value, &["playCount"]));
     Ok(types::CollectionRecommendationItem {
         collection: types::MediaCollection {
             source: types::MediaCollectionRef {

@@ -16,7 +16,7 @@ use super::{
     client,
     frontend::PluginServiceFrontend,
     host::{
-        catalog, package_manager,
+        auth_http::SmsSession, catalog, package_manager,
         runtime::{self as host_runtime, PluginCallKey},
         sessions,
     },
@@ -52,6 +52,7 @@ struct ActiveAuthFlow {
     method: AuthMethod,
     challenge: AuthChallenge,
     package_generation: u64,
+    sms_session: SmsSession,
 }
 
 impl ActiveAuthFlow {
@@ -130,6 +131,7 @@ impl PluginServiceFrontend {
             method,
             challenge,
             package_generation,
+            sms_session: SmsSession::default(),
         };
         let snapshot = flow.snapshot(flow_id);
         flows.insert(flow_id, flow);
@@ -179,13 +181,20 @@ impl PluginServiceFrontend {
         }
         validate_submission(values)?;
         validate_submission_against_challenge(&flow.challenge, values)?;
-        let result = execute_auth_submit(
+        let submit = execute_auth_submit(
             &flow.plugin_id,
             &flow.provider_id,
             &flow.challenge.challenge_id,
             values,
-        )
-        .await?;
+        );
+        let result = if flow.plugin_id == "io.yinqidao.netease"
+            && flow.provider_id == "netease"
+            && flow.challenge.challenge_id == "phone-login-v1"
+        {
+            flow.sms_session.submit(values, submit).await?
+        } else {
+            submit.await?
+        };
         commit_flow_result(flow_id, &flow, result)
     }
 
@@ -298,13 +307,14 @@ async fn execute_auth_poll(
     ensure_plugin_enabled(plugin_id)?;
     let runtime = require_auth_runtime(plugin_id, provider_id)?;
     let client = require_provider_client()?;
-    let result = runtime
+    let mut result = runtime
         .execute_guest_call(
             PluginCallKey::provider(plugin_id, provider_id),
             client.auth_poll(plugin_id, provider_id, challenge_id),
         )
         .await?;
     validate_auth_result(&result, provider_id)?;
+    enrich_netease_login(&mut result, plugin_id, provider_id).await;
     Ok(result)
 }
 
@@ -319,14 +329,32 @@ async fn execute_auth_submit(
     ensure_plugin_enabled(plugin_id)?;
     let runtime = require_auth_runtime(plugin_id, provider_id)?;
     let client = require_provider_client()?;
-    let result = runtime
+    let mut result = runtime
         .execute_guest_call(
             PluginCallKey::provider(plugin_id, provider_id),
             client.auth_submit(plugin_id, provider_id, challenge_id, values),
         )
         .await?;
     validate_auth_result(&result, provider_id)?;
+    enrich_netease_login(&mut result, plugin_id, provider_id).await;
     Ok(result)
+}
+
+async fn enrich_netease_login(result: &mut AuthPollResult, plugin_id: &str, provider_id: &str) {
+    let AuthPollResult::Authenticated(account) = result else {
+        return;
+    };
+    if plugin_id != "io.yinqidao.netease"
+        || account.capabilities.contains(&PluginCapability::Recommendations)
+    {
+        return;
+    }
+    if let Some(frontend) = super::frontend::global() {
+        let key = sessions::PluginAccountKey::new(plugin_id, provider_id, &account.account_id);
+        if let Some(capabilities) = frontend.reported_netease_capabilities(&key).await {
+            account.capabilities = capabilities;
+        }
+    }
 }
 
 fn require_auth_runtime(
@@ -637,6 +665,7 @@ mod tests {
             method: AuthMethod::CookieImport,
             challenge: form_challenge(),
             package_generation,
+            sms_session: SmsSession::default(),
         }
     }
 

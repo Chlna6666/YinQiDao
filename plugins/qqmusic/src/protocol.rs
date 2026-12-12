@@ -6,7 +6,7 @@
 //! - 游客态 `comm.uin = "0"`、`g_tk = 5381`；登录态 `comm.uin` 为真实 UIN、`comm.authst`
 //!   为 qm_keyst，并携带 Cookie（uin / qm_keyst / euin）。
 //! - 搜索模块 `music.search.SearchCgiService` 有特殊信封：请求 key 必须等于 module 名且
-//!   **不带顶层 comm**，否则返回空数据。
+//!   兼容旧信封时使用模块名；公开搜索优先走 Web 的 client_search_cp。
 //! - `code: 2001` 为搜索瞬时错误，立即重试一次可恢复。
 
 use serde_json::{Map, Value};
@@ -164,22 +164,52 @@ pub fn musicu(
     let body = serde_json::to_vec(&Value::Object(envelope))
         .map_err(|error| format!("musicu 请求序列化失败: {error}"))?;
     let value = send(session, account_id, MUSICU_GATEWAY, body)?;
-    if let Some(code) = value.get("code").and_then(Value::as_i64)
-        && !(200..300).contains(&code)
-    {
+    check_musicu_codes(&value, modules, require_module_code)?;
+    Ok(value)
+}
+
+fn check_musicu_codes(
+    value: &Value,
+    modules: &[(&str, &str, &str, Value)],
+    require_module_code: bool,
+) -> ProtocolResult<()> {
+    // HTTP 2xx was checked by send(); musicu uses zero as its business success code.
+    if let Some(code) = module_code(value).filter(|code| *code != 0) {
         return Err(format!("QQ音乐网关错误 code={code}"));
     }
     if require_module_code {
         for (key, ..) in modules {
-            if let Some(block) = value.get(*key)
-                && let Some(code) = block.get("code").and_then(Value::as_i64)
-                && !(200..300).contains(&code)
+            if let Some(code) = value
+                .get(*key)
+                .and_then(module_code)
+                .filter(|code| *code != 0)
             {
                 return Err(format!("QQ音乐模块 {key} 错误 code={code}"));
             }
         }
     }
-    Ok(value)
+    Ok(())
+}
+
+pub(crate) fn web_search(session: &Session, query: &str, limit: u16) -> ProtocolResult<Value> {
+    let url = format!(
+        "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w={}&p=1&n={limit}&format=json&aggr=1&cr=1&platform=yqq.json&needNewCode=0",
+        percent_encode(query)
+    );
+    fcgi_get(session, None, &url)
+}
+
+pub(crate) fn percent_encode(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 /// Only use the signed and encrypted transport for a provider-owned write.
@@ -322,14 +352,14 @@ pub fn fcgi_get(session: &Session, account_id: Option<&str>, url: &str) -> Proto
     serde_json::from_str(json_text).map_err(|error| format!("QQ音乐 fcgi JSON 解析失败: {error}"))
 }
 
-/// 校验模块块 code；`2001`（搜索瞬时错误）由调用方重试，其余非 2xx 报错。
+/// 校验模块块 code；`2001`（搜索瞬时错误）由调用方重试，非零业务码表示失败。
 pub fn module_code(block: &Value) -> Option<i64> {
     block.get("code").and_then(Value::as_i64)
 }
 
 /// 逐层成功判定：外层 code → 模块块 code → `data.retCode`（写接口三层都可能是假成功）。
 pub fn nested_write_success(module_block: &Value) -> bool {
-    let outer_ok = module_code(module_block).is_none_or(|code| (200..300).contains(&code));
+    let outer_ok = module_code(module_block).is_none_or(|code| code == 0);
     let ret = module_block
         .pointer("/data/retCode")
         .or_else(|| module_block.pointer("/data/retcode"))
@@ -340,6 +370,31 @@ pub fn nested_write_success(module_block: &Value) -> bool {
 #[cfg(test)]
 mod ag1_write_tests {
     use super::*;
+
+    #[test]
+    fn musicu_accepts_zero_at_gateway_and_module_not_http_codes() {
+        let modules = [("detail", "example", "read", Value::Null)];
+        assert!(
+            check_musicu_codes(
+                &serde_json::json!({"code": 0, "detail": {"code": 0, "data": {}}}),
+                &modules,
+                true
+            )
+            .is_ok()
+        );
+        for value in [
+            serde_json::json!({"code": 200, "detail": {"code": 0}}),
+            serde_json::json!({"code": 0, "detail": {"code": 104401}}),
+        ] {
+            assert!(check_musicu_codes(&value, &modules, true).is_err());
+        }
+        assert!(nested_write_success(
+            &serde_json::json!({"code": 0, "data": {"retCode": 0}})
+        ));
+        assert!(!nested_write_success(
+            &serde_json::json!({"code": 200, "data": {"retCode": 0}})
+        ));
+    }
 
     #[test]
     fn nested_write_codes_are_required() {

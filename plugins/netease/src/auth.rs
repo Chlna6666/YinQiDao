@@ -9,6 +9,7 @@ use crate::{
 const PROVIDER_ID: &str = "netease";
 const COOKIE_CHALLENGE_ID: &str = "cookie-import-v1";
 const FORM_CHALLENGE_ID: &str = "phone-login-v1";
+const SEND_SMS_FIELD: &str = "send_sms";
 const ANON_CHALLENGE_ID: &str = "anonymous-login-v1";
 const QR_CHALLENGE_PREFIX: &str = "qr:";
 const QR_EXPIRES_AFTER_MS: u64 = 5 * 60 * 1_000;
@@ -81,6 +82,17 @@ pub fn auth_submit(
     ensure_provider(provider_id)?;
     if challenge_id == COOKIE_CHALLENGE_ID {
         return api::auth_submit(provider_id, challenge_id, values);
+    }
+    if challenge_id == FORM_CHALLENGE_ID
+        && values.iter().any(|v| v.key == SEND_SMS_FIELD && v.value == "true")
+    {
+        let phone = values
+            .iter()
+            .find(|v| v.key == "phone")
+            .map(|v| v.value.as_str())
+            .ok_or_else(|| "登录表单缺少手机号".to_string())?;
+        send_sms_captcha(phone)?;
+        return Ok(types::AuthPoll::Pending);
     }
     if challenge_id == FORM_CHALLENGE_ID || challenge_id == ANON_CHALLENGE_ID {
         let is_anon = values
@@ -179,8 +191,7 @@ pub fn auth_submit(
     Err(format!("未知登录 challenge: {challenge_id}"))
 }
 
-#[allow(dead_code)]
-pub fn send_sms_captcha(phone: &str) -> Result<bool, String> {
+fn send_sms_captcha(phone: &str) -> Result<bool, String> {
     let phone = phone.trim();
     if phone.len() != 11 || !phone.chars().all(|c| c.is_ascii_digit()) {
         return Err("手机号格式不正确 (需11位数字)".into());
@@ -325,6 +336,10 @@ fn begin_form() -> Result<types::AuthChallenge, String> {
         qr_payload: None,
         fields: vec![
             types::KeyValue {
+                key: SEND_SMS_FIELD.into(),
+                value: label("发送验证码", "Send SMS code"),
+            },
+            types::KeyValue {
                 key: "phone".into(),
                 value: label("手机号 (若匿名登录可留空)", "Phone number (optional for guest login)"),
             },
@@ -350,7 +365,9 @@ pub fn auth_cancel(provider_id: &str, challenge_id: &str) -> Result<bool, String
     if challenge_id == COOKIE_CHALLENGE_ID {
         return api::auth_cancel(provider_id, challenge_id);
     }
-    qr_key(challenge_id)?;
+    if challenge_id != FORM_CHALLENGE_ID && challenge_id != ANON_CHALLENGE_ID {
+        qr_key(challenge_id)?;
+    }
     Ok(true)
 }
 

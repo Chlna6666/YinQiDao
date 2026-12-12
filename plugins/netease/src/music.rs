@@ -141,8 +141,12 @@ pub fn lyrics(
         .and_then(Value::as_str)
         .unwrap_or("");
 
+    let word_aligned_translation = response
+        .pointer("/ytlrc/lyric")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let lines = word_by_word
-        .map(|value| merge_yrc(value, translated))
+        .map(|value| merge_yrc(value, word_aligned_translation, translated))
         .filter(|lines| !lines.is_empty())
         .unwrap_or_else(|| merge_lrc(original.unwrap_or(""), translated));
     let plain = original
@@ -189,8 +193,7 @@ pub fn track_engagement(
     track: &types::SourceTrackRef,
 ) -> Result<types::TrackEngagement, String> {
     ensure_source(provider_id, track)?;
-    let account_id =
-        account_id.ok_or_else(|| "网易云互动数据需要登录账号".to_string())?;
+    let account_id = account_id.ok_or_else(|| "网易云互动数据需要登录账号".to_string())?;
     validate_account_id(account_id)?;
     let id = numeric_source_id(&track.source_id)?;
 
@@ -427,25 +430,23 @@ pub fn parse_remote_track(value: &Value) -> Result<types::RemoteTrack, String> {
     })
 }
 
-fn merge_yrc(original: &str, translated: &str) -> Vec<types::LyricLine> {
-    let translations = parse_lrc(translated)
-        .into_iter()
-        .collect::<BTreeMap<_, _>>();
-    original
+fn merge_yrc(original: &str, aligned: &str, fallback: &str) -> Vec<types::LyricLine> {
+    let mut lines = original
         .lines()
         .filter_map(parse_yrc_line)
         .map(
             |(timestamp_ms, _duration_ms, text, words)| types::LyricLine {
                 timestamp_ms,
                 text,
-                translation: translations
-                    .get(&timestamp_ms)
-                    .filter(|value| !value.trim().is_empty())
-                    .cloned(),
+                translation: None,
                 words,
             },
         )
-        .collect()
+        .collect::<Vec<_>>();
+    lines.sort_by_key(|line| line.timestamp_ms);
+    attach_translations(&mut lines, aligned);
+    attach_translations(&mut lines, fallback);
+    lines
 }
 
 fn parse_yrc_line(raw: &str) -> Option<(u64, u64, String, Vec<types::LyricWord>)> {
@@ -483,25 +484,62 @@ fn parse_yrc_line(raw: &str) -> Option<(u64, u64, String, Vec<types::LyricWord>)
 }
 
 fn merge_lrc(original: &str, translated: &str) -> Vec<types::LyricLine> {
-    let mut lines = BTreeMap::<u64, String>::new();
+    let mut unique = BTreeMap::<u64, String>::new();
     for (timestamp, text) in parse_lrc(original) {
-        lines.entry(timestamp).or_insert(text);
+        unique.entry(timestamp).or_insert(text);
     }
-    let translations = parse_lrc(translated)
-        .into_iter()
-        .collect::<BTreeMap<_, _>>();
-    lines
+    let mut lines = unique
         .into_iter()
         .map(|(timestamp_ms, text)| types::LyricLine {
             timestamp_ms,
             text,
-            translation: translations
-                .get(&timestamp_ms)
-                .filter(|translation| !translation.trim().is_empty())
-                .cloned(),
+            translation: None,
             words: Vec::new(),
         })
-        .collect()
+        .collect::<Vec<_>>();
+    attach_translations(&mut lines, translated);
+    lines
+}
+
+fn attach_translations(lines: &mut [types::LyricLine], translated: &str) {
+    const MAX_DRIFT_MS: u64 = 400;
+    let mut available = parse_lrc(translated)
+        .into_iter()
+        .filter(|(_, text)| !text.trim().is_empty())
+        .collect::<BTreeMap<_, _>>();
+    // Reserve exact timestamps first, even for cues already filled by a
+    // better-aligned source, so fallback rows cannot be used by a neighbor.
+    for line in lines.iter_mut() {
+        if let Some(text) = available.remove(&line.timestamp_ms)
+            && line.translation.is_none()
+            && text.trim() != line.text.trim()
+        {
+            line.translation = Some(text);
+        }
+    }
+    for i in 0..lines.len() {
+        let anchor = lines[i].timestamp_ms;
+        let prev = i.checked_sub(1).map(|index| lines[index].timestamp_ms);
+        let next = lines.get(i + 1).map(|line| line.timestamp_ms);
+        let stamp = available
+            .range(anchor.saturating_sub(MAX_DRIFT_MS)..=anchor.saturating_add(MAX_DRIFT_MS))
+            .filter(|(stamp, text)| {
+                let stamp = **stamp;
+                let distance = anchor.abs_diff(stamp);
+                // Do not cross the midpoint of adjacent primary cues.
+                prev.is_none_or(|neighbor| neighbor.abs_diff(stamp) > distance)
+                    && next.is_none_or(|neighbor| neighbor.abs_diff(stamp) > distance)
+                    && text.trim() != lines[i].text.trim()
+            })
+            .min_by_key(|(stamp, _)| anchor.abs_diff(**stamp))
+            .map(|(&stamp, _)| stamp);
+        if let Some(stamp) = stamp {
+            let value = available.remove(&stamp);
+            if lines[i].translation.is_none() {
+                lines[i].translation = value;
+            }
+        }
+    }
 }
 
 fn parse_lrc(input: &str) -> Vec<(u64, String)> {
@@ -677,6 +715,39 @@ mod tests {
     }
 
     #[test]
+    fn timed_translation_prefers_yrc_alignment_without_losing_word_timing() {
+        let yrc = "[46220,1600](46220,180,0)歩いて
+[54000,800](54000,750,0)待ってる
+[61620,900](61620,900,0)また明日";
+        let aligned = "[00:46.220]走过这里
+[00:54.000]仍在等待";
+        let line_aligned = "[00:46.230]备用翻译
+[00:54.000]备用等待
+[01:01.570]明天见";
+        let lines = merge_yrc(yrc, aligned, line_aligned);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].translation.as_deref(), Some("走过这里"));
+        assert_eq!(lines[1].translation.as_deref(), Some("仍在等待"));
+        assert_eq!(lines[2].translation.as_deref(), Some("明天见"));
+        assert_eq!(lines[0].words[0].duration_ms, Some(180));
+        assert_eq!(lines[0].words[0].timestamp_ms, 46220);
+    }
+
+    #[test]
+    fn translation_does_not_steal_a_neighbor_exact_timestamp_or_fill_large_gaps() {
+        let lines = merge_lrc(
+            "[00:01.000]First
+[00:01.110]Second
+[00:03.000]Third",
+            "[00:01.110]第二句
+[00:02.500]未对齐的一句",
+        );
+        assert!(lines[0].translation.is_none());
+        assert_eq!(lines[1].translation.as_deref(), Some("第二句"));
+        assert!(lines[2].translation.is_none());
+    }
+
+    #[test]
     fn official_stream_quality_fallback_degrades_before_failing() {
         assert_eq!(
             stream_quality_candidates(quality_level(None)),
@@ -703,16 +774,8 @@ mod tests {
     #[test]
     fn every_premium_quality_chain_ends_at_standard_without_duplicates() {
         for quality in [
-            "vivid",
-            "sky",
-            "dolby",
-            "jyeffect",
-            "jymaster",
-            "hires",
-            "lossless",
-            "exhigh",
-            "higher",
-            "standard",
+            "vivid", "sky", "dolby", "jyeffect", "jymaster", "hires", "lossless", "exhigh",
+            "higher", "standard",
         ] {
             let chain = stream_quality_candidates(quality);
             assert_eq!(

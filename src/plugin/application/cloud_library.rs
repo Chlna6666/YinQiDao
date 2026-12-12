@@ -68,6 +68,33 @@ impl PluginServiceFrontend {
         .await
     }
 
+    /// Load only the selected cloud-library account; cache entries never combine accounts.
+    pub async fn cloud_library_for_route(
+        &self,
+        route: &PluginRoute,
+        offset: u32,
+        limit: u16,
+    ) -> Result<Vec<RemoteTrack>> {
+        validate_page_limit(limit)?;
+        ensure_exact_route(self, ServiceKind::CloudLibrary, route)?;
+        let client = require_client()?;
+        let tracks = runtime::global()
+            .ok_or_else(|| anyhow!("插件 Host runtime 尚未初始化"))?
+            .execute_guest_call(
+                PluginCallKey::provider(&route.plugin_id, &route.provider_id),
+                client.cloud_library(
+                    &route.plugin_id,
+                    &route.provider_id,
+                    &route.account_id,
+                    offset,
+                    limit,
+                ),
+            )
+            .await?;
+        validate_track_page(route, &tracks, limit)?;
+        Ok(tracks)
+    }
+
     /// Pull one liked-track page from every currently eligible LikeSync account. This is a read-only
     /// merge surface; mutating a like always requires an explicit route through `set_liked_for_route`.
     pub async fn liked_tracks(

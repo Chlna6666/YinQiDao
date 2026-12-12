@@ -51,8 +51,24 @@ impl PluginServiceFrontend {
         request: &RecommendationRequest,
         policy: &RoutingPolicy,
     ) -> Result<PluginRecommendationFanout> {
+        self.recommendations_for_route(request, policy, None).await
+    }
+
+    pub(crate) async fn recommendations_for_route(
+        &self,
+        request: &RecommendationRequest,
+        policy: &RoutingPolicy,
+        selected: Option<&PluginRoute>,
+    ) -> Result<PluginRecommendationFanout> {
         validate_recommendation_request(request)?;
-        let plan = self.plan(ServiceKind::Recommendations, policy)?;
+        let mut plan = self.plan(ServiceKind::Recommendations, policy)?;
+        if let Some(selected) = selected {
+            plan.eligible_routes.retain(|route| {
+                route.plugin_id == selected.plugin_id
+                    && route.provider_id == selected.provider_id
+                    && route.account_id == selected.account_id
+            });
+        }
         let clients = client::global().unwrap_or_else(client::initialize);
         let Some(client) = clients.client()? else {
             return Ok(PluginRecommendationFanout {
