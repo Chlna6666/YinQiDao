@@ -185,8 +185,9 @@ mod tests {
                                 .with("format", "F32")
                                 .with("max-rate", 48_000_i64)
                                 .with("max-channels", 2_i64)
+                                .with("provider", "Catalog test provider")
                         )
-                        .unwrap()
+                        .unwrap_or_else(|error| panic!("{locale}: {key}: {error}"))
                         .is_empty(),
                     "{locale}: {key}"
                 );
