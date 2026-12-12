@@ -35,6 +35,7 @@ $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $manifest = Join-Path $repo 'crates/yinqidao-android-host/Cargo.toml'
 $version = $null
 $expected = $null
+$signPasswords = @{}
 if ($Release) {
     if (!$Keystore -or !$KeyAlias -or !$ExpectedCertificate -or
         !$env:YINQIDAO_ANDROID_KS_PASSWORD -or !$env:YINQIDAO_ANDROID_KEY_PASSWORD) {
@@ -50,6 +51,12 @@ if ($Release) {
     }
     $defaultCode = 1 + [int]$Matches[1] * 1000000 + [int]$Matches[2] * 1000 + [int]$Matches[3]
     if (!$VersionCode) { $VersionCode = $defaultCode }
+    # Do not inherit production credentials into Cargo build scripts,
+    # compiler invocations or other SDK tools.
+    foreach ($name in @('YINQIDAO_ANDROID_KS_PASSWORD','YINQIDAO_ANDROID_KEY_PASSWORD')) {
+        $signPasswords[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $null)
+    }
 }
 $profile = if ($Release) { 'release' } else { 'android-dev' }
 
@@ -128,9 +135,17 @@ try {
         # Do not put the APK under its publishable name until certificate and
         # manifest checks have passed. Passwords are never command arguments.
         $candidate = Join-Path $stage 'signed.apk'
-        Invoke-Checked $java @('-jar',$signer,'sign','--ks',$Keystore,'--ks-key-alias',$KeyAlias,
-            '--ks-pass','env:YINQIDAO_ANDROID_KS_PASSWORD','--key-pass','env:YINQIDAO_ANDROID_KEY_PASSWORD',
-            '--out',$candidate,$aligned)
+        try {
+            foreach ($name in $signPasswords.Keys) {
+                [Environment]::SetEnvironmentVariable($name, $signPasswords[$name])
+            }
+            Invoke-Checked $java @('-jar',$signer,'sign','--ks',$Keystore,'--ks-key-alias',$KeyAlias,
+                '--ks-pass','env:YINQIDAO_ANDROID_KS_PASSWORD','--key-pass','env:YINQIDAO_ANDROID_KEY_PASSWORD',
+                '--out',$candidate,$aligned)
+        } finally {
+            foreach ($name in $signPasswords.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
+            $signPasswords.Clear()
+        }
         $verified = & $java -jar $signer verify --verbose --print-certs $candidate
         if ($LASTEXITCODE -or ($verified -match 'certificate DN:.*Android Debug')) {
             throw 'APK signature verification failed or used a debug certificate.'
