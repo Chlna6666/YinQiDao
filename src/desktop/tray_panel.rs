@@ -1,4 +1,6 @@
 //! Windows tray context UI; playback and window actions are owned by MusicApp.
+mod window_style;
+
 use anyhow::Result;
 use egpui::desktop::tray::Anchor;
 use gpui::{
@@ -77,7 +79,13 @@ pub(super) fn open(main: WindowHandle<MusicApp>, anchor: Anchor, cx: &mut App) -
     handle.update(cx, |_, window, _| -> Result<()> {
         let placed = crate::window_platform::window_hwnd(window)
             .ok_or_else(|| anyhow::anyhow!("tray popup has no HWND"))
-            .and_then(|hwnd| anchor.place(hwnd, WIDTH, HEIGHT, 6).map_err(Into::into));
+            .and_then(|hwnd| {
+                anchor.place(hwnd, WIDTH, HEIGHT, 6)?;
+                // Winit rewrites both window styles when the first frame makes
+                // the popup visible. Preserve the tool-window bits even then.
+                window_style::guard_taskbar_style(hwnd)?;
+                Ok(())
+            });
         if let Err(error) = placed {
             window.remove_window();
             return Err(error);
