@@ -142,9 +142,9 @@ jobs:
           Copy-Item LICENSE dist/YinQiDao-windows-x64/
           Copy-Item README.md dist/YinQiDao-windows-x64/
           Compress-Archive -Path dist/YinQiDao-windows-x64 -DestinationPath dist/YinQiDao-windows-x64.zip -Force
-          Get-FileHash dist/YinQiDao-windows-x64.zip -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  YinQiDao-windows-x64.zip" } |
-            Set-Content dist/YinQiDao-windows-x64.zip.sha256 -Encoding ascii
+          $archive = (Resolve-Path -LiteralPath 'dist/YinQiDao-windows-x64.zip').Path
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$archive.sha256", "$digest  YinQiDao-windows-x64.zip" + [char]10, [Text.Encoding]::ASCII)
       - name: Assemble Linux distribution
         if: runner.os == 'Linux'
         shell: bash
