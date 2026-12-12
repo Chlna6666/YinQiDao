@@ -10271,11 +10271,23 @@ mod tests {
 
     #[test]
     fn search_history_deduplicates_and_keeps_newest_first() {
-        let mut app = MusicApp::new(false);
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let config = std::env::temp_dir().join(format!(
+            "yinqidao-search-history-{}-{suffix}.toml",
+            std::process::id()
+        ));
+        let store = ConfigStore::from_path(config.clone());
+        let mut app = MusicApp::from_config_store(false, store, config.with_extension("cache"), None);
         app.remember_search("alpha");
         app.remember_search("beta");
         app.remember_search("ALPHA");
-        assert_eq!(app.config.search_history, vec!["ALPHA", "beta"]);
+        let history = app.config.search_history.clone();
+        drop(app);
+        let _ = std::fs::remove_file(config);
+        assert_eq!(history, vec!["ALPHA", "beta"]);
     }
 
     #[test]
